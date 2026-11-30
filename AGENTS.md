@@ -4,21 +4,12 @@ Browser extension plus local download core for single videos from YouTube,
 Bilibili, Xiaohongshu and Douyin. Pure ESM JavaScript (`.mjs`), Node 22+,
 no runtime npm dependencies. Tests use `node:test`.
 
-## Coding guardrails
+## Security & repository guardrails
 
-- Think before coding: restate the goal, surface assumptions and trade-offs,
-  and ask when requirements are ambiguous.
-- Keep it simple: choose the smallest working change; avoid speculative
-  abstractions, configurability, or broad rewrites.
-- Make surgical edits: touch only the files and lines required, follow local
-  style, and leave unrelated cleanup alone.
-- Verify against the goal: define the relevant checks up front, run the
-  focused validation, and keep iterating until the stated goal is satisfied.
-- Comment discipline: comment only what the code cannot say — invariants,
-  trade-offs, external constraints, hard-won gotchas. Delete comments that
-  restate the code.
 - Never commit downloaded media, cookies, tokens or signed media URLs. Logs
   and validation output go to the git-ignored `.local/`.
+- Comment only what the code cannot express directly: invariants, trade-offs,
+  external constraints and non-obvious edge cases.
 
 ## Changelog & Git workflow
 
