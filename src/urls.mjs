@@ -20,13 +20,21 @@ export function extractSingleUrl(input) {
 	}
 	const links = trimmed.match(/https?:\/\/[^\s<>"\u3000]+/g) || [];
 	// Accept ordinary share prose and Markdown links without eating URL query values.
+	const SHORT_ASCII_HOSTS = new Set(['v.douyin.com', 'xhslink.com', 'b23.tv', 'youtu.be']);
 	const unique = [
 		...new Set(
-			links.map((s) =>
-				s
+			links.map((s) => {
+				let clean = s
 					.replace(/[)\]，。！；、]+(?:[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*)?$/u, '')
-					.replace(/\\&/g, '&'),
-			),
+					.replace(/\\&/g, '&');
+				try {
+					const u = new URL(clean);
+					if (!u.search && SHORT_ASCII_HOSTS.has(u.hostname.toLowerCase())) {
+						clean = clean.replace(/[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*$/u, '');
+					}
+				} catch {}
+				return clean;
+			}),
 		),
 	];
 	if (unique.length !== 1) fail('invalid_url', '每次请提供一个视频链接。');

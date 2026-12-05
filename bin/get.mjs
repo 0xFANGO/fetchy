@@ -63,8 +63,11 @@ export function extractCliUrl(input) {
 			const parsed = new URL(trimmed);
 			const host = parsed.hostname.toLowerCase();
 			if (HTTP_SHORT_HOSTS.has(host)) {
-				// Short-link paths are strictly ASCII; trim any CJK share text stuck directly after them.
-				const cleaned = trimmed.replace(/[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*$/u, '');
+				// Short-link paths without a query string are strictly ASCII; trim CJK share text stuck after them,
+				// while preserving direct URLs that carry query parameters.
+				const cleaned = parsed.search
+					? trimmed
+					: trimmed.replace(/[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*$/u, '');
 				const shortUrl = new URL(cleaned);
 				if (shortUrl.protocol === 'http:') shortUrl.protocol = 'https:';
 				return shortUrl.href;
@@ -213,6 +216,8 @@ async function media(action, target, input, options) {
 						'no_formats',
 						'not_video',
 						'identity_mismatch',
+						'cancelled',
+						'timeout',
 						'verification_required',
 						'login_required',
 						'auth_required',

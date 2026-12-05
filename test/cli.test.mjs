@@ -263,6 +263,14 @@ test('extractCliUrl preserves valid direct URLs containing CJK paths and query v
 		extractCliUrl('https://v.douyin.com/abcDEF123/复制此链接'),
 		'https://v.douyin.com/abcDEF123/',
 	);
+	assert.equal(
+		extractCliUrl('https://v.douyin.com/abcDEF123/?title=中文&sig=abc'),
+		'https://v.douyin.com/abcDEF123/?title=%E4%B8%AD%E6%96%87&sig=abc',
+	);
+	assert.equal(
+		extractCliUrl('分享 https://v.douyin.com/abcDEF123/复制此链接 打开抖音'),
+		'https://v.douyin.com/abcDEF123/',
+	);
 });
 
 test('getOne propagates identity_mismatch from extract-media without falling back to capture', async (t) => {

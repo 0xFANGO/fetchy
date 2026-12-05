@@ -251,7 +251,10 @@ def mac_keychain_password(service: str, account: str, non_interactive: bool) -> 
     if non_interactive:
         try:
             sec = ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
-            sec.SecKeychainSetUserInteractionAllowed(False)
+            sec.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_bool]
+            sec.SecKeychainSetUserInteractionAllowed.restype = ctypes.c_int32
+            if sec.SecKeychainSetUserInteractionAllowed(False) != 0:
+                return None, 'keychain_interaction_required'
             pw_len = ctypes.c_uint32(0)
             pw_ptr = ctypes.c_void_p(0)
             svc_b = service.encode('utf-8')
@@ -360,7 +363,13 @@ def extract_mac_chromium(
     EPOCH_DELTA = 11644473600
 
     fallback: tuple[list[dict], str | None] | None = None
-    merged_by_host: dict[str, tuple[bool, list[dict]]] = {}
+    # Group hosts by shared root (e.g. api.bilibili.com + bilibili.com) so parent and
+    # subdomain cookies for one site always come from the same browser profile.
+    host_groups: dict[str, list[str]] = {}
+    for h in sorted(hosts, key=len):
+        root_host = next((k for k in host_groups if h == k or h.endswith('.' + k)), h)
+        host_groups.setdefault(root_host, []).append(h)
+    merged_by_group: dict[str, tuple[bool, list[dict]]] = {}
     used_profiles: list[str] = []
     for prof_name, db_path, _ in selected:
         rows: list[dict] = []
@@ -429,17 +438,19 @@ def extract_mac_chromium(
         if all_profiles:
             if rows:
                 used_profiles.append(prof_name)
-                for host in hosts:
-                    host_rows = [r for r in rows if matches_host(host, r['domain'])]
-                    if not host_rows:
+                for group_root, group_hosts in host_groups.items():
+                    group_rows = [
+                        r for r in rows if any(matches_host(h, r['domain']) for h in group_hosts)
+                    ]
+                    if not group_rows:
                         continue
                     has_session = bool(
                         session_names
-                        and any(r['name'] in session_names and r['value'] for r in host_rows)
+                        and any(r['name'] in session_names and r['value'] for r in group_rows)
                     )
-                    existing = merged_by_host.get(host)
+                    existing = merged_by_group.get(group_root)
                     if existing is None or (has_session and not existing[0]):
-                        merged_by_host[host] = (has_session, host_rows)
+                        merged_by_group[group_root] = (has_session, group_rows)
             continue
         if rows:
             if not session_names or any(r['name'] in session_names and r['value'] for r in rows):
@@ -449,7 +460,7 @@ def extract_mac_chromium(
     if all_profiles:
         seen: set[tuple[str, str, str]] = set()
         merged: list[dict] = []
-        for _, host_rows in merged_by_host.values():
+        for _, host_rows in merged_by_group.values():
             for r in host_rows:
                 key = (r['domain'], r['name'], r['path'])
                 if key not in seen:

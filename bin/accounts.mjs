@@ -593,7 +593,7 @@ export async function withSiteCookies(
 	} catch (error) {
 		// Only a refused sign-in marks the site expired. Paid or members-only content
 		// (premium_required) and a missing browser session (session_required) do not.
-		if (['auth_required', 'login_required'].includes(error.code)) {
+		if (signedIn && ['auth_required', 'login_required'].includes(error.code)) {
 			if (source === 'desktop') {
 				await markExpired(account, {readCookies: async () => cookies});
 				throw new EngineError(

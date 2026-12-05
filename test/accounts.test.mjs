@@ -491,6 +491,23 @@ test('explicit fromBrowser lends fresh non-login cookies (e.g. Douyin guest sess
 	assert.equal(res, 'guest-ok');
 	assert.equal(seenAuth.source, 'browser');
 	assert.equal(seenAuth.signedIn, false);
+
+	// When guest cookies hit auth_required, keep auth_required instead of misreporting login_expired
+	await assert.rejects(
+		accounts.withSiteCookies(
+			'https://www.douyin.com/video/7123456789012345678',
+			async () => {
+				throw Object.assign(new Error('login needed'), {code: 'auth_required'});
+			},
+			{
+				fromBrowser: 'ego',
+				extractCookies: async () => [
+					{name: 'ttwid', value: 'fresh-guest', domain: '.douyin.com', path: '/'},
+				],
+			},
+		),
+		{code: 'auth_required'},
+	);
 });
 
 test('importAllBrowserCookies requests allProfiles and passes union of site sessionNames', async () => {
