@@ -363,11 +363,13 @@ def extract_mac_chromium(
     EPOCH_DELTA = 11644473600
 
     fallback: tuple[list[dict], str | None] | None = None
-    # Group hosts by shared root (e.g. api.bilibili.com + bilibili.com) so parent and
-    # subdomain cookies for one site always come from the same browser profile.
+    # Group hosts by shared base domain (e.g. api.bilibili.com + www.bilibili.com -> bilibili.com)
+    # so parent and sibling subdomain cookies for one site always come from the same profile.
     host_groups: dict[str, list[str]] = {}
     for h in sorted(hosts, key=len):
-        root_host = next((k for k in host_groups if h == k or h.endswith('.' + k)), h)
+        parts = h.lstrip('.').split('.')
+        base = '.'.join(parts[-2:]) if len(parts) >= 2 else h
+        root_host = next((k for k in host_groups if h == k or h.endswith('.' + k)), base)
         host_groups.setdefault(root_host, []).append(h)
     merged_by_group: dict[str, tuple[bool, list[dict]]] = {}
     used_profiles: list[str] = []
