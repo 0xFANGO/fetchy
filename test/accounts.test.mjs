@@ -295,3 +295,233 @@ test('importBrowserCookies validates browser, filters to site hosts, clears expi
 		['auth_token'],
 	);
 });
+
+test('normalizeBrowserSpec supports ego/arc/chrome profiles and rejects unsafe values', () => {
+	assert.deepEqual(accounts.normalizeBrowserSpec('ego'), {
+		spec: 'ego',
+		browser: 'ego',
+		profile: null,
+		label: 'Ego Lite',
+	});
+	assert.deepEqual(accounts.normalizeBrowserSpec('ego-lite:Profile 2'), {
+		spec: 'ego:Profile 2',
+		browser: 'ego',
+		profile: 'Profile 2',
+		label: 'Ego Lite (Profile 2)',
+	});
+	assert.deepEqual(accounts.normalizeBrowserSpec('arc'), {
+		spec: 'arc',
+		browser: 'arc',
+		profile: null,
+		label: 'Arc',
+	});
+	assert.throws(() => accounts.normalizeBrowserSpec('unknownbrowser'), {code: 'invalid_options'});
+	assert.throws(() => accounts.normalizeBrowserSpec('chrome:../evil'), {code: 'invalid_options'});
+});
+
+test('cookieSource persists default browser preference and respects env override', async () => {
+	const initial = await accounts.getCookieSource();
+	assert.equal(initial.mode, 'desktop');
+	assert.equal(initial.browser, null);
+
+	const setEgo = await accounts.setCookieSource('ego:Profile 2');
+	assert.equal(setEgo.mode, 'browser');
+	assert.equal(setEgo.browser, 'ego:Profile 2');
+	assert.equal((await accounts.getCookieSource()).browser, 'ego:Profile 2');
+
+	process.env.FETCHY_COOKIES_FROM_BROWSER = 'chrome:Default';
+	try {
+		const fromEnv = await accounts.getCookieSource();
+		assert.equal(fromEnv.mode, 'browser');
+		assert.equal(fromEnv.browser, 'chrome:Default');
+		assert.equal(fromEnv.fromEnv, true);
+	} finally {
+		delete process.env.FETCHY_COOKIES_FROM_BROWSER;
+	}
+
+	const reset = await accounts.setCookieSource('desktop');
+	assert.equal(reset.mode, 'desktop');
+	assert.equal(reset.browser, null);
+});
+
+test('withSiteCookies supports explicit fromBrowser without marking desktop account expired', async () => {
+	const bilibili = await accounts.findAccount('bilibili');
+	const desktopCookies = [
+		{name: 'SESSDATA', value: 'desktop-ok', domain: '.bilibili.com', path: '/'},
+	];
+	// Establish logged_in desktop state first
+	assert.equal(
+		(await accounts.accountStatus(bilibili, {readCookies: async () => desktopCookies})).status,
+		'logged_in',
+	);
+
+	let seenAuth = null;
+	const res = await accounts.withSiteCookies(
+		'https://www.bilibili.com/video/BV1xx411c7mD',
+		async (file) => {
+			assert.ok(file);
+			const text = await readFile(file, 'utf8');
+			assert.match(text, /SESSDATA\tfrom-ego/);
+			return 'ok';
+		},
+		{
+			fromBrowser: 'ego',
+			extractCookies: async (browser, hosts) => {
+				assert.equal(browser, 'ego');
+				assert.ok(hosts.includes('bilibili.com'));
+				return [{name: 'SESSDATA', value: 'from-ego', domain: '.bilibili.com', path: '/'}];
+			},
+			onAuthSource: (info) => {
+				seenAuth = info;
+			},
+		},
+	);
+	assert.equal(res, 'ok');
+	assert.equal(seenAuth.source, 'browser');
+	assert.equal(seenAuth.sourceLabel, 'Ego Lite');
+
+	// Rejected external browser session returns login_expired but does not expire desktop state
+	await assert.rejects(
+		accounts.withSiteCookies(
+			'https://www.bilibili.com/video/BV1xx411c7mD',
+			async () => {
+				throw Object.assign(new Error('expired'), {code: 'auth_required'});
+			},
+			{
+				fromBrowser: 'ego',
+				extractCookies: async () => [
+					{name: 'SESSDATA', value: 'stale-ego', domain: '.bilibili.com', path: '/'},
+				],
+			},
+		),
+		{code: 'login_expired'},
+	);
+	assert.equal(
+		(await accounts.accountStatus(bilibili, {readCookies: async () => desktopCookies})).status,
+		'logged_in',
+	);
+});
+
+test('importAllBrowserCookies extracts once and imports only signed-in sites with host isolation', async () => {
+	let extractCalls = 0;
+	const writtenBySite = new Map();
+	const report = await accounts.importBrowserCookies('all', 'ego', {
+		extractCookies: async (browser, hosts) => {
+			extractCalls++;
+			assert.equal(browser, 'ego');
+			assert.ok(hosts.includes('bilibili.com'));
+			assert.ok(hosts.includes('youtube.com'));
+			return [
+				{name: 'SESSDATA', value: 'bili-token', domain: '.bilibili.com', path: '/'},
+				{name: 'SAPISID', value: 'yt-token', domain: '.youtube.com', path: '/'},
+				// Guest-only X cookie should be skipped
+				{name: 'guest_id', value: 'guest', domain: '.x.com', path: '/'},
+			];
+		},
+		writeCookies: async (account, cookies) => {
+			writtenBySite.set(account.site, cookies);
+		},
+		readCookies: async (account) => writtenBySite.get(account.site) ?? [],
+	});
+	assert.equal(extractCalls, 1);
+	assert.equal(report.browser, 'ego');
+	assert.equal(report.importedCount, 2);
+	assert.deepEqual([...writtenBySite.keys()].sort(), ['bilibili', 'youtube']);
+	assert.deepEqual(
+		writtenBySite.get('bilibili').map((c) => c.name),
+		['SESSDATA'],
+	);
+	assert.deepEqual(
+		writtenBySite.get('youtube').map((c) => c.name),
+		['SAPISID'],
+	);
+});
+
+test('configured cookieSource always runs nonInteractive and falls back to desktop on keychain prompt', async () => {
+	const bilibili = await accounts.findAccount('bilibili');
+	const desktopCookies = [
+		{name: 'SESSDATA', value: 'desktop-ok', domain: '.bilibili.com', path: '/'},
+	];
+	let seenNonInteractive = null;
+	const res = await accounts.withSiteCookies(
+		'https://www.bilibili.com/video/BV1xx411c7mD',
+		async (file) => {
+			assert.ok(file);
+			const text = await readFile(file, 'utf8');
+			assert.match(text, /SESSDATA\tdesktop-ok/);
+			return 'desktop-fallback';
+		},
+		{
+			cookieSource: {mode: 'browser', browser: 'ego'},
+			readCookies: async () => desktopCookies,
+			extractCookies: async (_browser, _hosts, opts) => {
+				seenNonInteractive = opts?.nonInteractive;
+				throw Object.assign(new Error('keychain locked'), {code: 'keychain_interaction_required'});
+			},
+		},
+	);
+	assert.equal(seenNonInteractive, true);
+	assert.equal(res, 'desktop-fallback');
+	assert.equal(
+		(await accounts.accountStatus(bilibili, {readCookies: async () => desktopCookies})).status,
+		'logged_in',
+	);
+});
+
+test('explicit fromBrowser lends fresh non-login cookies (e.g. Douyin guest session)', async () => {
+	let seenAuth = null;
+	const res = await accounts.withSiteCookies(
+		'https://www.douyin.com/video/7123456789012345678',
+		async (file) => {
+			assert.ok(file);
+			const text = await readFile(file, 'utf8');
+			assert.match(text, /ttwid\tfresh-guest/);
+			return 'guest-ok';
+		},
+		{
+			fromBrowser: 'ego',
+			extractCookies: async () => [
+				{name: 'ttwid', value: 'fresh-guest', domain: '.douyin.com', path: '/'},
+			],
+			onAuthSource: (info) => {
+				seenAuth = info;
+			},
+		},
+	);
+	assert.equal(res, 'guest-ok');
+	assert.equal(seenAuth.source, 'browser');
+	assert.equal(seenAuth.signedIn, false);
+
+	// When guest cookies hit auth_required, keep auth_required instead of misreporting login_expired
+	await assert.rejects(
+		accounts.withSiteCookies(
+			'https://www.douyin.com/video/7123456789012345678',
+			async () => {
+				throw Object.assign(new Error('login needed'), {code: 'auth_required'});
+			},
+			{
+				fromBrowser: 'ego',
+				extractCookies: async () => [
+					{name: 'ttwid', value: 'fresh-guest', domain: '.douyin.com', path: '/'},
+				],
+			},
+		),
+		{code: 'auth_required'},
+	);
+});
+
+test('importAllBrowserCookies requests allProfiles and passes union of site sessionNames', async () => {
+	let seenOpts = null;
+	await accounts.importBrowserCookies('all', 'chrome', {
+		extractCookies: async (_browser, _hosts, opts) => {
+			seenOpts = opts;
+			return [];
+		},
+		writeCookies: async () => {},
+		readCookies: async () => [],
+	});
+	assert.equal(seenOpts?.allProfiles, true);
+	assert.ok(Array.isArray(seenOpts?.sessionNames));
+	assert.ok(seenOpts.sessionNames.includes('SESSDATA'));
+	assert.ok(seenOpts.sessionNames.includes('auth_token'));
+});

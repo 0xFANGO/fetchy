@@ -9,9 +9,8 @@ import {EngineError, runProcess} from '../src/process.mjs';
 import {appBundle, sessionTarget} from './desktop.mjs';
 import xiaohongshu, {isRednoteHost} from '../src/sites/xiaohongshu.mjs';
 
-// Sign-in lives in the desktop app's WebKit store for each site. A site counts
-// as signed in only while one of its session cookies is present; the cookie
-// values leave the app only for a request or a download on that same site.
+// Sign-in lives in the desktop app's WebKit store for each site, or can be inherited
+// directly from a local browser (Chrome, Ego Lite, Safari, etc.) for the target site only.
 export const KNOWN_SITES = [
 	{
 		site: 'xiaohongshu',
@@ -48,7 +47,12 @@ const digest = (value) => createHash('sha256').update(value).digest('hex');
 
 async function readState() {
 	const state = await readJson(accountsFile(), {});
-	return {custom: Array.isArray(state.custom) ? state.custom : [], seen: state.seen ?? {}};
+	return {
+		custom: Array.isArray(state.custom) ? state.custom : [],
+		seen: state.seen ?? {},
+		cookieSource:
+			state.cookieSource && typeof state.cookieSource === 'object' ? state.cookieSource : null,
+	};
 }
 async function saveState(state) {
 	await privateDirectory(dataDirectory());
@@ -287,63 +291,10 @@ export function netscapeCookies(cookies) {
 	return lines.join('\n') + '\n';
 }
 
-async function requestCookies(input, readCookies) {
-	const account = await findAccount(input);
-	if (account.site !== 'xiaohongshu') return {account, cookies: await readCookies(account)};
-	const {url} = sessionTarget(URL.canParse(input) ? input : account.url);
-	const scope = loginScopes(account).find((s) => s.hosts.includes(url.hostname));
-	if (!scope) return {account, cookies: []};
-	const hosts = [url.hostname];
-	const cookies = cookiesForHosts(await readCookies({...scope, hosts}), hosts);
-	return {account: scope, cookies};
-}
-
-/**
- * Give `action` a temporary cookies file for this site only while it runs.
- * Without a sign-in, `action` runs without one. A rejected sign-in marks the
- * account expired and is reported as `login_expired`.
- */
-export async function withSiteCookies(input, action, {readCookies = readSiteCookies} = {}) {
-	let account, cookies;
-	try {
-		({account, cookies} = await requestCookies(input, readCookies));
-	} catch {
-		return action(undefined);
-	}
-	if (!sessionDigest(account, cookies)) return action(undefined);
-	const dir = await mkdtemp(path.join(tmpdir(), 'fetchy-session-'));
-	const file = path.join(dir, 'cookies.txt');
-	try {
-		await writeFile(file, netscapeCookies(cookies), {mode: 0o600});
-		return await action(file);
-	} catch (error) {
-		// Only a refused sign-in marks the site expired. Paid or members-only content
-		// (premium_required) and a missing browser session (session_required) do not.
-		if (['auth_required', 'login_required'].includes(error.code)) {
-			await markExpired(account, {readCookies: async () => cookies});
-			throw new EngineError(
-				'login_expired',
-				account.label + ' 的登录已过期，请在 Fetchy「账号」重新登录后重试。',
-			);
-		}
-		throw error;
-	} finally {
-		await rm(dir, {recursive: true, force: true});
-	}
-}
-
-/** The Cookie header for one request to `url`, from that site's sign-in only. */
-export async function siteCookieHeader(url, {readCookies = readSiteCookies} = {}) {
-	try {
-		const {account, cookies} = await requestCookies(url, readCookies);
-		return sessionDigest(account, cookies) ? cookieHeader(cookies, url) : '';
-	} catch {
-		return '';
-	}
-}
-
 export const IMPORT_BROWSERS = [
+	'ego',
 	'chrome',
+	'arc',
 	'safari',
 	'edge',
 	'firefox',
@@ -352,8 +303,16 @@ export const IMPORT_BROWSERS = [
 	'vivaldi',
 	'opera',
 ];
-const BROWSER_LABELS = {
+const BROWSER_ALIASES = {
+	'ego-lite': 'ego',
+	egolite: 'ego',
+	'google-chrome': 'chrome',
+	msedge: 'edge',
+};
+export const BROWSER_LABELS = {
+	ego: 'Ego Lite',
 	chrome: 'Chrome',
+	arc: 'Arc',
 	safari: 'Safari',
 	edge: 'Edge',
 	firefox: 'Firefox',
@@ -362,6 +321,67 @@ const BROWSER_LABELS = {
 	vivaldi: 'Vivaldi',
 	opera: 'Opera',
 };
+
+/** Parse `<browser>` or `<browser>:<profile>` into a validated specification. */
+export function normalizeBrowserSpec(raw) {
+	const text = String(raw || '').trim();
+	if (!text) {
+		throw new EngineError(
+			'invalid_options',
+			'请指定浏览器名称（如 ego、chrome、safari、edge、firefox、brave、arc，可加 :Profile 名）。',
+		);
+	}
+	const colon = text.indexOf(':');
+	const rawName = (colon === -1 ? text : text.slice(0, colon)).trim().toLowerCase();
+	const profile = colon === -1 ? null : text.slice(colon + 1).trim() || null;
+	const browser = BROWSER_ALIASES[rawName] ?? rawName;
+	if (!IMPORT_BROWSERS.includes(browser)) {
+		throw new EngineError(
+			'invalid_options',
+			'不支持的浏览器。可选：ego、chrome、arc、safari、edge、firefox、brave、chromium、vivaldi、opera。',
+		);
+	}
+	if (profile && (/[/\\\0]/.test(profile) || profile === '.' || profile === '..')) {
+		throw new EngineError('invalid_options', '浏览器配置名称无效。');
+	}
+	const spec = profile ? `${browser}:${profile}` : browser;
+	const label = profile ? `${BROWSER_LABELS[browser]} (${profile})` : BROWSER_LABELS[browser];
+	return {browser, profile, spec, label};
+}
+
+export async function getCookieSource() {
+	const envBrowser = process.env.FETCHY_COOKIES_FROM_BROWSER?.trim();
+	if (envBrowser) {
+		try {
+			const parsed = normalizeBrowserSpec(envBrowser);
+			return {mode: 'browser', browser: parsed.spec, label: parsed.label, fromEnv: true};
+		} catch {}
+	}
+	const state = await readState();
+	if (state.cookieSource?.mode === 'browser' && state.cookieSource.browser) {
+		try {
+			const parsed = normalizeBrowserSpec(state.cookieSource.browser);
+			return {mode: 'browser', browser: parsed.spec, label: parsed.label, fromEnv: false};
+		} catch {}
+	}
+	return {mode: 'desktop', browser: null, label: 'Fetchy 内置浏览器', fromEnv: false};
+}
+
+export async function setCookieSource(target) {
+	const normalized = String(target || '')
+		.trim()
+		.toLowerCase();
+	const state = await readState();
+	if (!normalized || normalized === 'desktop' || normalized === 'auto' || normalized === 'fetchy') {
+		state.cookieSource = {mode: 'desktop'};
+		await saveState(state);
+		return {mode: 'desktop', browser: null, label: 'Fetchy 内置浏览器'};
+	}
+	const parsed = normalizeBrowserSpec(target);
+	state.cookieSource = {mode: 'browser', browser: parsed.spec};
+	await saveState(state);
+	return {mode: 'browser', browser: parsed.spec, label: parsed.label};
+}
 
 function findPythonForCookies() {
 	const ytdlp = ytDlpCommand();
@@ -374,10 +394,35 @@ function findPythonForCookies() {
 	return findExecutable('python3') ?? 'python3';
 }
 
-export async function extractExternalBrowserCookies(browser, hosts) {
+export async function detectLocalBrowsers() {
 	const script = fileURLToPath(new URL('../src/browser-cookies.py', import.meta.url));
 	const python = findPythonForCookies();
-	const result = await runProcess(python, [script, browser, hosts.join(',')], {
+	try {
+		const result = await runProcess(python, [script, '--list-browsers'], {
+			timeoutMs: 10000,
+			maxOutputBytes: 512 * 1024,
+		});
+		if (result.code !== 0) return [];
+		const payload = JSON.parse(result.stdout);
+		return Array.isArray(payload?.browsers) ? payload.browsers : [];
+	} catch {
+		return [];
+	}
+}
+
+export async function extractExternalBrowserCookies(
+	browserSpec,
+	hosts,
+	{nonInteractive = false, sessionNames = [], allProfiles = false} = {},
+) {
+	const parsed = normalizeBrowserSpec(browserSpec);
+	const script = fileURLToPath(new URL('../src/browser-cookies.py', import.meta.url));
+	const python = findPythonForCookies();
+	const args = [script, parsed.spec, hosts.join(',')];
+	if (nonInteractive) args.push('--non-interactive');
+	if (allProfiles) args.push('--all-profiles');
+	if (sessionNames.length) args.push('--session-names', sessionNames.join(','));
+	const result = await runProcess(python, args, {
 		timeoutMs: 30000,
 		maxOutputBytes: 4 * 1024 * 1024,
 	});
@@ -390,7 +435,7 @@ export async function extractExternalBrowserCookies(browser, hosts) {
 		const message =
 			typeof payload?.message === 'string' && payload.message
 				? payload.message
-				: `无法从 ${BROWSER_LABELS[browser] ?? browser} 读取登录信息。`;
+				: `无法从 ${parsed.label} 读取登录信息。`;
 		throw new EngineError(code, message);
 	}
 	return payload.cookies.filter(
@@ -402,8 +447,211 @@ export async function extractExternalBrowserCookies(browser, hosts) {
 	);
 }
 
+async function resolveScope(input) {
+	const account = await findAccount(input);
+	if (account.site !== 'xiaohongshu') return {account, hosts: account.hosts};
+	const {url} = sessionTarget(URL.canParse(input) ? input : account.url);
+	const scope = loginScopes(account).find((s) => s.hosts.includes(url.hostname));
+	if (!scope) return {account, hosts: []};
+	return {account: scope, hosts: [url.hostname]};
+}
+
+async function requestCookies(
+	input,
+	{
+		readCookies = readSiteCookies,
+		fromBrowser,
+		extractCookies = extractExternalBrowserCookies,
+		cookieSource,
+		nonInteractive,
+	} = {},
+) {
+	const {account, hosts} = await resolveScope(input);
+	if (!hosts.length) return {account, cookies: [], source: 'none'};
+
+	const interactiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+	// Explicit per-command -b/--from-browser in an interactive terminal may request Keychain consent;
+	// implicit env/saved defaults and all background/non-TTY callers strictly avoid GUI prompts.
+	const explicitFlag = fromBrowser?.trim();
+	if (explicitFlag) {
+		const parsed = normalizeBrowserSpec(explicitFlag);
+		const raw = await extractCookies(parsed.spec, hosts, {
+			nonInteractive: nonInteractive ?? !interactiveTty,
+			sessionNames: account.session ?? [],
+		});
+		return {
+			account,
+			cookies: cookiesForHosts(raw, hosts),
+			source: 'browser',
+			sourceLabel: parsed.label,
+			explicit: true,
+		};
+	}
+
+	const envBrowser = process.env.FETCHY_COOKIES_FROM_BROWSER?.trim();
+	const configured = envBrowser
+		? {mode: 'browser', browser: envBrowser, fromEnv: true}
+		: cookieSource !== undefined
+			? cookieSource
+			: readCookies === readSiteCookies
+				? await getCookieSource()
+				: {mode: 'desktop'};
+
+	if (configured?.mode === 'browser' && configured.browser) {
+		try {
+			const parsed = normalizeBrowserSpec(configured.browser);
+			const raw = await extractCookies(parsed.spec, hosts, {
+				nonInteractive: nonInteractive ?? true,
+				sessionNames: account.session ?? [],
+			});
+			const filtered = cookiesForHosts(raw, hosts);
+			if (sessionDigest(account, filtered)) {
+				return {
+					account,
+					cookies: filtered,
+					source: 'browser',
+					sourceLabel: parsed.label,
+					explicit: false,
+				};
+			}
+		} catch (error) {
+			// Fall back to desktop WebKit store if configured browser has no cookies or needs Keychain
+			// authorization so background/native downloads never stall on a GUI prompt.
+			const desktopCookies = cookiesForHosts(await readCookies({...account, hosts}), hosts);
+			if (sessionDigest(account, desktopCookies)) {
+				return {
+					account,
+					cookies: desktopCookies,
+					source: 'desktop',
+					sourceLabel: 'Fetchy 内置浏览器',
+					explicit: false,
+				};
+			}
+			if (
+				interactiveTty &&
+				['keychain_interaction_required', 'permission_denied'].includes(error?.code)
+			)
+				throw error;
+			return {account, cookies: [], source: 'none', explicit: false};
+		}
+	}
+
+	const cookies = cookiesForHosts(await readCookies({...account, hosts}), hosts);
+	return {account, cookies, source: 'desktop', sourceLabel: 'Fetchy 内置浏览器', explicit: false};
+}
+
 /**
- * Import cookies for a single site from a local browser (Chrome, Safari, etc.)
+ * Give `action` a temporary cookies file for this site only while it runs.
+ * Without a sign-in, `action` runs without one. A rejected sign-in marks the
+ * desktop account expired and is reported as `login_expired`.
+ */
+export async function withSiteCookies(
+	input,
+	action,
+	{
+		readCookies = readSiteCookies,
+		fromBrowser,
+		extractCookies = extractExternalBrowserCookies,
+		cookieSource,
+		onAuthSource,
+	} = {},
+) {
+	let account, cookies, source, sourceLabel, explicit;
+	try {
+		({account, cookies, source, sourceLabel, explicit} = await requestCookies(input, {
+			readCookies,
+			fromBrowser,
+			extractCookies,
+			cookieSource,
+		}));
+	} catch (error) {
+		if (
+			fromBrowser ||
+			[
+				'invalid_options',
+				'permission_denied',
+				'browser_not_found',
+				'keychain_interaction_required',
+			].includes(error?.code)
+		)
+			throw error;
+		return action(undefined);
+	}
+	const signedIn = Boolean(sessionDigest(account, cookies));
+	// Explicit --from-browser lends fresh site cookies even when the extractor only needs
+	// non-logged-in session cookies (e.g. Douyin); implicit/desktop sources still require sign-in.
+	if (!signedIn && !(explicit && source === 'browser' && cookies.length > 0))
+		return action(undefined);
+	try {
+		onAuthSource?.({site: account.site, label: account.label, source, sourceLabel, signedIn});
+	} catch {}
+	const dir = await mkdtemp(path.join(tmpdir(), 'fetchy-session-'));
+	const file = path.join(dir, 'cookies.txt');
+	try {
+		await writeFile(file, netscapeCookies(cookies), {mode: 0o600});
+		return await action(file);
+	} catch (error) {
+		// Only a refused sign-in marks the site expired. Paid or members-only content
+		// (premium_required) and a missing browser session (session_required) do not.
+		if (signedIn && ['auth_required', 'login_required'].includes(error.code)) {
+			if (source === 'desktop') {
+				await markExpired(account, {readCookies: async () => cookies});
+				throw new EngineError(
+					'login_expired',
+					`${account.label} 的登录已过期，请运行 fetchy auth import ${account.site} 或 fetchy login ${account.site} 重新登录后重试。`,
+				);
+			}
+			throw new EngineError(
+				'login_expired',
+				`${sourceLabel ?? '浏览器'} 中的 ${account.label} 登录态已过期，请先在该浏览器重新登录 ${account.label} 后重试。`,
+			);
+		}
+		throw error;
+	} finally {
+		await rm(dir, {recursive: true, force: true});
+	}
+}
+
+/** The Cookie header for one request to `url`, from that site's sign-in only. */
+export async function siteCookieHeader(
+	url,
+	{readCookies = readSiteCookies, fromBrowser, extractCookies = extractExternalBrowserCookies} = {},
+) {
+	try {
+		const {account, cookies} = await requestCookies(url, {
+			readCookies,
+			fromBrowser,
+			extractCookies,
+			nonInteractive: true,
+		});
+		return sessionDigest(account, cookies) ? cookieHeader(cookies, url) : '';
+	} catch {
+		return '';
+	}
+}
+
+async function writeToDesktopStore(account, cookies) {
+	const binary = path.join(await appBundle(), 'Contents/MacOS/Fetchy');
+	const result = await runProcess(
+		binary,
+		['import-cookies', account.profile, account.hosts.join(',')],
+		{
+			input: JSON.stringify(cookies),
+			timeoutMs: 30000,
+			maxOutputBytes: 64 * 1024,
+		},
+	);
+	let payload;
+	try {
+		payload = JSON.parse(result.stdout);
+	} catch {}
+	if (result.code !== 0 || !payload?.ok) {
+		throw new EngineError('browser_unavailable', '无法将登录信息写入 Fetchy 内置浏览器。');
+	}
+}
+
+/**
+ * Import cookies for a single site from a local browser (Ego Lite, Chrome, Safari, etc.)
  * into Fetchy's shared WebKit data store so desktop, extension and CLI share the session.
  */
 export async function importBrowserCookies(
@@ -415,53 +663,42 @@ export async function importBrowserCookies(
 		writeCookies,
 	} = {},
 ) {
-	const normalized = String(browser || '')
-		.trim()
-		.toLowerCase();
-	if (!IMPORT_BROWSERS.includes(normalized)) {
-		throw new EngineError('invalid_options', '请选择 Chrome、Safari、Edge、Firefox 或 Brave。');
+	const parsed = normalizeBrowserSpec(browser);
+	if (
+		String(input || '')
+			.trim()
+			.toLowerCase() === 'all'
+	) {
+		return importAllBrowserCookies(parsed.spec, {extractCookies, readCookies, writeCookies});
 	}
 	const account = await findAccount(input);
-	const cookies = (await extractCookies(normalized, account.hosts)).filter(
+	const cookies = (
+		await extractCookies(parsed.spec, account.hosts, {
+			sessionNames: account.session ?? [],
+		})
+	).filter(
 		(c) =>
 			typeof c?.name === 'string' &&
 			typeof c.value === 'string' &&
 			typeof c.domain === 'string' &&
 			account.hosts.some((h) => matchesCookieHost(h, c.domain)),
 	);
-	const browserLabel = BROWSER_LABELS[normalized] ?? normalized;
 	if (!cookies.length) {
 		throw new EngineError(
 			'auth_required',
-			`${browserLabel} 中未找到 ${account.label} 的登录信息，请先在 ${browserLabel} 登录该站。`,
+			`${parsed.label} 中未找到 ${account.label} 的登录信息，请先在 ${parsed.label} 登录该站。`,
 		);
 	}
 	if (account.session?.length && !sessionDigest(account, cookies)) {
 		throw new EngineError(
 			'auth_required',
-			`${browserLabel} 中只有 ${account.label} 的访客 Cookie，请先在 ${browserLabel} 完成登录。`,
+			`${parsed.label} 中只有 ${account.label} 的访客 Cookie，请先在 ${parsed.label} 完成登录。`,
 		);
 	}
 	if (writeCookies) {
 		await writeCookies(account, cookies);
 	} else {
-		const binary = path.join(await appBundle(), 'Contents/MacOS/Fetchy');
-		const result = await runProcess(
-			binary,
-			['import-cookies', account.profile, account.hosts.join(',')],
-			{
-				input: JSON.stringify(cookies),
-				timeoutMs: 30000,
-				maxOutputBytes: 64 * 1024,
-			},
-		);
-		let payload;
-		try {
-			payload = JSON.parse(result.stdout);
-		} catch {}
-		if (result.code !== 0 || !payload?.ok) {
-			throw new EngineError('browser_unavailable', '无法将登录信息写入 Fetchy 内置浏览器。');
-		}
+		await writeToDesktopStore(account, cookies);
 	}
 	await forgetAccount(account);
 	const status = await accountStatus(account, {readCookies});
@@ -469,8 +706,85 @@ export async function importBrowserCookies(
 		imported: true,
 		site: account.site,
 		label: account.label,
-		browser: normalized,
+		browser: parsed.spec,
 		count: cookies.length,
 		status: status.status,
+	};
+}
+
+/**
+ * Import cookies for all known (and custom) sites from a local browser in one pass,
+ * avoiding repeated keychain lookups or database copies.
+ */
+export async function importAllBrowserCookies(
+	browser = 'chrome',
+	{
+		extractCookies = extractExternalBrowserCookies,
+		readCookies = readSiteCookies,
+		writeCookies,
+	} = {},
+) {
+	const parsed = normalizeBrowserSpec(browser);
+	const state = await readState();
+	const accountsMap = new Map();
+	for (const row of [...KNOWN_SITES, ...state.custom]) {
+		const account = describe(row);
+		if (!accountsMap.has(account.profile)) accountsMap.set(account.profile, account);
+	}
+	const accounts = [...accountsMap.values()];
+	const allHosts = [...new Set(accounts.flatMap((a) => a.hosts))];
+	const allSessionNames = [...new Set(accounts.flatMap((a) => a.session ?? []))];
+	const allCookies = await extractCookies(parsed.spec, allHosts, {
+		allProfiles: true,
+		sessionNames: allSessionNames,
+	});
+
+	const results = [];
+	for (const account of accounts) {
+		const siteCookies = allCookies.filter(
+			(c) =>
+				typeof c?.name === 'string' &&
+				typeof c.value === 'string' &&
+				typeof c.domain === 'string' &&
+				account.hosts.some((h) => matchesCookieHost(h, c.domain)),
+		);
+		if (!siteCookies.length) {
+			results.push({
+				site: account.site,
+				label: account.label,
+				imported: false,
+				count: 0,
+				reason: 'not_found',
+			});
+			continue;
+		}
+		if (account.session?.length && !sessionDigest(account, siteCookies)) {
+			results.push({
+				site: account.site,
+				label: account.label,
+				imported: false,
+				count: 0,
+				reason: 'guest_only',
+			});
+			continue;
+		}
+		if (writeCookies) await writeCookies(account, siteCookies);
+		else await writeToDesktopStore(account, siteCookies);
+		await forgetAccount(account);
+		const status = await accountStatus(account, {readCookies});
+		results.push({
+			site: account.site,
+			label: account.label,
+			imported: true,
+			count: siteCookies.length,
+			status: status.status,
+		});
+	}
+	return {
+		imported: results.some((r) => r.imported),
+		browser: parsed.spec,
+		browserLabel: parsed.label,
+		importedCount: results.filter((r) => r.imported).length,
+		results,
 	};
 }

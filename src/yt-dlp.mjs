@@ -61,7 +61,10 @@ export function classifyEngineError(text = '') {
 	if (/no suitable extractor|unsupported url/i.test(text))
 		return new EngineError('unsupported_content', '此链接未提供本站可保存的媒体。');
 	if (/fresh cookies/i.test(text))
-		return new EngineError('session_required', '平台需要有效浏览器会话，请使用 browser 引擎。');
+		return new EngineError(
+			'session_required',
+			'平台需要有效的浏览器会话或登录态，请导入登录态或使用桌面端会话后重试。',
+		);
 	if (/captcha|verify you|verification|not a bot|sign in to confirm|验证码|验证/i.test(text))
 		return new EngineError('verification_required', '平台要求验证，请在浏览器完成验证后重试。');
 	if (/members.only|premium|purchase|会员/i.test(text))

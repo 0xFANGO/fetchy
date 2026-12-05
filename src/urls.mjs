@@ -1,16 +1,41 @@
 import {siteForHost, unsupportedPlatformMessage} from './sites/index.mjs';
 
+const SHORT_LINK_UA =
+	'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
+
 function fail(code, message) {
 	throw Object.assign(new Error(message), {code});
 }
 
-function readUrl(input) {
+/** Extract the single URL from a direct link, Markdown link or mobile share prose. */
+export function extractSingleUrl(input) {
 	if (typeof input !== 'string' || input.length > 16384)
 		fail('invalid_url', '请提供一个视频链接或分享文案。');
-	const links = input.trim().match(/https?:\/\/[^\s<>"\u3000]+/g) || [];
+	const trimmed = input.trim();
+	// Direct URL without whitespace: parse as-is so valid URLs with CJK paths or query values stay intact.
+	if (/^https?:\/\//i.test(trimmed) && !/[\s<>"\u3000]/.test(trimmed)) {
+		try {
+			return new URL(trimmed.replace(/\\&/g, '&'));
+		} catch {}
+	}
+	const links = trimmed.match(/https?:\/\/[^\s<>"\u3000]+/g) || [];
 	// Accept ordinary share prose and Markdown links without eating URL query values.
+	const SHORT_ASCII_HOSTS = new Set(['v.douyin.com', 'xhslink.com', 'b23.tv', 'youtu.be']);
 	const unique = [
-		...new Set(links.map((s) => s.replace(/[)\]，。！；、]+$/g, '').replace(/\\&/g, '&'))),
+		...new Set(
+			links.map((s) => {
+				let clean = s
+					.replace(/[)\]，。！；、]+(?:[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*)?$/u, '')
+					.replace(/\\&/g, '&');
+				try {
+					const u = new URL(clean);
+					if (!u.search && SHORT_ASCII_HOSTS.has(u.hostname.toLowerCase())) {
+						clean = clean.replace(/[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*$/u, '');
+					}
+				} catch {}
+				return clean;
+			}),
+		),
 	];
 	if (unique.length !== 1) fail('invalid_url', '每次请提供一个视频链接。');
 	let url;
@@ -40,7 +65,7 @@ function targetForUrl(url) {
 }
 
 export function normalizeUrl(input) {
-	return targetForUrl(readUrl(input));
+	return targetForUrl(extractSingleUrl(input));
 }
 
 export function matchingTarget(input, target) {
@@ -63,6 +88,7 @@ export async function resolveTarget(input, {signal, fetchImpl = fetch} = {}) {
 		try {
 			response = await fetchImpl(target.url, {
 				redirect: 'manual',
+				headers: {'user-agent': SHORT_LINK_UA},
 				signal: AbortSignal.any([AbortSignal.timeout(15000), ...(signal ? [signal] : [])]),
 			});
 		} catch {

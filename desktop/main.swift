@@ -5,7 +5,7 @@ import WebKit
 
 // Hidden modes are run by Node (the CLI and the native worker) and answer on stdout.
 // Every other launch shows the one Fetchy window.
-let hiddenModes: Set<String> = ["logout", "capture", "post", "cookies", "import-cookies", "notify"]
+let hiddenModes: Set<String> = ["logout", "capture", "post", "extract-media", "cookies", "import-cookies", "notify"]
 let openRequest = Notification.Name("app.fetchy.desktop.open")
 let openAcknowledged = Notification.Name("app.fetchy.desktop.opened")
 let siteLoggedOut = Notification.Name("app.fetchy.desktop.logout")
@@ -289,6 +289,26 @@ func otherWindowInstance() -> NSRunningApplication? {
     }
     if mode == "import-cookies", args.count == 3 {
       importCookies(id, hosts: Set(args[2].split(separator: ",").map(String.init)))
+      return
+    }
+    if mode == "extract-media", args.count == 6,
+      let url = URL(string: args[2]), let host = url.host,
+      url.scheme == "https"
+        || (url.scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)),
+      url.user == nil, url.password == nil,
+      ["xiaohongshu", "douyin"].contains(args[3])
+    {
+      let hosts = Set(args[5].split(separator: ",").map(String.init))
+      Task { @MainActor [weak self] in
+        await migrateLegacyProfileIfNeeded(id, hosts: hosts)
+        self?.session = BrowserSession(
+          url, profile: id,
+          hosts: hosts,
+          readingPost: false,
+          destination: nil,
+          extractPlatform: args[3],
+          extractId: args[4])
+      }
       return
     }
     guard

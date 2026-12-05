@@ -386,3 +386,44 @@ export async function captureWithSession(input, options = {}) {
 		},
 	};
 }
+
+/** Extract verified playback candidates for Douyin/Xiaohongshu via the signed-in WebKit store. */
+export async function extractMediaWithSession(target, options = {}) {
+	if (!target || !['xiaohongshu', 'douyin'].includes(target.platform) || !target.id)
+		throw new EngineError('unsupported_platform', '当前页面媒体提取仅支持小红书和抖音。');
+	const {url, hosts, profile} = sessionTarget(target.url);
+	const binary = path.join(await appBundle(), 'Contents/MacOS/Fetchy');
+	const result = await runProcess(
+		binary,
+		['extract-media', profile, url.href, target.platform, target.id, hosts.join(',')],
+		{
+			signal: options.signal,
+			timeoutMs: Math.min(options.timeoutMs ?? 45000, 45000),
+			maxOutputBytes: 8 * 1024 * 1024,
+		},
+	);
+	let payload;
+	try {
+		payload = JSON.parse(result.stdout);
+	} catch {}
+	if (result.code !== 0 || !payload?.ok || !payload?.media) {
+		const code = Object.hasOwn(messages, payload?.error)
+			? payload.error
+			: payload?.error === 'identity_mismatch'
+				? 'identity_mismatch'
+				: 'no_formats';
+		const message =
+			code === 'identity_mismatch'
+				? '浏览器打开的页面与目标作品不一致。'
+				: (messages[code] ?? messages.no_formats);
+		throw new EngineError(code, message);
+	}
+	return {
+		resolvedUrl: typeof payload.resolvedUrl === 'string' ? payload.resolvedUrl : url.href,
+		media: payload.media,
+		referer: typeof payload.resolvedUrl === 'string' ? payload.resolvedUrl : url.href,
+		...(typeof payload.userAgent === 'string' && payload.userAgent
+			? {userAgent: payload.userAgent}
+			: {}),
+	};
+}

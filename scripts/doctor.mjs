@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Reports which local dependencies the download core and the extension can
+// Reports which local dependencies the download core, CLI and desktop app can
 // find, with an install hint for each missing one. Exit code 1 when a
 // required tool is missing so it can gate setup scripts.
 import {access, constants} from 'node:fs/promises';
@@ -65,6 +65,52 @@ const checks = [
 		hint: hint('ffmpeg', 'ships with FFmpeg'),
 	},
 	{
+		name: 'Fetchy CLI',
+		required: false,
+		async find() {
+			const where = findExecutable('fetchy');
+			return where ? {where, detail: 'on PATH'} : null;
+		},
+		hint: 'ln -sf "$(pwd)/bin/fetchy.mjs" ~/.local/bin/fetchy  (or npm link)',
+	},
+	{
+		name: 'Fetchy.app',
+		required: false,
+		async find() {
+			if (!mac) return {where: 'n/a', detail: 'desktop app supports macOS only'};
+			try {
+				const {appBundle} = await import('../bin/desktop.mjs');
+				const where = await appBundle();
+				return {where, detail: 'shared WebKit session store'};
+			} catch {
+				return null;
+			}
+		},
+		hint: 'npm run desktop:build',
+	},
+	{
+		name: 'Browsers',
+		required: false,
+		async find() {
+			try {
+				const {detectLocalBrowsers, getCookieSource} = await import('../bin/accounts.mjs');
+				const [source, browsers] = await Promise.all([getCookieSource(), detectLocalBrowsers()]);
+				const sourceText = source.browser
+					? `default: ${source.label} (${source.browser})${source.fromEnv ? ' [env]' : ''}`
+					: 'default: Fetchy desktop WebKit';
+				if (!browsers.length)
+					return {where: sourceText, detail: 'no local browser profiles detected'};
+				const list = browsers
+					.map((b) => (b.defaultProfile ? `${b.id} (${b.defaultProfile})` : b.id))
+					.join(', ');
+				return {where: list, detail: sourceText};
+			} catch {
+				return null;
+			}
+		},
+		hint: 'fetchy auth use <browser> or fetchy auth import all --from <browser>',
+	},
+	{
 		name: 'Native host',
 		required: false,
 		async find() {
@@ -82,21 +128,44 @@ const checks = [
 	},
 ];
 
-let failed = false;
-for (const check of checks) {
-	const found = await check.find();
-	const ok = found && !found.error;
-	if (!ok && check.required) failed = true;
-	const mark = ok ? 'OK ' : check.required ? 'MISSING' : 'optional';
-	console.log(
-		`${mark.padEnd(8)} ${check.name.padEnd(12)} ${ok ? found.where : (found?.error ?? '')}`,
-	);
-	if (ok && found.detail) console.log(`${''.padEnd(21)}${found.detail}`);
-	if (!ok) console.log(`${''.padEnd(21)}→ ${check.hint}`);
+export async function runDoctor({json = false} = {}) {
+	let failed = false;
+	const report = [];
+	for (const check of checks) {
+		const found = await check.find();
+		const ok = Boolean(found && !found.error);
+		if (!ok && check.required) failed = true;
+		report.push({
+			name: check.name,
+			required: check.required,
+			ok,
+			where: ok ? found.where : null,
+			detail: ok ? (found.detail ?? null) : null,
+			error: found?.error ?? null,
+			hint: ok ? null : check.hint,
+		});
+		if (!json) {
+			const mark = ok ? 'OK ' : check.required ? 'MISSING' : 'optional';
+			console.log(
+				`${mark.padEnd(8)} ${check.name.padEnd(12)} ${ok ? found.where : (found?.error ?? '')}`,
+			);
+			if (ok && found.detail) console.log(`${''.padEnd(21)}${found.detail}`);
+			if (!ok) console.log(`${''.padEnd(21)}→ ${check.hint}`);
+		}
+	}
+	if (json) {
+		console.log(JSON.stringify({ok: !failed, checks: report}, null, 2));
+	} else {
+		console.log(
+			failed
+				? '\nInstall the missing tools above, then run `fetchy doctor` again.'
+				: '\nAll required tools found.',
+		);
+	}
+	process.exitCode = failed ? 1 : 0;
+	return {ok: !failed, checks: report};
 }
-console.log(
-	failed
-		? '\nInstall the missing tools above, then run `npm run doctor` again.'
-		: '\nAll required tools found.',
-);
-process.exitCode = failed ? 1 : 0;
+
+if (!globalThis.__FETCHY_DOCTOR_NO_AUTORUN__) {
+	await runDoctor({json: process.argv.includes('--json')});
+}

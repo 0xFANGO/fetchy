@@ -40,16 +40,20 @@ The registry also includes single-link adapters for Facebook, TikTok, Bluesky, R
 Build a double-clickable Fetchy.app with `npm run desktop:build` on macOS 14 or later. It is one window with three areas: the library as a cover grid or list where you can select, rename, reveal in Finder or delete works, a built-in browser with the same side column as the extension, and accounts. Sign in to a site once under accounts; the extension, the CLI and the app then use that sign-in for downloads. The library requires Node 22.13 or later. [Desktop setup](docs/desktop.md) · [Archive format and commands](docs/library.md)
 
 ```sh
-fetchy '<URL>'                       # save to the library (same as fetchy get)
+fetchy '<URL or share text>'         # save to the library (same as fetchy get)
 fetchy get '<URL>' -o ./downloads    # also copy the file to a folder; --audio for sound only
+fetchy get '<URL>' -b chrome         # inherit cookies from a local browser (or --no-cookies)
 fetchy get -i links.txt              # one link per line, one JSON result per line
 fetchy info '<URL>'
+fetchy auth                          # show default cookie source, site status & local browsers
+fetchy auth import all --from chrome # import signed-in site cookies from a local browser
+fetchy auth use chrome               # set default CLI cookie source (chrome, ego, arc, safari, desktop…)
 fetchy login bilibili                # sign in inside the desktop app; also logout, accounts
 fetchy folders bilibili              # list folders; fetchy sync <folder link> saves one
-fetchy list                          # also search <keyword> and retry [task ID]
+fetchy list                          # also search <keyword>, retry [task ID], doctor
 ```
 
-From a source checkout, run `node bin/fetchy.mjs` in place of `fetchy`. `fetchy help all` lists the older `resolve`, `download`, `browse`, `batch` and `library …` commands, which keep working. `get` prints a JSON result with its task ID and local path. Partial archives and failed downloads make its exit status nonzero. To save posts with your browser's own session, open the extension on the original post or collection. Archive pages preserve available text and ordered attachments, including a record of missing content. [Web media and validation](docs/web-media.md)
+From a source checkout, run `node bin/fetchy.mjs` in place of `fetchy`. `fetchy help all` lists the older `resolve`, `download`, `browse`, `batch` and `library …` commands, which keep working. Interactive terminals show a human-readable summary and live progress; pipes and `--json` output raw JSON with task ID and local path. Partial archives and failed downloads make its exit status nonzero. To save posts with your browser's own session, open the extension on the original post or collection. Archive pages preserve available text and ordered attachments, including a record of missing content. [Web media and validation](docs/web-media.md)
 
 ## Requirements
 

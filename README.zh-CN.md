@@ -38,16 +38,20 @@ https://github.com/user-attachments/assets/e5ebb617-7dd1-4369-b044-b7e8900cb662
 在 macOS 14 及以上运行 `npm run desktop:build` 即可构建可双击的 Fetchy.app。桌面端只有一个窗口，分三个区：资料库（封面或列表显示，可多选后打开、在访达中显示、重命名或删除）、带右侧栏的内置浏览器、账号。在「账号」里登录一次，扩展、命令行和桌面端下载时都会用到。资料库需要 Node 22.13 或更高版本。[桌面端设置](docs/desktop.md) · [收藏清单与命令](docs/library.md)
 
 ```sh
-fetchy '<链接>'                      # 保存到资料库，同 fetchy get
+fetchy '<链接或分享文案>'             # 保存到资料库，同 fetchy get
 fetchy get '<链接>' -o ./downloads   # 另存一份到目录；--audio 只要音频
+fetchy get '<链接>' -b chrome        # 临时继承本机浏览器登录态（也支持 --no-cookies）
 fetchy get -i links.txt              # 每行一个链接，逐条输出 JSON
 fetchy info '<链接>'
+fetchy auth                          # 查看默认登录态来源、各站状态与检测到的本机浏览器
+fetchy auth import all --from chrome # 从本机浏览器一键导入已登录站点 Cookie
+fetchy auth use chrome               # 设置 CLI 默认登录态来源（chrome、ego、arc、safari、desktop 等）
 fetchy login bilibili                # 在桌面端登录；另有 logout、accounts
 fetchy folders bilibili              # 列出收藏夹；fetchy sync <收藏夹链接> 保存整个收藏夹
-fetchy list                          # 另有 search <关键词>、retry [任务ID]
+fetchy list                          # 另有 search <关键词>、retry [任务ID]、doctor
 ```
 
-在源码目录里用 `node bin/fetchy.mjs` 代替 `fetchy`。`fetchy help all` 列出旧命令 `resolve`、`download`、`browse`、`batch` 和 `library …`，它们仍可使用。`get` 输出包含任务 ID 和本地路径的 JSON，遇到部分保存或失败时返回非零。用当前浏览器的登录状态保存图文或收藏夹，可在原帖或列表页打开扩展。离线页面保留可读正文、附件顺序及缺失项。[通用网页与验证](docs/web-media.md)
+在源码目录里用 `node bin/fetchy.mjs` 代替 `fetchy`。`fetchy help all` 列出旧命令 `resolve`、`download`、`browse`、`batch` 和 `library …`，它们仍可使用。交互终端默认输出可读摘要与实时进度，管道或加 `--json` 输出原始 JSON，遇到部分保存或失败时返回非零。用当前浏览器的登录状态保存图文或收藏夹，可在原帖或列表页打开扩展。离线页面保留可读正文、附件顺序及缺失项。[通用网页与验证](docs/web-media.md)
 
 ## 环境要求
 

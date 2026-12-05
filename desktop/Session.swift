@@ -8,7 +8,10 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
   let hosts: Set<String>
   let destination: URL?
   let readingPost: Bool
-  var interactive: Bool { destination == nil && !readingPost }
+  let extractPlatform: String?
+  let extractId: String?
+  var extractingMedia: Bool { extractPlatform != nil && extractId != nil }
+  var interactive: Bool { destination == nil && !readingPost && !extractingMedia }
   let view: WKWebView
   var window: NSWindow?
   var download: WKDownload?
@@ -19,11 +22,16 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
   var observation: NSKeyValueObservation?
   let limit: Int64 = 2 * 1024 * 1024 * 1024
 
-  init(_ url: URL, profile: UUID, hosts: Set<String>, readingPost: Bool, destination: URL?) {
+  init(
+    _ url: URL, profile: UUID, hosts: Set<String>, readingPost: Bool, destination: URL?,
+    extractPlatform: String? = nil, extractId: String? = nil
+  ) {
     input = url
     self.hosts = hosts
     self.readingPost = readingPost
     self.destination = destination
+    self.extractPlatform = extractPlatform
+    self.extractId = extractId
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = sharedBrowserStore()
     configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -130,7 +138,7 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
       return
     }
     let mime = response.response.mimeType?.lowercased() ?? ""
-    if readingPost && !["text/html", "application/xhtml+xml"].contains(mime) {
+    if (readingPost || extractingMedia) && !["text/html", "application/xhtml+xml"].contains(mime) {
       decisionHandler(.cancel)
       fail("no_formats")
       return
@@ -151,13 +159,16 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
     if readingPost && tries == 0 {
       tries = 1
       inspectPost()
+    } else if extractingMedia && tries == 0 {
+      tries = 1
+      inspectMedia()
     }
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     if interactive {
       window?.title = "Fetchy Browser · " + (webView.url?.host ?? "")
-    } else if !readingPost {
+    } else if !readingPost && !extractingMedia {
       inspectPage()
     }
   }
@@ -213,6 +224,46 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
         return
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.inspectPost() }
+    }
+  }
+
+  func inspectMedia() {
+    guard !finished, sameSite(view.url),
+      let platform = extractPlatform, let expectedId = extractId,
+      let file = Bundle.main.url(forResource: "extract-media", withExtension: "js"),
+      let script = try? String(contentsOf: file, encoding: .utf8)
+    else {
+      fail("unavailable")
+      return
+    }
+    view.callAsyncJavaScript(
+      script, arguments: ["platform": platform, "expectedId": expectedId], in: nil, in: .page
+    ) { [weak self] result in
+      guard let self, !self.finished, self.sameSite(self.view.url) else { return }
+      if case .success(let value) = result, let info = value as? [String: Any] {
+        if info["ok"] as? Bool == true, let media = info["media"] as? [String: Any],
+          let observed = self.view.url?.absoluteString
+        {
+          self.finished = true
+          Self.respond([
+            "ok": true,
+            "resolvedUrl": observed,
+            "media": media,
+            "userAgent": info["userAgent"] as? String ?? "",
+          ])
+        }
+        let shouldRetry = info["retry"] as? Bool ?? false
+        if !shouldRetry, let err = info["error"] as? String, !err.isEmpty {
+          self.fail(err)
+          return
+        }
+      }
+      self.tries += 1
+      if self.tries >= 45 {
+        self.fail("no_formats")
+        return
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.inspectMedia() }
     }
   }
 

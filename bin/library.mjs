@@ -15,7 +15,8 @@ import {
 } from '../src/library/index.mjs';
 import {problem} from '../src/library/storage.mjs';
 import {fetchPostPage} from '../src/library/post-pages.mjs';
-import {siteCookieHeader, withSiteCookies} from './accounts.mjs';
+import {normalizeBrowserSpec, siteCookieHeader, withSiteCookies} from './accounts.mjs';
+import {formatLibraryList, isHumanOutput} from './format.mjs';
 
 // A worker in this process reads post pages itself, with that site's desktop sign-in.
 const workerOptions = {
@@ -180,17 +181,35 @@ async function cancellable(work) {
 
 /** The short commands on the help's first screen. */
 export async function runShortCommand(action, args) {
-	const [input, ...extra] = args;
+	const {values, positionals} = parseArgs({
+		args,
+		strict: true,
+		allowPositionals: true,
+		options: {
+			json: {type: 'boolean'},
+			'from-browser': {type: 'string', short: 'b'},
+		},
+	});
+	if (values['from-browser']) normalizeBrowserSpec(values['from-browser']);
+	const [input, ...extra] = positionals;
 	if (extra.length) throw problem('invalid_arguments', 'Too many arguments.');
 	switch (action) {
-		case 'list':
+		case 'list': {
 			if (input) throw problem('invalid_arguments', 'fetchy list takes no arguments.');
-			console.log(JSON.stringify((await searchLibrary({})).map(brief), null, 2));
+			const rows = (await searchLibrary({})).map(brief);
+			console.log(
+				isHumanOutput(values.json) ? formatLibraryList(rows) : JSON.stringify(rows, null, 2),
+			);
 			return;
-		case 'search':
+		}
+		case 'search': {
 			if (!input) throw problem('invalid_arguments', '请提供关键词。');
-			console.log(JSON.stringify((await searchLibrary({query: input})).map(brief), null, 2));
+			const rows = (await searchLibrary({query: input})).map(brief);
+			console.log(
+				isHumanOutput(values.json) ? formatLibraryList(rows) : JSON.stringify(rows, null, 2),
+			);
 			return;
+		}
 		case 'retry': {
 			let id = input;
 			if (!id) {
@@ -213,8 +232,13 @@ export async function runShortCommand(action, args) {
 						: '命令行目前只能同步 B站收藏夹。其他网站请在浏览器打开收藏夹，用 Fetchy 右侧栏保存。',
 				);
 			await cancellable((signal) =>
-				withSiteCookies('https://www.bilibili.com/', (file) =>
-					runLibraryCommand([action, input, ...(file ? ['--cookies-file', file] : [])], {signal}),
+				withSiteCookies(
+					'https://www.bilibili.com/',
+					(file) =>
+						runLibraryCommand([action, input, ...(file ? ['--cookies-file', file] : [])], {
+							signal,
+						}),
+					{fromBrowser: values['from-browser']},
 				),
 			);
 			return;
