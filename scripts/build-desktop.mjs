@@ -13,6 +13,7 @@ import {captureSocialPost} from '../extension/social-post.mjs';
 import {isCollectionRoute, readPostPage} from '../extension/archive-source.mjs';
 import {installBrowserCompat} from '../src/browser-compat.mjs';
 import {installMediaSniffer} from '../src/browser-sniffer.mjs';
+import {extractPageMedia} from '../src/page-extract.mjs';
 import {runProcess} from '../src/process.mjs';
 
 if (process.platform !== 'darwin')
@@ -67,6 +68,20 @@ try {
 		await cp(path.join(root, 'extension', file), path.join(app, 'extension', file));
 	await mkdir(path.join(app, 'desktop'));
 	await cp(path.join(root, 'desktop/bridge.mjs'), path.join(app, 'desktop/bridge.mjs'));
+	await writeFile(
+		path.join(resources, 'extract-media.js'),
+		`if (document.readyState === 'loading') return {ok: false, retry: true};
+		if (document.querySelector('input[type=password]')?.getClientRects().length || /\\/(login|signin|sign_in)(\\/|$)/i.test(location.pathname)) {
+		  return {ok: false, error: 'auth_required'};
+		}
+		try {
+		  const media = (${extractPageMedia.toString()})({platform, expectedId});
+		  return {ok: true, media, userAgent: navigator.userAgent};
+		} catch (err) {
+		  const code = typeof err?.code === 'string' ? err.code : 'no_formats';
+		  return {ok: false, error: code, retry: code === 'browser_state_missing'};
+		}`,
+	);
 	await writeFile(
 		path.join(resources, 'capture-post.js'),
 		`if(document.readyState==='loading') return {type:'unsupported',reason:'source_not_ready'};

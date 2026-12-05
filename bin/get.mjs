@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {parseArgs} from 'node:util';
 import {downloadVideo, resolveVideo, resolveTarget, EngineError} from '../src/index.mjs';
+import {extractSingleUrl} from '../src/urls.mjs';
 import {resolveWithYtDlp, downloadWithYtDlp} from '../src/yt-dlp.mjs';
 import {ytDlpCommand} from '../src/dependencies.mjs';
 import {downloadAudio, resolveAudio} from '../src/audio.mjs';
@@ -15,17 +16,60 @@ import {
 	webIdentity,
 } from '../src/generic-media.mjs';
 import {explicitLocalOrigin, webUrl} from '../src/public-http.mjs';
-import {siteForHost, siteForPlatform} from '../src/sites/index.mjs';
+import {siteForHost, siteForPlatform, usesPageMedia} from '../src/sites/index.mjs';
 import {browserPostTarget} from '../src/sites/page-posts.mjs';
 import {isRednoteHost} from '../src/sites/xiaohongshu.mjs';
 import {videoFilename} from '../src/filenames.mjs';
 import {importLibrary, libraryRoot, searchLibrary} from '../src/library/index.mjs';
 import {entryIdentity, publicUrl, renderWork} from '../src/library/content.mjs';
-import {hasSession, downloadWithSession, captureWithSession} from './desktop.mjs';
-import {siteCookieHeader, withSiteCookies} from './accounts.mjs';
+import {
+	hasSession,
+	downloadWithSession,
+	captureWithSession,
+	extractMediaWithSession,
+} from './desktop.mjs';
+import {normalizeBrowserSpec, siteCookieHeader, withSiteCookies} from './accounts.mjs';
 import {browserHeaders, fetchPostPage} from '../src/library/post-pages.mjs';
+import {createProgress, formatGetResult, formatInfoResult, isHumanOutput} from './format.mjs';
 
 const invalid = (message) => new EngineError('invalid_arguments', message);
+
+const HTTP_SHORT_HOSTS = new Set(['xhslink.com', 'v.douyin.com', 'b23.tv']);
+
+const PAGE_MEDIA_FALLBACK_CODES = [
+	'session_required',
+	'no_formats',
+	'auth_required',
+	'login_expired',
+	'verification_required',
+	'unavailable',
+	'network_error',
+];
+
+const ANON_FALLBACK_CODES = ['no_formats', 'unavailable', 'network_error', 'engine_error'];
+
+/**
+ * Extract a clean URL from a direct link or mobile share prose at the CLI boundary,
+ * upgrading known mobile HTTP short links to HTTPS without weakening core URL checks.
+ */
+export function extractCliUrl(input) {
+	if (typeof input !== 'string') return '';
+	const trimmed = input.trim();
+	if (!trimmed) return '';
+	let candidate = trimmed;
+	try {
+		candidate = extractSingleUrl(trimmed).href;
+	} catch {}
+	try {
+		const parsed = new URL(candidate);
+		if (parsed.protocol === 'http:' && HTTP_SHORT_HOSTS.has(parsed.hostname.toLowerCase())) {
+			parsed.protocol = 'https:';
+			return parsed.href;
+		}
+	} catch {}
+	return candidate;
+}
+
 async function targetFor(input, options) {
 	const u = webUrl(input);
 	const post = browserPostTarget(u);
@@ -33,11 +77,16 @@ async function targetFor(input, options) {
 	if (siteForHost(u.hostname) && !u.port) return resolveTarget(input, options);
 	return {platform: 'web', id: webIdentity(u), url: u.href};
 }
+
 async function media(action, target, input, options) {
 	const downloading = action === 'get';
+	const checkSession = options._hasSession ?? hasSession;
+	const lendCookies = options._withSiteCookies ?? withSiteCookies;
+	const extractMedia = options._extractMedia ?? extractMediaWithSession;
+
 	if (options.audio && (target.platform === 'web' || target.pageOnly))
 		throw invalid('--audio 只支持已适配平台的链接。');
-	if (target.pageOnly && target.platform === 'instagram' && !(await hasSession(input))) {
+	if (target.pageOnly && target.platform === 'instagram' && !(await checkSession(input))) {
 		try {
 			return await (downloading ? downloadWithYtDlp : resolveWithYtDlp)(target, {
 				...options,
@@ -65,7 +114,7 @@ async function media(action, target, input, options) {
 	const signedIn = !options.publicOnly && !options.cookiesFile;
 	if (target.platform === 'web') {
 		// A generic site signed in through Fetchy is read by WebKit with its own storage.
-		if (downloading && signedIn && (await hasSession(input))) {
+		if (downloading && signedIn && (await checkSession(input))) {
 			try {
 				return await downloadWithSession(input, options);
 			} catch (error) {
@@ -96,18 +145,88 @@ async function media(action, target, input, options) {
 			throw e;
 		});
 	};
-	// A site signed in through Fetchy lends its cookies to the downloader for this request only.
+	// A site signed in through Fetchy or a local browser lends its cookies for this request only.
 	if (!signedIn) return run(options.cookiesFile);
+	let lentCookies = false;
+	const runTracked = (cookiesFile) => {
+		lentCookies = Boolean(cookiesFile);
+		return run(cookiesFile);
+	};
 	try {
-		return await withSiteCookies(input, run);
+		return await lendCookies(input, runTracked, {
+			fromBrowser: options.fromBrowser,
+			onAuthSource: (info) => {
+				try {
+					options.onProgress?.({stage: 'auth', ...info});
+				} catch {}
+			},
+		});
 	} catch (error) {
+		const isRednoteAudio =
+			options.audio &&
+			target.platform === 'xiaohongshu' &&
+			isRednoteHost(new URL(target.url).hostname);
+
+		// Platforms whose media URLs live in signed-in page JS state (Douyin, Xiaohongshu)
+		// fall back to Fetchy's signed-in WebKit extractor + browser download engine.
+		if (
+			!options.audio &&
+			usesPageMedia(target.platform) &&
+			PAGE_MEDIA_FALLBACK_CODES.includes(error.code) &&
+			(await checkSession(input))
+		) {
+			try {
+				try {
+					options.onProgress?.({
+						stage: 'extracting',
+						engine: 'browser',
+						reason: '使用已登录会话解析页面媒体',
+					});
+				} catch {}
+				const pageMedia = await extractMedia(target, options);
+				return await (downloading ? downloadVideo : resolveVideo)(target.url, {
+					...options,
+					engine: 'browser',
+					pageMedia,
+				});
+			} catch (browserError) {
+				if (browserError.code === 'no_formats' || browserError.code === 'not_video')
+					throw browserError;
+				if (
+					['verification_required', 'login_required', 'auth_required', 'unavailable'].includes(
+						browserError.code,
+					)
+				)
+					throw browserError;
+			}
+		}
+
+		// When implicit cookies break a public video (e.g. YouTube challenge or stale cookies),
+		// retry once anonymously before surfacing the error.
+		if (
+			lentCookies &&
+			!options.fromBrowser &&
+			!usesPageMedia(target.platform) &&
+			ANON_FALLBACK_CODES.includes(error.code)
+		) {
+			try {
+				try {
+					options.onProgress?.({
+						stage: 'retrying',
+						engine: 'yt-dlp',
+						reason: '带登录态解析失败，尝试匿名方式',
+					});
+				} catch {}
+				const fallbackResult = await run(undefined);
+				return {...fallbackResult, cookieFallback: 'anonymous'};
+			} catch {}
+		}
+
 		if (
 			!downloading ||
-			(options.audio &&
-				target.platform === 'xiaohongshu' &&
-				isRednoteHost(new URL(target.url).hostname)) ||
+			isRednoteAudio ||
 			!['no_formats', 'network_error', 'unavailable'].includes(error.code) ||
-			!(await hasSession(input))
+			!(await checkSession(input))
 		)
 			throw error;
 		return downloadWithSession(input, options);
@@ -159,7 +278,9 @@ async function exportPost(record, root, destination) {
 		throw e;
 	}
 }
+
 async function postFor(target, input, settings, error, action) {
+	const checkSession = settings._hasSession ?? hasSession;
 	const regional = target.platform === 'xiaohongshu' && isRednoteHost(new URL(target.url).hostname);
 	if (!regional && action === 'info' && error.code !== 'no_formats') throw error;
 	let entry;
@@ -176,7 +297,7 @@ async function postFor(target, input, settings, error, action) {
 			entry = await fetchPostPage(
 				{...target, sourceUrl: target.url},
 				{
-					cookieHeader: siteCookieHeader,
+					cookieHeader: (u) => siteCookieHeader(u, {fromBrowser: settings.fromBrowser}),
 					signal: settings.signal,
 					timeoutMs: settings.timeoutMs,
 				},
@@ -189,7 +310,7 @@ async function postFor(target, input, settings, error, action) {
 	} else if (
 		!settings.publicOnly &&
 		!settings.cookiesFile &&
-		((await hasSession(input)) || target.pageOnly)
+		((await checkSession(input)) || target.pageOnly)
 	) {
 		const page = await captureWithSession(input, settings);
 		if (page?.type === 'post') entry = page.entry;
@@ -210,9 +331,10 @@ async function postFor(target, input, settings, error, action) {
 
 /** The durable archive owns one copy. A user-selected output directory gets a named file. */
 export async function getOne(action, input, options = {}) {
-	const localOrigin = explicitLocalOrigin(input, options.allowLocal);
-	const target = await targetFor(input, options);
-	const source = target.platform === 'xiaohongshu' ? target.url : input;
+	const cleanInput = extractCliUrl(input);
+	const localOrigin = explicitLocalOrigin(cleanInput, options.allowLocal);
+	const target = await targetFor(cleanInput, options);
+	const source = target.platform === 'web' ? cleanInput : target.url;
 	const settings = {...options, localOrigin};
 	if (action === 'info') {
 		try {
@@ -260,7 +382,7 @@ export async function getOne(action, input, options = {}) {
 				...settings,
 				headers: {
 					'user-agent': browserHeaders()['user-agent'],
-					referer: new URL(entry.sourceUrl || input).origin + '/',
+					referer: new URL(entry.sourceUrl || source).origin + '/',
 				},
 			});
 			const task = await importLibrary(
@@ -341,6 +463,7 @@ export async function getOne(action, input, options = {}) {
 			...result,
 			platform: entry.platform,
 			id: record.id,
+			title: record.title || entry.title,
 			filepath,
 			taskId: task.id,
 			offlinePage: record.filepath,
@@ -383,6 +506,19 @@ async function readInputs(filename) {
 		.filter(Boolean);
 }
 
+function collapseShareProse(positionals) {
+	if (positionals.length <= 1) return positionals;
+	const hasPlainWord = positionals.some((p) => !/https?:\/\/|^[\w-]+(?:\.[\w-]+)+\//i.test(p));
+	if (!hasPlainWord) return positionals;
+	const joined = positionals.join(' ');
+	try {
+		extractSingleUrl(joined);
+		return [joined];
+	} catch {
+		return positionals;
+	}
+}
+
 export async function runGetCommand(action, args) {
 	const {values, positionals} = parseArgs({
 		args,
@@ -394,14 +530,31 @@ export async function runGetCommand(action, args) {
 			'allow-local': {type: 'boolean'},
 			'max-height': {type: 'string'},
 			'cookies-file': {type: 'string'},
+			'from-browser': {type: 'string', short: 'b'},
+			'no-cookies': {type: 'boolean'},
+			public: {type: 'boolean'},
 			'timeout-ms': {type: 'string'},
 			transport: {type: 'string'},
 			json: {type: 'boolean'},
 		},
 	});
-	const inputs = [...positionals, ...(values.input ? await readInputs(values.input) : [])];
+	const publicOnly = Boolean(values['no-cookies'] || values.public);
+	if (values['cookies-file'] && (values['from-browser'] || publicOnly))
+		throw invalid('不能同时使用 --cookies-file 与 --from-browser / --no-cookies。');
+	if (values['from-browser'] && publicOnly)
+		throw invalid('不能同时使用 --from-browser 与 --no-cookies。');
+	if (values['from-browser']) normalizeBrowserSpec(values['from-browser']);
+
+	const normalizedPositionals = values.input ? positionals : collapseShareProse(positionals);
+	const inputs = [
+		...normalizedPositionals,
+		...(values.input ? await readInputs(values.input) : []),
+	];
 	if (!inputs.length || inputs.length > 10000 || (action === 'info' && inputs.length !== 1))
 		throw invalid('需要有效的链接或 -i 输入文件。');
+	const singleMode = inputs.length === 1 && !values.input && action !== 'batch';
+	const human = isHumanOutput(values.json) && singleMode;
+	const progress = createProgress({json: values.json});
 	const controller = new AbortController();
 	const cancel = () => controller.abort();
 	process.once('SIGINT', cancel);
@@ -413,8 +566,11 @@ export async function runGetCommand(action, args) {
 					audio: values.audio,
 					allowLocal: values['allow-local'],
 					cookiesFile: values['cookies-file'],
+					fromBrowser: values['from-browser'],
+					publicOnly,
 					transport: values.transport,
 					signal: controller.signal,
+					onProgress: (event) => progress.update(event),
 				};
 				for (const [name, key] of [
 					['timeout-ms', 'timeoutMs'],
@@ -427,17 +583,26 @@ export async function runGetCommand(action, args) {
 						opt[key] = n;
 					}
 				const result = await getOne(action === 'info' ? 'info' : 'get', input, opt);
-				console.log(JSON.stringify(result));
+				progress.clear();
+				if (human) {
+					console.log(
+						action === 'info'
+							? formatInfoResult(result)
+							: formatGetResult(result, {usedOutputDir: Boolean(values.output)}),
+					);
+				} else {
+					console.log(JSON.stringify(result));
+				}
 				if (result.status === 'partial') process.exitCode = 1;
 			} catch (e) {
+				progress.clear();
 				const known = e instanceof EngineError || /^[a-z][a-z_]+$/.test(e?.code);
 				const error = {
 					code: known ? e.code : 'engine_error',
 					message: known ? e.message : '无法完成此任务。',
 				};
 				// One link on the command line fails as a command; a list (-i) reports each line.
-				if (inputs.length === 1 && !values.input && action !== 'batch')
-					throw new EngineError(error.code, error.message);
+				if (singleMode) throw new EngineError(error.code, error.message);
 				console.log(JSON.stringify({index: i, sourceUrl: publicUrl(input), error}));
 				process.exitCode = 1;
 			}
@@ -447,6 +612,7 @@ export async function runGetCommand(action, args) {
 			}
 		}
 	} finally {
+		progress.clear();
 		process.removeListener('SIGINT', cancel);
 	}
 }
