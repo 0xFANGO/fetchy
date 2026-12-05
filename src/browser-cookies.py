@@ -307,6 +307,7 @@ def extract_mac_chromium(
     hosts: list[str],
     non_interactive: bool,
     session_names: set[str] | None = None,
+    all_profiles: bool = False,
 ) -> tuple[list[dict], str | None]:
     try:
         from yt_dlp.cookies import (
@@ -359,6 +360,8 @@ def extract_mac_chromium(
     EPOCH_DELTA = 11644473600
 
     fallback: tuple[list[dict], str | None] | None = None
+    merged_by_host: dict[str, tuple[bool, list[dict]]] = {}
+    used_profiles: list[str] = []
     for prof_name, db_path, _ in selected:
         rows: list[dict] = []
         with tempfile.TemporaryDirectory(prefix='fetchy-cookies-') as tmpdir:
@@ -423,11 +426,36 @@ def extract_mac_chromium(
                         pass
         if profile is not None:
             return rows, prof_name
+        if all_profiles:
+            if rows:
+                used_profiles.append(prof_name)
+                for host in hosts:
+                    host_rows = [r for r in rows if matches_host(host, r['domain'])]
+                    if not host_rows:
+                        continue
+                    has_session = bool(
+                        session_names
+                        and any(r['name'] in session_names and r['value'] for r in host_rows)
+                    )
+                    existing = merged_by_host.get(host)
+                    if existing is None or (has_session and not existing[0]):
+                        merged_by_host[host] = (has_session, host_rows)
+            continue
         if rows:
-            if not session_names or any(r["name"] in session_names and r["value"] for r in rows):
+            if not session_names or any(r['name'] in session_names and r['value'] for r in rows):
                 return rows, prof_name
             if fallback is None:
                 fallback = (rows, prof_name)
+    if all_profiles:
+        seen: set[tuple[str, str, str]] = set()
+        merged: list[dict] = []
+        for _, host_rows in merged_by_host.values():
+            for r in host_rows:
+                key = (r['domain'], r['name'], r['path'])
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(r)
+        return merged, ','.join(used_profiles) if used_profiles else selected[0][0]
     return fallback if fallback is not None else ([], selected[0][0])
 
 
@@ -438,6 +466,7 @@ def main() -> None:
         return
 
     non_interactive = False
+    all_profiles = False
     session_names: set[str] = set()
     positional: list[str] = []
     i = 0
@@ -445,6 +474,8 @@ def main() -> None:
         arg = args[i]
         if arg == '--non-interactive':
             non_interactive = True
+        elif arg == '--all-profiles':
+            all_profiles = True
         elif arg == '--session-names' and i + 1 < len(args):
             i += 1
             session_names.update(n.strip() for n in args[i].split(',') if n.strip())
@@ -461,7 +492,7 @@ def main() -> None:
         emit_error('invalid_options', '不支持的浏览器或域名。')
 
     if sys.platform == 'darwin' and browser in MAC_CHROMIUM_CONFIG:
-        rows, used_profile = extract_mac_chromium(browser, profile, hosts, non_interactive, session_names or None)
+        rows, used_profile = extract_mac_chromium(browser, profile, hosts, non_interactive, session_names or None, all_profiles)
         sys.stdout.write(json.dumps({'ok': True, 'browser': browser, 'profile': used_profile, 'cookies': rows}))
         return
 

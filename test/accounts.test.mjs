@@ -436,3 +436,75 @@ test('importAllBrowserCookies extracts once and imports only signed-in sites wit
 		['SAPISID'],
 	);
 });
+
+test('configured cookieSource always runs nonInteractive and falls back to desktop on keychain prompt', async () => {
+	const bilibili = await accounts.findAccount('bilibili');
+	const desktopCookies = [
+		{name: 'SESSDATA', value: 'desktop-ok', domain: '.bilibili.com', path: '/'},
+	];
+	let seenNonInteractive = null;
+	const res = await accounts.withSiteCookies(
+		'https://www.bilibili.com/video/BV1xx411c7mD',
+		async (file) => {
+			assert.ok(file);
+			const text = await readFile(file, 'utf8');
+			assert.match(text, /SESSDATA\tdesktop-ok/);
+			return 'desktop-fallback';
+		},
+		{
+			cookieSource: {mode: 'browser', browser: 'ego'},
+			readCookies: async () => desktopCookies,
+			extractCookies: async (_browser, _hosts, opts) => {
+				seenNonInteractive = opts?.nonInteractive;
+				throw Object.assign(new Error('keychain locked'), {code: 'keychain_interaction_required'});
+			},
+		},
+	);
+	assert.equal(seenNonInteractive, true);
+	assert.equal(res, 'desktop-fallback');
+	assert.equal(
+		(await accounts.accountStatus(bilibili, {readCookies: async () => desktopCookies})).status,
+		'logged_in',
+	);
+});
+
+test('explicit fromBrowser lends fresh non-login cookies (e.g. Douyin guest session)', async () => {
+	let seenAuth = null;
+	const res = await accounts.withSiteCookies(
+		'https://www.douyin.com/video/7123456789012345678',
+		async (file) => {
+			assert.ok(file);
+			const text = await readFile(file, 'utf8');
+			assert.match(text, /ttwid\tfresh-guest/);
+			return 'guest-ok';
+		},
+		{
+			fromBrowser: 'ego',
+			extractCookies: async () => [
+				{name: 'ttwid', value: 'fresh-guest', domain: '.douyin.com', path: '/'},
+			],
+			onAuthSource: (info) => {
+				seenAuth = info;
+			},
+		},
+	);
+	assert.equal(res, 'guest-ok');
+	assert.equal(seenAuth.source, 'browser');
+	assert.equal(seenAuth.signedIn, false);
+});
+
+test('importAllBrowserCookies requests allProfiles and passes union of site sessionNames', async () => {
+	let seenOpts = null;
+	await accounts.importBrowserCookies('all', 'chrome', {
+		extractCookies: async (_browser, _hosts, opts) => {
+			seenOpts = opts;
+			return [];
+		},
+		writeCookies: async () => {},
+		readCookies: async () => [],
+	});
+	assert.equal(seenOpts?.allProfiles, true);
+	assert.ok(Array.isArray(seenOpts?.sessionNames));
+	assert.ok(seenOpts.sessionNames.includes('SESSDATA'));
+	assert.ok(seenOpts.sessionNames.includes('auth_token'));
+});

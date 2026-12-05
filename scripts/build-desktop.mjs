@@ -68,6 +68,8 @@ try {
 		await cp(path.join(root, 'extension', file), path.join(app, 'extension', file));
 	await mkdir(path.join(app, 'desktop'));
 	await cp(path.join(root, 'desktop/bridge.mjs'), path.join(app, 'desktop/bridge.mjs'));
+	await mkdir(path.join(app, 'scripts'));
+	await cp(path.join(root, 'scripts/doctor.mjs'), path.join(app, 'scripts/doctor.mjs'));
 	await writeFile(
 		path.join(resources, 'extract-media.js'),
 		`if (document.readyState === 'loading') return {ok: false, retry: true};

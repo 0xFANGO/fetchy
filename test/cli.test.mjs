@@ -249,3 +249,58 @@ test('formatters produce concise human-readable summaries and actionable hints',
 	assert.match(errorHint('auth_required', {defaultBrowser: 'ego'}), /fetchy auth import/);
 	assert.match(errorHint('keychain_interaction_required'), /始终允许/);
 });
+
+test('extractCliUrl preserves valid direct URLs containing CJK paths and query values', () => {
+	assert.equal(
+		extractCliUrl('https://example.com/视频.mp4?key=abc'),
+		'https://example.com/%E8%A7%86%E9%A2%91.mp4?key=abc',
+	);
+	assert.equal(
+		extractCliUrl('https://example.com/video.mp4?title=中文&sig=abc'),
+		'https://example.com/video.mp4?title=%E4%B8%AD%E6%96%87&sig=abc',
+	);
+	assert.equal(
+		extractCliUrl('https://v.douyin.com/abcDEF123/复制此链接'),
+		'https://v.douyin.com/abcDEF123/',
+	);
+});
+
+test('getOne propagates identity_mismatch from extract-media without falling back to capture', async (t) => {
+	const {dir} = await cliEnv(t);
+	const fakeYtDlp = path.join(dir, 'yt-dlp');
+	await writeFile(
+		fakeYtDlp,
+		'#!/bin/sh\necho "ERROR: [Douyin] 7123456789012345678: Requested format is not available." >&2\nexit 1\n',
+		{mode: 0o755},
+	);
+	await assert.rejects(
+		getOne('get', 'https://www.douyin.com/video/7123456789012345678', {
+			root: path.join(dir, 'lib'),
+			ytDlpPath: fakeYtDlp,
+			_withSiteCookies: async (_input, run) => run(undefined),
+			_hasSession: async () => true,
+			_extractMedia: async () => {
+				throw Object.assign(new Error('页面与目标作品不一致'), {code: 'identity_mismatch'});
+			},
+		}),
+		{code: 'identity_mismatch'},
+	);
+});
+
+test('legacy resolve/download reject conflicting --no-cookies and --cookies-file flags', async (t) => {
+	const {env} = await cliEnv(t);
+	const res = await runProcess(
+		process.execPath,
+		[
+			CLI,
+			'resolve',
+			'--no-cookies',
+			'--cookies-file',
+			'/tmp/nonexistent.txt',
+			'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+		],
+		{env},
+	);
+	assert.equal(res.code, 1);
+	assert.equal(JSON.parse(res.stderr).error.code, 'invalid_arguments');
+});

@@ -56,6 +56,22 @@ export function extractCliUrl(input) {
 	if (typeof input !== 'string') return '';
 	const trimmed = input.trim();
 	if (!trimmed) return '';
+	// Direct URL with no surrounding prose: keep verbatim (including CJK paths/queries).
+	const isBareUrl = /^https?:\/\//i.test(trimmed) && !/[\s<>"\u3000]/.test(trimmed);
+	if (isBareUrl) {
+		try {
+			const parsed = new URL(trimmed);
+			const host = parsed.hostname.toLowerCase();
+			if (HTTP_SHORT_HOSTS.has(host)) {
+				// Short-link paths are strictly ASCII; trim any CJK share text stuck directly after them.
+				const cleaned = trimmed.replace(/[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*$/u, '');
+				const shortUrl = new URL(cleaned);
+				if (shortUrl.protocol === 'http:') shortUrl.protocol = 'https:';
+				return shortUrl.href;
+			}
+			return parsed.href;
+		} catch {}
+	}
 	let candidate = trimmed;
 	try {
 		candidate = extractSingleUrl(trimmed).href;
@@ -169,12 +185,14 @@ async function media(action, target, input, options) {
 
 		// Platforms whose media URLs live in signed-in page JS state (Douyin, Xiaohongshu)
 		// fall back to Fetchy's signed-in WebKit extractor + browser download engine.
+		let triedPageMedia = false;
 		if (
 			!options.audio &&
 			usesPageMedia(target.platform) &&
 			PAGE_MEDIA_FALLBACK_CODES.includes(error.code) &&
 			(await checkSession(input))
 		) {
+			triedPageMedia = true;
 			try {
 				try {
 					options.onProgress?.({
@@ -190,12 +208,16 @@ async function media(action, target, input, options) {
 					pageMedia,
 				});
 			} catch (browserError) {
-				if (browserError.code === 'no_formats' || browserError.code === 'not_video')
-					throw browserError;
 				if (
-					['verification_required', 'login_required', 'auth_required', 'unavailable'].includes(
-						browserError.code,
-					)
+					[
+						'no_formats',
+						'not_video',
+						'identity_mismatch',
+						'verification_required',
+						'login_required',
+						'auth_required',
+						'unavailable',
+					].includes(browserError.code)
 				)
 					throw browserError;
 			}
@@ -224,6 +246,7 @@ async function media(action, target, input, options) {
 
 		if (
 			!downloading ||
+			triedPageMedia ||
 			isRednoteAudio ||
 			!['no_formats', 'network_error', 'unavailable'].includes(error.code) ||
 			!(await checkSession(input))

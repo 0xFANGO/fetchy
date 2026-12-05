@@ -413,13 +413,14 @@ export async function detectLocalBrowsers() {
 export async function extractExternalBrowserCookies(
 	browserSpec,
 	hosts,
-	{nonInteractive = false, sessionNames = []} = {},
+	{nonInteractive = false, sessionNames = [], allProfiles = false} = {},
 ) {
 	const parsed = normalizeBrowserSpec(browserSpec);
 	const script = fileURLToPath(new URL('../src/browser-cookies.py', import.meta.url));
 	const python = findPythonForCookies();
 	const args = [script, parsed.spec, hosts.join(',')];
 	if (nonInteractive) args.push('--non-interactive');
+	if (allProfiles) args.push('--all-profiles');
 	if (sessionNames.length) args.push('--session-names', sessionNames.join(','));
 	const result = await runProcess(python, args, {
 		timeoutMs: 30000,
@@ -462,17 +463,20 @@ async function requestCookies(
 		fromBrowser,
 		extractCookies = extractExternalBrowserCookies,
 		cookieSource,
-		nonInteractive = false,
+		nonInteractive,
 	} = {},
 ) {
 	const {account, hosts} = await resolveScope(input);
 	if (!hosts.length) return {account, cookies: [], source: 'none'};
 
-	const explicitBrowser = fromBrowser?.trim() || process.env.FETCHY_COOKIES_FROM_BROWSER?.trim();
-	if (explicitBrowser) {
-		const parsed = normalizeBrowserSpec(explicitBrowser);
+	const interactiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+	// Explicit per-command -b/--from-browser in an interactive terminal may request Keychain consent;
+	// implicit env/saved defaults and all background/non-TTY callers strictly avoid GUI prompts.
+	const explicitFlag = fromBrowser?.trim();
+	if (explicitFlag) {
+		const parsed = normalizeBrowserSpec(explicitFlag);
 		const raw = await extractCookies(parsed.spec, hosts, {
-			nonInteractive,
+			nonInteractive: nonInteractive ?? !interactiveTty,
 			sessionNames: account.session ?? [],
 		});
 		return {
@@ -480,11 +484,14 @@ async function requestCookies(
 			cookies: cookiesForHosts(raw, hosts),
 			source: 'browser',
 			sourceLabel: parsed.label,
+			explicit: true,
 		};
 	}
 
-	const configured =
-		cookieSource !== undefined
+	const envBrowser = process.env.FETCHY_COOKIES_FROM_BROWSER?.trim();
+	const configured = envBrowser
+		? {mode: 'browser', browser: envBrowser, fromEnv: true}
+		: cookieSource !== undefined
 			? cookieSource
 			: readCookies === readSiteCookies
 				? await getCookieSource()
@@ -494,16 +501,22 @@ async function requestCookies(
 		try {
 			const parsed = normalizeBrowserSpec(configured.browser);
 			const raw = await extractCookies(parsed.spec, hosts, {
-				nonInteractive,
+				nonInteractive: nonInteractive ?? true,
 				sessionNames: account.session ?? [],
 			});
 			const filtered = cookiesForHosts(raw, hosts);
 			if (sessionDigest(account, filtered)) {
-				return {account, cookies: filtered, source: 'browser', sourceLabel: parsed.label};
+				return {
+					account,
+					cookies: filtered,
+					source: 'browser',
+					sourceLabel: parsed.label,
+					explicit: false,
+				};
 			}
 		} catch (error) {
-			// Fall back to desktop WebKit store if configured browser has no cookies or needs auth,
-			// unless desktop also lacks a session and caller needs to know.
+			// Fall back to desktop WebKit store if configured browser has no cookies or needs Keychain
+			// authorization so background/native downloads never stall on a GUI prompt.
 			const desktopCookies = cookiesForHosts(await readCookies({...account, hosts}), hosts);
 			if (sessionDigest(account, desktopCookies)) {
 				return {
@@ -511,15 +524,20 @@ async function requestCookies(
 					cookies: desktopCookies,
 					source: 'desktop',
 					sourceLabel: 'Fetchy 内置浏览器',
+					explicit: false,
 				};
 			}
-			if (['keychain_interaction_required', 'permission_denied'].includes(error?.code)) throw error;
-			return {account, cookies: [], source: 'none'};
+			if (
+				interactiveTty &&
+				['keychain_interaction_required', 'permission_denied'].includes(error?.code)
+			)
+				throw error;
+			return {account, cookies: [], source: 'none', explicit: false};
 		}
 	}
 
 	const cookies = cookiesForHosts(await readCookies({...account, hosts}), hosts);
-	return {account, cookies, source: 'desktop', sourceLabel: 'Fetchy 内置浏览器'};
+	return {account, cookies, source: 'desktop', sourceLabel: 'Fetchy 内置浏览器', explicit: false};
 }
 
 /**
@@ -538,9 +556,9 @@ export async function withSiteCookies(
 		onAuthSource,
 	} = {},
 ) {
-	let account, cookies, source, sourceLabel;
+	let account, cookies, source, sourceLabel, explicit;
 	try {
-		({account, cookies, source, sourceLabel} = await requestCookies(input, {
+		({account, cookies, source, sourceLabel, explicit} = await requestCookies(input, {
 			readCookies,
 			fromBrowser,
 			extractCookies,
@@ -559,9 +577,13 @@ export async function withSiteCookies(
 			throw error;
 		return action(undefined);
 	}
-	if (!sessionDigest(account, cookies)) return action(undefined);
+	const signedIn = Boolean(sessionDigest(account, cookies));
+	// Explicit --from-browser lends fresh site cookies even when the extractor only needs
+	// non-logged-in session cookies (e.g. Douyin); implicit/desktop sources still require sign-in.
+	if (!signedIn && !(explicit && source === 'browser' && cookies.length > 0))
+		return action(undefined);
 	try {
-		onAuthSource?.({site: account.site, label: account.label, source, sourceLabel});
+		onAuthSource?.({site: account.site, label: account.label, source, sourceLabel, signedIn});
 	} catch {}
 	const dir = await mkdtemp(path.join(tmpdir(), 'fetchy-session-'));
 	const file = path.join(dir, 'cookies.txt');
@@ -600,6 +622,7 @@ export async function siteCookieHeader(
 			readCookies,
 			fromBrowser,
 			extractCookies,
+			nonInteractive: true,
 		});
 		return sessionDigest(account, cookies) ? cookieHeader(cookies, url) : '';
 	} catch {
@@ -710,7 +733,11 @@ export async function importAllBrowserCookies(
 	}
 	const accounts = [...accountsMap.values()];
 	const allHosts = [...new Set(accounts.flatMap((a) => a.hosts))];
-	const allCookies = await extractCookies(parsed.spec, allHosts);
+	const allSessionNames = [...new Set(accounts.flatMap((a) => a.session ?? []))];
+	const allCookies = await extractCookies(parsed.spec, allHosts, {
+		allProfiles: true,
+		sessionNames: allSessionNames,
+	});
 
 	const results = [];
 	for (const account of accounts) {

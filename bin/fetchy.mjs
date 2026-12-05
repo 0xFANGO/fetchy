@@ -100,6 +100,15 @@ async function legacy() {
 	const [action, input] = positionals;
 	if (!['resolve', 'download'].includes(action) || !input || positionals.length !== 2)
 		throw Object.assign(new Error(HELP), {code: 'invalid_arguments'});
+	if (values['cookies-file'] && (values['from-browser'] || values['no-cookies']))
+		throw Object.assign(
+			new Error('不能同时使用 --cookies-file 与 --from-browser / --no-cookies。'),
+			{code: 'invalid_arguments'},
+		);
+	if (values['from-browser'] && values['no-cookies'])
+		throw Object.assign(new Error('不能同时使用 --from-browser 与 --no-cookies。'), {
+			code: 'invalid_arguments',
+		});
 	const controller = new AbortController();
 	process.once('SIGINT', () => controller.abort());
 	const options = {
@@ -108,7 +117,6 @@ async function legacy() {
 		maxHeight: values['max-height'] === undefined ? undefined : Number(values['max-height']),
 		transport: values.transport,
 		timeoutMs: values['timeout-ms'] === undefined ? undefined : Number(values['timeout-ms']),
-		cookiesFile: values['cookies-file'],
 		signal: controller.signal,
 		onProgress: (p) => process.stderr.write(JSON.stringify(p) + '\n'),
 	};
@@ -118,7 +126,9 @@ async function legacy() {
 			cookiesFile ? {...options, cookiesFile} : options,
 		);
 	let result;
-	if (values['cookies-file'] || values['no-cookies']) {
+	if (values['no-cookies']) {
+		result = await run(undefined);
+	} else if (values['cookies-file']) {
 		result = await run(values['cookies-file']);
 	} else {
 		const {withSiteCookies} = await import('./accounts.mjs');

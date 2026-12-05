@@ -11,11 +11,23 @@ function fail(code, message) {
 export function extractSingleUrl(input) {
 	if (typeof input !== 'string' || input.length > 16384)
 		fail('invalid_url', '请提供一个视频链接或分享文案。');
-	const links =
-		input.trim().match(/https?:\/\/[^\s<>"\u3000\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF]+/g) || [];
+	const trimmed = input.trim();
+	// Direct URL without whitespace: parse as-is so valid URLs with CJK paths or query values stay intact.
+	if (/^https?:\/\//i.test(trimmed) && !/[\s<>"\u3000]/.test(trimmed)) {
+		try {
+			return new URL(trimmed.replace(/\\&/g, '&'));
+		} catch {}
+	}
+	const links = trimmed.match(/https?:\/\/[^\s<>"\u3000]+/g) || [];
 	// Accept ordinary share prose and Markdown links without eating URL query values.
 	const unique = [
-		...new Set(links.map((s) => s.replace(/[)\]，。！；、]+$/g, '').replace(/\\&/g, '&'))),
+		...new Set(
+			links.map((s) =>
+				s
+					.replace(/[)\]，。！；、]+(?:[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*)?$/u, '')
+					.replace(/\\&/g, '&'),
+			),
+		),
 	];
 	if (unique.length !== 1) fail('invalid_url', '每次请提供一个视频链接。');
 	let url;
