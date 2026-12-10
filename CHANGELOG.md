@@ -4,6 +4,29 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
+### Added
+
+- Added a native Bilibili API/WBI/DASH chunked Range downloader (`bilibili-native`) with CDN mirror failover so public and signed-in Bilibili downloads succeed without HTML WAF blocks or HTTP 567 rejections.
+- Bundled SHA-256-verified Apple Silicon runtime binaries (`node`, `yt-dlp`, `ffmpeg`, `ffprobe`) inside release macOS `.dmg` builds so dragging `Fetchy.app` into Applications works with no Homebrew or terminal prerequisites.
+- Added in-app `RuntimeManager` one-click runtime bootstrapping, CLI wrapper installation (`~/.local/bin/fetchy`), and Chrome / Ego Lite native messaging registration directly in macOS Settings (`⌘,`).
+
+### Changed
+
+- Redesigned the bilingual GitHub Pages download site with real macOS screenshots, concise explanations, collapsed Gatekeeper guidance, and a flat 32-platform list; updated `README` and macOS install docs to match.
+- Enabled chunked Range transfers (`--http-chunk-size 10M`) and HTTP 567 retries for Bilibili in `yt-dlp`, added automatic idle daemon version/path upgrades, and sped up dependency probes with persistent caching and concurrent UI checks.
+
+### Fixed
+
+- Kept Xiaohongshu interactive sign-in on `xiaohongshu.com/login` with unsolicited `rednote.com` redirect interception, loop guards, and an opt-in override button instead of forced redirects.
+- Fixed the macOS `DaemonBootstrapper` actor concurrency livelock that could hang initial download list loading and environment checks.
+- Fixed CLI error masking across `bin/get.mjs`, zsh `\&` query string unescaping, leading-flag subcommand dispatch, `--help` coverage across all subcommands, odd-dimension FFmpeg transcoding, and `fetchy doctor` bundled runtime checks.
+
+### Security
+
+- Pinned locally vetted DNS IPs when routing non-allowlisted HTTP/HTTPS hosts through proxies while preserving `Host` headers and TLS SNI, enforced RFC 6265 cookie path boundaries and expiration checks, and verified SHA-256 digests on both bundled and downloaded runtime binaries.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
@@ -92,7 +115,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 - CLI and Node API for single-video downloads from YouTube, Bilibili,
   Xiaohongshu and Douyin, with MP4 validation.
 
-[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.4.0...main
+[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.5.0...main
+[0.5.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.5.0
 [0.4.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.4.0
 [0.3.1]: https://github.com/0xFANGO/fetchy/releases/tag/v0.3.1
 [0.3.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.3.0
