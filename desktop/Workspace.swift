@@ -1115,12 +1115,17 @@ struct FailedDownloadItem: Identifiable, Equatable {
     defer { checkingDependencies = false }
 
     let resources = Bundle.main.resourceURL
-    let localSnapshot = await Task.detached(priority: .utility) {
+    async let localTask: LocalRuntimeSnapshot = Task.detached(priority: .utility) {
       RuntimeManager.probeLocalRuntime(resources: resources)
     }.value
+    async let rawTask: [String: Any]? = (try? await commands.run(["deps"], bridge: true) as? [String: Any])
 
-    let raw = try? await commands.run(["deps"], bridge: true) as? [String: Any]
-    dependencies = DependencyStatus.parse(raw, localSnapshot: localSnapshot)
+    let localSnapshot = await localTask
+    dependencies = DependencyStatus.parse(nil, localSnapshot: localSnapshot)
+
+    if let raw = await rawTask {
+      dependencies = DependencyStatus.parse(raw, localSnapshot: localSnapshot)
+    }
   }
 
   func loadOutputDirFromSettings() async {

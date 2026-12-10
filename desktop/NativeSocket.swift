@@ -184,7 +184,8 @@ private enum SocketFraming {
 
 /// Coordinates single-flight daemon startup & version handshake so concurrent UI requests spawn at most one Node bootstrap.
 private actor DaemonBootstrapper {
-  private var inFlight: Task<Void, Error>?
+  private var isBusy = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
   private var verifiedCompatible = false
   private var deferredUpgradeUntil: Date?
 
@@ -213,15 +214,21 @@ private actor DaemonBootstrapper {
   }
 
   func runExclusive(_ operation: @escaping @Sendable () async throws -> Void) async throws {
-    while let existing = inFlight {
-      _ = try? await existing.value
+    if isBusy {
+      await withCheckedContinuation { continuation in
+        waiters.append(continuation)
+      }
     }
-    let task = Task {
-      try await operation()
+    isBusy = true
+    defer {
+      if !waiters.isEmpty {
+        let next = waiters.removeFirst()
+        next.resume()
+      } else {
+        isBusy = false
+      }
     }
-    inFlight = task
-    defer { inFlight = nil }
-    try await task.value
+    try await operation()
   }
 }
 

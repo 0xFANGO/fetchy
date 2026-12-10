@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {downloadVideo, resolveVideo} from '../src/index.mjs';
 import {EngineError, runProcess} from '../src/process.mjs';
 import {createRequire} from 'node:module';
-import {findExecutable, ytDlpCommand} from '../src/dependencies.mjs';
+import {bundledBinary, findExecutable, managedBinary, ytDlpCommand} from '../src/dependencies.mjs';
 
 let packageVersion = '0.4.0';
 try {
@@ -118,6 +118,7 @@ export class NativeController extends EventEmitter {
 		// never part of a snapshot or the persisted state file.
 		this.taskPageMedia = null;
 		this.mediaRefresh = null;
+		this.dependencyProbeCache = new Map();
 		this.pendingDirectory = null;
 		this.choosingDirectory = false;
 		this.resolvers = new Map();
@@ -201,30 +202,56 @@ export class NativeController extends EventEmitter {
 	async dependencies() {
 		const commands = {
 			ytDlp: [ytDlpCommand({ytDlpPath: this.engineOptions.ytDlpPath}), ['--version']],
-			ffmpeg: [this.engineOptions.ffmpegLocation ?? 'ffmpeg', ['-version']],
-			ffprobe: [this.engineOptions.ffprobePath ?? 'ffprobe', ['-version']],
+			ffmpeg: [
+				this.engineOptions.ffmpegLocation ??
+					bundledBinary('ffmpeg') ??
+					findExecutable('ffmpeg') ??
+					managedBinary('ffmpeg') ??
+					'ffmpeg',
+				['-version'],
+			],
+			ffprobe: [
+				this.engineOptions.ffprobePath ??
+					bundledBinary('ffprobe') ??
+					findExecutable('ffprobe') ??
+					managedBinary('ffprobe') ??
+					'ffprobe',
+				['-version'],
+			],
 		};
 		const checks = await Promise.all(
 			Object.entries(commands).map(async ([name, [command, args]]) => {
 				const resolvedPath = findExecutable(command);
+				let fileMeta = null;
+				if (resolvedPath) {
+					try {
+						const info = await stat(resolvedPath);
+						fileMeta = {mtimeMs: info.mtimeMs, size: info.size};
+						const cached = this.dependencyProbeCache.get(resolvedPath);
+						if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+							return [name, cached.result];
+						}
+					} catch {}
+				}
 				try {
 					const result = await this.execute(command, args, {
-						timeoutMs: 4000,
+						timeoutMs: 30_000,
 						maxOutputBytes: 65536,
 					});
 					const ok = result.code === 0;
 					const version = ok
 						? (result.stdout ?? '').split('\n')[0].trim().split(/\s+/).slice(0, 3).join(' ') || null
 						: null;
-					return [
-						name,
-						{
-							available: ok,
-							ok,
-							path: resolvedPath ?? (ok ? command : null),
-							version,
-						},
-					];
+					const entry = {
+						available: ok,
+						ok,
+						path: resolvedPath ?? (ok ? command : null),
+						version,
+					};
+					if (ok && resolvedPath && fileMeta) {
+						this.dependencyProbeCache.set(resolvedPath, {...fileMeta, result: entry});
+					}
+					return [name, entry];
 				} catch {
 					return [name, {available: false, ok: false, path: resolvedPath, version: null}];
 				}

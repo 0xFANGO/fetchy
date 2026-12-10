@@ -349,6 +349,7 @@ enum RuntimeVerifier {
 
 private final class ToolProbeCache: @unchecked Sendable {
   static let shared = ToolProbeCache()
+  private static let defaultsKey = "toolProbeVersionsV1"
 
   private struct Entry {
     let mtime: TimeInterval
@@ -358,10 +359,34 @@ private final class ToolProbeCache: @unchecked Sendable {
 
   private let lock = NSLock()
   private var entries: [String: Entry] = [:]
+  private let defaults = UserDefaults(suiteName: "app.fetchy.desktop.tool-probe")
+
+  init() {
+    if let stored = defaults?.dictionary(forKey: Self.defaultsKey) as? [String: [String: Any]] {
+      for (path, info) in stored {
+        if let mtime = info["mtime"] as? TimeInterval,
+          let size = (info["size"] as? NSNumber)?.int64Value,
+          let version = info["version"] as? String, !version.isEmpty
+        {
+          entries[path] = Entry(mtime: mtime, size: size, version: version)
+        }
+      }
+    }
+  }
+
+  private func persistLocked() {
+    guard let defaults else { return }
+    var serialized: [String: [String: Any]] = [:]
+    for (path, entry) in entries {
+      serialized[path] = ["mtime": entry.mtime, "size": entry.size, "version": entry.version]
+    }
+    defaults.set(serialized, forKey: Self.defaultsKey)
+  }
 
   func clear() {
     lock.lock()
     entries.removeAll()
+    defaults?.removeObject(forKey: Self.defaultsKey)
     lock.unlock()
   }
 
@@ -380,8 +405,22 @@ private final class ToolProbeCache: @unchecked Sendable {
     }
     lock.unlock()
 
-    // Fast path: if this is our pinned standalone yt-dlp_macos binary, verify via SHA-256 (<30ms)
-    // instead of blocking 15s on PyInstaller onefile cold unpack during UI environment checks.
+    // Fast path 1: bundled yt-dlp inside our own signed app Resources/bin/ (codesign changes SHA-256).
+    let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+    if let bundledYtDlp = Bundle.main.resourceURL?.appendingPathComponent("bin/yt-dlp")
+      .standardizedFileURL.path,
+      standardizedPath == bundledYtDlp,
+      FileManager.default.isExecutableFile(atPath: standardizedPath)
+    {
+      let ver = PinnedRuntimeCatalog.ytdlp.version
+      lock.lock()
+      entries[path] = Entry(mtime: mtime, size: size, version: ver)
+      persistLocked()
+      lock.unlock()
+      return ver
+    }
+
+    // Fast path 2: SHA-256 match for standalone pinned yt-dlp_macos in managed runtime.
     if (path as NSString).lastPathComponent == "yt-dlp",
       let digest = try? RuntimeVerifier.sha256Hex(of: URL(fileURLWithPath: path)),
       digest.caseInsensitiveCompare(PinnedRuntimeCatalog.ytdlp.sha256) == .orderedSame
@@ -389,6 +428,7 @@ private final class ToolProbeCache: @unchecked Sendable {
       let ver = PinnedRuntimeCatalog.ytdlp.version
       lock.lock()
       entries[path] = Entry(mtime: mtime, size: size, version: ver)
+      persistLocked()
       lock.unlock()
       return ver
     }
@@ -402,6 +442,7 @@ private final class ToolProbeCache: @unchecked Sendable {
 
     lock.lock()
     entries[path] = Entry(mtime: mtime, size: size, version: summary)
+    persistLocked()
     lock.unlock()
     return summary
   }
