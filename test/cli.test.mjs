@@ -641,9 +641,11 @@ test('doctor checks bundled/app-managed runtime bins, detects stale runtime.json
 	const server = await startServer(controller, path.join(dataDir, 'bridge.sock'));
 	t.after(() => server.close());
 
+	const emptyBin = path.join(baseDir, 'empty-bin');
+	await mkdir(emptyBin, {recursive: true});
 	const isolatedEnv = {
 		...process.env,
-		PATH: '/usr/bin:/bin',
+		PATH: emptyBin,
 		FETCHY_DATA_DIR: dataDir,
 		FETCHY_DESKTOP_APP: fakeApp,
 	};
