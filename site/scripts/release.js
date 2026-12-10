@@ -2,6 +2,18 @@ import {getLang, t} from './i18n.js';
 
 const REPO = '0xFANGO/fetchy';
 const API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
+const ALLOWED_DOWNLOAD_RE =
+	/^https:\/\/github\.com\/0xFANGO\/fetchy\/releases\/download\/[^/\s]+\/[^/\s]+$/;
+const ALLOWED_RELEASE_PAGE_RE = /^https:\/\/github\.com\/0xFANGO\/fetchy\/releases\/tag\/[^/\s]+$/;
+
+function safeDownloadUrl(url) {
+	return typeof url === 'string' && ALLOWED_DOWNLOAD_RE.test(url) ? url : null;
+}
+
+function safeReleasePageUrl(url) {
+	return typeof url === 'string' && ALLOWED_RELEASE_PAGE_RE.test(url) ? url : RELEASES_URL;
+}
+
 const RELEASES_URL = `https://github.com/${REPO}/releases/latest`;
 const CACHE_KEY = 'fetchy-release-cache-v1';
 const CACHE_TTL_MS = 15 * 60 * 1000;
@@ -148,9 +160,12 @@ function renderRelease() {
 		pillEl.append(` · ${t('pillReleased')} ${dateText}`);
 	}
 
-	if (macAsset) {
+	const macDownloadUrl = macAsset ? safeDownloadUrl(macAsset.browser_download_url) : null;
+	const extDownloadUrl = extAsset ? safeDownloadUrl(extAsset.browser_download_url) : null;
+
+	if (macAsset && macDownloadUrl) {
 		// State 1: Dual-asset release (v0.4.0+ with macOS DMG/ZIP)
-		macBtn.setAttribute('href', macAsset.browser_download_url);
+		macBtn.setAttribute('href', macDownloadUrl);
 		macBtn.setAttribute('download', macAsset.name);
 		macLabel.textContent = t('ctaMacDownload');
 		const sizeText = formatBytes(macAsset.size);
@@ -169,15 +184,15 @@ function renderRelease() {
 		noticeEl.hidden = false;
 	}
 
-	if (extAsset) {
-		extBtn.setAttribute('href', extAsset.browser_download_url);
+	if (extAsset && extDownloadUrl) {
+		extBtn.setAttribute('href', extDownloadUrl);
 		extBtn.setAttribute('download', extAsset.name);
 		extLabel.textContent = t('ctaExtDownload');
 		const extSize = formatBytes(extAsset.size);
 		extMeta.textContent = extSize ? `ZIP · ${extSize}` : 'ZIP';
 		extMeta.hidden = false;
 	} else {
-		extBtn.setAttribute('href', release.html_url || RELEASES_URL);
+		extBtn.setAttribute('href', safeReleasePageUrl(release.html_url));
 		extBtn.removeAttribute('download');
 		extLabel.textContent = t('ctaExtFallback');
 		extMeta.hidden = true;
@@ -193,11 +208,14 @@ function renderRelease() {
 
 	if (verifyCmd) {
 		const macSha = extractSha256(macAsset, release.body || '');
-		if (macAsset && macSha) {
-			verifyCmd.textContent = `shasum -a 256 ${macAsset.name}\n# ${macSha}\nxattr -dr com.apple.quarantine /Applications/Fetchy.app`;
+		const safeName =
+			macAsset && /^[A-Za-z0-9._-]+$/.test(macAsset.name)
+				? macAsset.name
+				: `Fetchy-${tag.replace(/[^0-9A-Za-z.-]/g, '').replace(/^v/, '') || '0.4.0'}-arm64.dmg`;
+		if (macAsset && macDownloadUrl && macSha) {
+			verifyCmd.textContent = `printf '%s  %s\n' '${macSha}' '${safeName}' | shasum -a 256 -c - && xattr -dr com.apple.quarantine /Applications/Fetchy.app`;
 		} else {
-			const dmgName = macAsset ? macAsset.name : `Fetchy-${tag.replace(/^v/, '')}-arm64.dmg`;
-			verifyCmd.textContent = `shasum -a 256 ${dmgName}\nxattr -dr com.apple.quarantine /Applications/Fetchy.app`;
+			verifyCmd.textContent = `shasum -a 256 ${safeName}\n# Compare the digest with SHA256SUMS.txt on GitHub Releases before clearing quarantine`;
 		}
 	}
 

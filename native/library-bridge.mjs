@@ -1001,13 +1001,7 @@ export class LibraryBridge {
 					if (kind === 'post') return k === 'post' || k === 'article';
 					return k === kind;
 				});
-				const wantEnvelope =
-					params.paginated === true ||
-					params.offset !== undefined ||
-					params.limit !== undefined ||
-					params.sort !== undefined ||
-					filterLimit !== undefined ||
-					filterSort !== undefined;
+				const wantEnvelope = params.paginated === true;
 				const sort = String(params.sort ?? filterSort ?? 'newest').toLowerCase();
 				if (sort === 'oldest') {
 					matched.reverse();

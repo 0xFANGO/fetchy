@@ -452,8 +452,13 @@ function isMacXcodePythonStub(candidate, platform = process.platform) {
 	].some((p) => existsSync(p));
 }
 
+function isPythonExecutableName(candidate) {
+	const base = path.basename(String(candidate || '')).toLowerCase();
+	return /^python(\d+(\.\d+)*)?(\.exe)?$/.test(base);
+}
+
 function usablePython(candidate, {envPath, platform}) {
-	if (!candidate) return null;
+	if (!candidate || !isPythonExecutableName(candidate)) return null;
 	const found = findExecutable(candidate, {envPath, platform});
 	if (!found || isMacXcodePythonStub(found, platform)) return null;
 	return found;

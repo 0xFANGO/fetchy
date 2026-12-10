@@ -173,7 +173,7 @@ func otherWindowInstance() -> NSRunningApplication? {
     bringMainWindowToFront()
 
     switch action {
-    case "download":
+    case "download", "save":
       state.pane = .downloads
       if let target, !target.isEmpty {
         let extracted = extractDownloadableURLs(from: target)

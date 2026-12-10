@@ -246,6 +246,7 @@ final class NativeSocketClient: @unchecked Sendable {
     let responseData: Data = try await withCheckedThrowingContinuation { continuation in
       rpcQueue.async {
         var fd: Int32 = -1
+        var requestSent = false
         do {
           fd = try SocketFraming.openUnixSocket(path: socketPath, timeoutSeconds: timeoutSeconds)
           defer { Darwin.close(fd) }
@@ -255,12 +256,14 @@ final class NativeSocketClient: @unchecked Sendable {
           withUnsafeBytes(of: &lengthLE) { frame.append(contentsOf: $0) }
           frame.append(requestData)
           try SocketFraming.writeAll(fd: fd, data: frame)
+          requestSent = true
 
           let deadline = Date().addingTimeInterval(timeoutSeconds)
           while Date() < deadline {
             let msg = try SocketFraming.readMessage(fd: fd)
-            if let event = msg["event"] as? String {
-              self.dispatchEvent(event, payload: msg)
+            if msg["event"] != nil {
+              // Ignore unsolicited state frames on one-shot RPC connections;
+              // live push updates are dispatched solely by the persistent event listener.
               continue
             }
             guard msg["id"] as? String == requestId else { continue }
@@ -270,6 +273,10 @@ final class NativeSocketClient: @unchecked Sendable {
           }
           throw NativeSocketError(
             code: "timeout", message: "本机服务未及时响应。", isConnectionError: false)
+        } catch let err as NativeSocketError where requestSent && err.isConnectionError {
+          continuation.resume(
+            throwing: NativeSocketError(
+              code: err.code, message: err.message, isConnectionError: false))
         } catch {
           continuation.resume(throwing: error)
         }
@@ -310,11 +317,10 @@ final class NativeSocketClient: @unchecked Sendable {
     stateLock.lock()
     listenerRunning = false
     let fd = listenerFd
-    listenerFd = -1
     stateLock.unlock()
     if fd >= 0 {
+      // Only shutdown here so the listener loop wakes and performs the sole Darwin.close(fd).
       Darwin.shutdown(fd, SHUT_RDWR)
-      Darwin.close(fd)
     }
   }
 
@@ -343,11 +349,19 @@ final class NativeSocketClient: @unchecked Sendable {
           Darwin.close(fd)
         }
 
+        var receivedInitialState = false
         while isListenerActive() {
           let message = try SocketFraming.readMessage(fd: fd) { [weak self] in
             !(self?.isListenerActive() ?? false)
           }
           if let event = message["event"] as? String {
+            if event == "state" {
+              let stateObj = message["state"] as? [String: Any]
+              if stateObj?["libraryState"] == nil && !receivedInitialState {
+                receivedInitialState = true
+                continue
+              }
+            }
             dispatchEvent(event, payload: message)
           }
         }

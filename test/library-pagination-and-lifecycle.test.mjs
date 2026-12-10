@@ -110,6 +110,7 @@ test('librarySearch filters kind=post to include both post and article BEFORE sl
 	// kind=video still matches audio works as well.
 	const videosPage = await bridge.request('librarySearch', {
 		filters: {kind: 'video'},
+		paginated: true,
 		offset: 0,
 		limit: 20,
 	});
@@ -348,4 +349,51 @@ test('daemon merges runtime.json path with existing PATH instead of clobbering i
 	);
 	assert.match(daemonSrc, /mergeEnvPath\(runtime\.path,\s*process\.env\.PATH\)/);
 	assert.doesNotMatch(daemonSrc, /process\.env\.PATH\s*=\s*runtime\.path;/);
+});
+
+test('librarySearch returns legacy Array when paginated is omitted even with offset', async (t) => {
+	const dir = await sandbox(t, 'fy-legacy-');
+	const bridge = new LibraryBridge(dir);
+	await importLibrary(
+		{version: 1, items: [makePost('legacy-1')]},
+		{
+			...bridge.options,
+			concurrency: 1,
+		},
+	);
+	const result = await bridge.request('librarySearch', {
+		filters: {kind: 'post'},
+		offset: 0,
+	});
+	assert.equal(Array.isArray(result), true);
+	assert.equal(result.length, 1);
+	bridge.close();
+});
+
+test('findPythonForCookies ignores non-Python #!/bin/sh yt-dlp wrapper shebangs', async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), 'fetchy-sh-shebang-'));
+	try {
+		const binDir = path.join(dir, 'bin');
+		await mkdir(binDir, {recursive: true});
+		const wrapper = path.join(binDir, 'yt-dlp');
+		const siblingPython = path.join(binDir, 'python3');
+		await writeFile(wrapper, '#!/bin/sh\nexec python3 -m yt_dlp "$@"\n', {mode: 0o755});
+		await writeFile(siblingPython, '#!/bin/sh\nexit 0\n', {mode: 0o755});
+		const found = findPythonForCookies({
+			ytDlpPath: wrapper,
+			envPath: binDir,
+			platform: 'linux',
+		});
+		assert.equal(await realpath(found), await realpath(siblingPython));
+	} finally {
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test('native/host.mjs strips caller-supplied source before forwarding to daemon', async () => {
+	const hostSrc = await readFile(
+		path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../native/host.mjs'),
+		'utf8',
+	);
+	assert.match(hostSrc, /delete params\.source/);
 });

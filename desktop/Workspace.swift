@@ -323,14 +323,22 @@ struct LocalCommands {
   /// Routes hot bridge commands directly over `NativeSocket` (<10ms) with clean subprocess fallback.
   func run(_ arguments: [String], bridge: Bool = false, payload: Data? = nil) async throws -> Any {
     if bridge, let mapped = mapBridgeCommandToRPC(arguments, payload: payload) {
+      let isReadOnly = Self.readOnlyRPCMethods.contains(mapped.method)
       do {
         return try await NativeSocketClient.shared.call(
           method: mapped.method, params: mapped.params, timeoutSeconds: mapped.timeout)
       } catch let error as FetchyFailure {
         // Re-throw real application/validation errors from the daemon directly.
         if error.code != "invalid_request" { throw error }
+      } catch let error as NativeSocketError {
+        // Only fall back to bridge.mjs if the request was never sent, or if the RPC is strictly read-only.
+        if !error.isConnectionError && !isReadOnly {
+          throw FetchyFailure(text: error.message, code: error.code)
+        }
       } catch {
-        // Fall back to bridge.mjs subprocess only if socket layer failed unexpectedly.
+        if !isReadOnly {
+          throw FetchyFailure(text: "本机服务响应异常，请刷新确认当前状态后再试。", code: "socket_error")
+        }
       }
     }
 
@@ -343,6 +351,10 @@ struct LocalCommands {
     return try await Self.runSubprocess(
       runtime: runtime, script: script, arguments: arguments, payload: payload)
   }
+
+  private static let readOnlyRPCMethods: Set<String> = [
+    "libraryDownloads", "libraryStats", "librarySearch", "dependencies", "getSettings",
+  ]
 
   private func mapBridgeCommandToRPC(
     _ arguments: [String], payload: Data?
@@ -1116,23 +1128,24 @@ struct FailedDownloadItem: Identifiable, Equatable {
 
     // Notify on completions/failures when running in the background
     if hasInitialSnapshot {
-      let nextActiveKeys = Set(nextActive.map(\.key))
-      let nextFailedMap = Dictionary(uniqueKeysWithValues: nextFailed.map { ($0.key, $0) })
-      for (key, oldItem) in previousActiveByKey where !nextActiveKeys.contains(key) {
-        if let failedItem = nextFailedMap[key] {
+      let nextActiveIds = Set(nextActive.map(\.id))
+      let nextFailedById = Dictionary(nextFailed.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+      let nextFailedByKey = Dictionary(nextFailed.map { ($0.key, $0) }, uniquingKeysWith: { _, latest in latest })
+      for (id, oldItem) in previousActiveByKey where !nextActiveIds.contains(id) {
+        if let failedItem = nextFailedById[id] ?? nextFailedByKey[oldItem.key] {
           FetchyNotifications.post(
             title: "下载失败", body: "\(failedItem.title) · \(failedItem.reasonLabel)")
         } else if nextStats.total >= stats.total {
           FetchyNotifications.post(title: "下载完成", body: oldItem.title)
         }
       }
-      for item in nextFailed where !previousFailedKeys.contains(item.key) && previousActiveByKey[item.key] == nil {
+      for item in nextFailed where !previousFailedKeys.contains(item.id) && previousActiveByKey[item.id] == nil {
         FetchyNotifications.post(title: "下载失败", body: "\(item.title) · \(item.reasonLabel)")
       }
     }
     hasInitialSnapshot = true
-    previousActiveByKey = Dictionary(uniqueKeysWithValues: nextActive.map { ($0.key, $0) })
-    previousFailedKeys = Set(nextFailed.map(\.key))
+    previousActiveByKey = Dictionary(nextActive.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+    previousFailedKeys = Set(nextFailed.map(\.id))
 
     let worksChanged =
       nextStats.total != stats.total || nextStats.kinds != stats.kinds

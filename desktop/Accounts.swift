@@ -151,25 +151,35 @@ private let externalBrowsers: [(id: String, label: String)] = [
         sessionMatched = matched.filter { item.session.contains($0.name) }
       }
 
-      let hasSession: Bool
-      if item.site == "xiaohongshu" {
-        let profile = deterministicProfileUUID(dataDir: dataDir, scope: "https:site:xiaohongshu")
-        let verified = sessionMatched.contains {
-          XiaohongshuLogin.shared.mayUse($0, profile: profile)
-        }
-        hasSession = verified
-      } else {
-        hasSession = !sessionMatched.isEmpty
-      }
-
+      let profileKey = backendProfileKey(dataDir: dataDir, site: item.site, url: item.url)
       let status: String
-      if hasSession {
-        status = "logged_in"
-      } else {
-        let hadBefore = seenMap.contains { key, val in
-          key.contains(item.site) && (val["loggedIn"] as? String)?.isEmpty == false
+      if item.site == "xiaohongshu" {
+        let profileUUID = deterministicProfileUUID(dataDir: dataDir, scope: "https:site:xiaohongshu")
+        let xhsScopes: [(stateKey: String, hosts: [String])] = [
+          (profileKey + ":verified:xiaohongshu.com", item.hosts.filter { $0.contains("xiaohongshu") }),
+          (profileKey + ":verified:rednote.com", item.hosts.filter { $0.contains("rednote") }),
+        ]
+        var scopeStatuses: [String] = []
+        for scope in xhsScopes {
+          let scopedCookies = sessionMatched.filter { cookie in
+            scope.hosts.contains { cookie.matches(host: $0) }
+              && XiaohongshuLogin.shared.mayUse(cookie, profile: profileUUID)
+          }
+          let digest = sessionCookieDigest(scopedCookies)
+          let seen = seenMap[scope.stateKey] ?? [:]
+          scopeStatuses.append(computeAccountStatus(current: digest, seen: seen))
         }
-        status = hadBefore ? "expired" : "logged_out"
+        if scopeStatuses.contains("logged_in") {
+          status = "logged_in"
+        } else if scopeStatuses.contains("expired") {
+          status = "expired"
+        } else {
+          status = "logged_out"
+        }
+      } else {
+        let digest = sessionCookieDigest(sessionMatched)
+        let seen = seenMap[profileKey] ?? [:]
+        status = computeAccountStatus(current: digest, seen: seen)
       }
 
       return AccountRow(
@@ -191,6 +201,37 @@ private let externalBrowsers: [(id: String, label: String)] = [
     let raw =
       "\(String(chars[0..<8]))-\(String(chars[8..<12]))-\(String(chars[12..<16]))-\(String(chars[16..<20]))-\(String(chars[20..<32]))"
     return UUID(uuidString: raw) ?? UUID()
+  }
+
+  private static func backendProfileKey(dataDir: String, site: String, url: String) -> String {
+    let scope: String
+    if knownAccountSites.contains(where: { $0.site == site }) {
+      scope = "https:site:" + site
+    } else if let host = URL(string: url)?.host?.lowercased() {
+      let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+      scope = "https:" + cleanHost
+    } else {
+      scope = "https:site:" + site
+    }
+    return deterministicProfileUUID(dataDir: dataDir, scope: scope).uuidString.lowercased()
+  }
+
+  private static func sessionCookieDigest(_ cookies: [HTTPCookie]) -> String? {
+    guard !cookies.isEmpty else { return nil }
+    let joined = cookies.map { "\($0.name)=\($0.value)" }.sorted().joined(separator: "\n")
+    return SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func computeAccountStatus(current: String?, seen: [String: Any]) -> String {
+    let rejected = seen["rejected"] as? String
+    let loggedIn = seen["loggedIn"] as? String
+    if let current, !current.isEmpty, current != rejected {
+      return "logged_in"
+    }
+    if (current != nil && !(current?.isEmpty ?? true)) || (loggedIn != nil && !(loggedIn?.isEmpty ?? true)) {
+      return "expired"
+    }
+    return "logged_out"
   }
 }
 

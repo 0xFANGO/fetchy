@@ -20,7 +20,21 @@ try {
 		socket.destroy();
 		process.exit(1);
 	});
-	incoming.on('data', (message) => socket.write(encodeMessage(message)));
+	incoming.on('data', (message) => {
+		if (
+			message &&
+			typeof message === 'object' &&
+			message.params &&
+			typeof message.params === 'object' &&
+			!Array.isArray(message.params)
+		) {
+			const params = {...message.params};
+			delete params.source;
+			socket.write(encodeMessage({...message, params}));
+			return;
+		}
+		socket.write(encodeMessage(message));
+	});
 	process.stdin.pipe(incoming);
 	socket.pipe(process.stdout);
 	process.stdin.on('end', () => socket.end());
