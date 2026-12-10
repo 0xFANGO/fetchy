@@ -62,7 +62,7 @@ final class NodeRuntimeResolver: @unchecked Sendable {
     if let bad = highestUnsupported {
       return NodeRuntimeInfo(
         path: bad.path, version: bad.version, isSupported: false,
-        enrichedPath: buildEnrichedPath(nodeDir: nil, toolsPath: nil))
+        enrichedPath: buildEnrichedPath(nodeDir: nil, resources: Bundle.main.resourceURL))
     }
     return nil
   }
@@ -76,20 +76,13 @@ final class NodeRuntimeResolver: @unchecked Sendable {
     if hasAttempted, let bad = highestUnsupported {
       lock.unlock()
       throw FetchyFailure(
-        text: "检测到 Node.js \(bad.version)，但 Fetchy 需要 Node.js 22.13 或更高版本。请升级后重试（brew install node）。",
+        text: "检测到旧版 Node.js \(bad.version)，需要 22.13 或更高版本。请打开「设置 → 环境检查」一键自动安装。",
         code: "dependency_missing")
     }
     lock.unlock()
 
     let fm = FileManager.default
-    let home = fm.homeDirectoryForCurrentUser.path
-    var toolsConfig: [String: String] = [:]
-    if let res = resources,
-      let data = try? Data(contentsOf: res.appendingPathComponent("tools.json")),
-      let decoded = try? JSONDecoder().decode([String: String].self, from: data)
-    {
-      toolsConfig = decoded
-    }
+    let toolsConfig = RuntimePaths.readToolsConfig(resources: resources)
 
     var candidates: [String] = []
     func appendUnique(_ path: String?) {
@@ -97,53 +90,30 @@ final class NodeRuntimeResolver: @unchecked Sendable {
       if !candidates.contains(path) { candidates.append(path) }
     }
 
-    // 1. Bundled Resources/bin/node
-    if let res = resources {
-      appendUnique(res.appendingPathComponent("bin/node").path)
+    // Strict 1 -> 2 -> 3 -> 4 search order from RuntimePaths, plus explicit tools.json node if present
+    let orderedDirs = RuntimePaths.orderedSearchDirectories(resources: resources)
+    for (idx, dir) in orderedDirs.enumerated() {
+      appendUnique((dir as NSString).appendingPathComponent("node"))
+      if idx == 1 {
+        // After bundled & managed runtime dirs, check explicit tools.json node path (dev builds)
+        appendUnique(toolsConfig["node"])
+      }
     }
-    // 2. ~/Library/Application Support/Fetchy/runtime/bin/node
-    appendUnique("\(home)/Library/Application Support/Fetchy/runtime/bin/node")
-    // 3. tools.json node + path
     appendUnique(toolsConfig["node"])
-    if let rawPath = toolsConfig["path"] {
-      for dir in rawPath.split(separator: ":") {
-        appendUnique("\(dir)/node")
-      }
-    }
-    // 4. Common macOS Node installations & version managers
-    appendUnique("/opt/homebrew/bin/node")
-    appendUnique("/usr/local/bin/node")
-    appendUnique("\(home)/.volta/bin/node")
-    appendUnique("\(home)/.local/share/mise/shims/node")
-    appendUnique("\(home)/.asdf/shims/node")
-    for path in discoverVersionedNodes(root: "\(home)/.nvm/versions/node", suffix: "bin/node") {
-      appendUnique(path)
-    }
-    for path in discoverVersionedNodes(
-      root: "\(home)/.fnm/node-versions", suffix: "installation/bin/node")
-    {
-      appendUnique(path)
-    }
-    appendUnique("/opt/local/bin/node")
-    if let envPath = ProcessInfo.processInfo.environment["PATH"] {
-      for dir in envPath.split(separator: ":") {
-        appendUnique("\(dir)/node")
-      }
-    }
 
     var bestUnsupported: (path: String, version: String, semver: (Int, Int, Int))?
 
     for candidate in candidates where fm.isExecutableFile(atPath: candidate) {
       guard let version = probeNodeVersion(candidate),
-        let semver = parseSemver(version)
+        let semver = RuntimePaths.parseSemver(version)
       else { continue }
-      if isAtLeast(semver, (22, 13, 0)) {
+      if RuntimePaths.isSemverAtLeast(semver, (22, 13, 0)) {
         let nodeDir = (candidate as NSString).deletingLastPathComponent
         let info = NodeRuntimeInfo(
           path: candidate,
           version: version,
           isSupported: true,
-          enrichedPath: buildEnrichedPath(nodeDir: nodeDir, toolsPath: toolsConfig["path"]))
+          enrichedPath: buildEnrichedPath(nodeDir: nodeDir, resources: resources))
         lock.lock()
         cached = info
         hasAttempted = true
@@ -151,7 +121,7 @@ final class NodeRuntimeResolver: @unchecked Sendable {
         lock.unlock()
         return info
       } else {
-        if bestUnsupported == nil || isGreater(semver, bestUnsupported!.semver) {
+        if bestUnsupported == nil || RuntimePaths.isSemverGreater(semver, bestUnsupported!.semver) {
           bestUnsupported = (candidate, version, semver)
         }
       }
@@ -166,22 +136,12 @@ final class NodeRuntimeResolver: @unchecked Sendable {
 
     if let bad = bestUnsupported {
       throw FetchyFailure(
-        text: "检测到 Node.js \(bad.version)，但 Fetchy 需要 Node.js 22.13 或更高版本。请升级后重试（brew install node）。",
+        text: "检测到旧版 Node.js \(bad.version)，需要 22.13 或更高版本。请打开「设置 → 环境检查」一键自动安装。",
         code: "dependency_missing")
     }
     throw FetchyFailure(
-      text: "找不到 Node.js 22.13+。请安装后重试（brew install node），或在设置 → 环境检查查看说明。",
+      text: "未检测到 Node.js 22.13+ 运行组件，请打开「设置 → 环境检查」一键自动安装。",
       code: "dependency_missing")
-  }
-
-  private func discoverVersionedNodes(root: String, suffix: String) -> [String] {
-    let fm = FileManager.default
-    guard let entries = try? fm.contentsOfDirectory(atPath: root) else { return [] }
-    let sorted = entries.compactMap { name -> (String, (Int, Int, Int))? in
-      guard name.hasPrefix("v"), let semver = parseSemver(name) else { return nil }
-      return (name, semver)
-    }.sorted { isGreater($0.1, $1.1) }
-    return sorted.map { "\(root)/\($0.0)/\(suffix)" }
   }
 
   private func probeNodeVersion(_ executablePath: String) -> String? {
@@ -206,58 +166,9 @@ final class NodeRuntimeResolver: @unchecked Sendable {
     return raw.isEmpty ? nil : raw
   }
 
-  private func parseSemver(_ raw: String) -> (Int, Int, Int)? {
-    let cleaned = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
-    let parts = cleaned.split(separator: ".").prefix(3).compactMap {
-      Int($0.prefix(while: \.isNumber))
-    }
-    guard parts.count >= 2 else { return nil }
-    return (parts[0], parts[1], parts.count > 2 ? parts[2] : 0)
-  }
-
-  private func isAtLeast(_ lhs: (Int, Int, Int), _ rhs: (Int, Int, Int)) -> Bool {
-    if lhs.0 != rhs.0 { return lhs.0 > rhs.0 }
-    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
-    return lhs.2 >= rhs.2
-  }
-
-  private func isGreater(_ lhs: (Int, Int, Int), _ rhs: (Int, Int, Int)) -> Bool {
-    if lhs.0 != rhs.0 { return lhs.0 > rhs.0 }
-    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
-    return lhs.2 > rhs.2
-  }
-
-  private func buildEnrichedPath(nodeDir: String?, toolsPath: String?) -> String {
-    let fm = FileManager.default
-    let home = fm.homeDirectoryForCurrentUser.path
-    var dirs: [String] = []
-    func add(_ dir: String?) {
-      guard let dir, !dir.isEmpty, !dirs.contains(dir) else { return }
-      dirs.append(dir)
-    }
-
-    add(nodeDir)
-    if let toolsPath {
-      for part in toolsPath.split(separator: ":") { add(String(part)) }
-    }
-    add("\(home)/.local/bin")
-    if let pyVersions = try? fm.contentsOfDirectory(atPath: "\(home)/Library/Python") {
-      for ver in pyVersions.sorted(by: >) {
-        add("\(home)/Library/Python/\(ver)/bin")
-      }
-    }
-    add("/opt/homebrew/bin")
-    add("/opt/homebrew/sbin")
-    add("/usr/local/bin")
-    add("/usr/local/sbin")
-    add("/usr/bin")
-    add("/bin")
-    add("/usr/sbin")
-    add("/sbin")
-    if let envPath = ProcessInfo.processInfo.environment["PATH"] {
-      for part in envPath.split(separator: ":") { add(String(part)) }
-    }
-    return dirs.joined(separator: ":")
+  private func buildEnrichedPath(nodeDir: String?, resources: URL?) -> String {
+    RuntimePaths.orderedSearchDirectories(resources: resources, preferredNodeDir: nodeDir)
+      .joined(separator: ":")
   }
 }
 
@@ -281,43 +192,48 @@ struct LocalCommands {
       method: method, params: params, timeoutSeconds: timeoutSeconds)
   }
 
-  /// Spawns `node bridge.mjs downloads` once to bootstrap `native/daemon.mjs`, then waits for `bridge.sock`.
+  /// Spawns the current bundle's `native/daemon.mjs` and waits until `bridge.sock` accepts connections.
   private static func bootstrapDaemon(resources: URL?) async throws {
     let runtime = try NodeRuntimeResolver.shared.resolve(resources: resources)
+    _ = RuntimeManager.repairStaleRuntimeJsonIfNeeded(resources: resources)
     guard let res = resources else {
       throw FetchyFailure(text: "找不到应用资源目录，请重新安装 Fetchy。")
     }
-    let bridgeScript = res.appendingPathComponent("app/desktop/bridge.mjs")
     let daemonScript = res.appendingPathComponent("app/native/daemon.mjs")
+    let bridgeScript = res.appendingPathComponent("app/desktop/bridge.mjs")
+
+    if NativeSocketClient.canConnectSocket() { return }
+
+    if FileManager.default.fileExists(atPath: daemonScript.path) {
+      let dataDir = fetchyDataDirectory()
+      let bundlePath = Bundle.main.bundleURL.path
+      try await Task.detached(priority: .userInitiated) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: runtime.path)
+        process.arguments = [daemonScript.path]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = runtime.enrichedPath
+        env["FETCHY_DESKTOP_APP"] = bundlePath
+        env["FETCHY_DATA_DIR"] = dataDir
+        process.environment = env
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+      }.value
+
+      for _ in 0..<45 {
+        if NativeSocketClient.canConnectSocket() { return }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+      }
+    }
 
     if FileManager.default.fileExists(atPath: bridgeScript.path) {
       _ = try await runSubprocess(
         runtime: runtime, script: bridgeScript, arguments: ["downloads"], payload: nil)
       return
     }
-    guard FileManager.default.fileExists(atPath: daemonScript.path) else {
-      throw FetchyFailure(text: "找不到本机下载服务脚本，请重新构建 Fetchy。")
-    }
-    try await Task.detached(priority: .userInitiated) {
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: runtime.path)
-      process.arguments = [daemonScript.path]
-      var env = ProcessInfo.processInfo.environment
-      env["PATH"] = runtime.enrichedPath
-      env["FETCHY_DESKTOP_APP"] = Bundle.main.bundleURL.path
-      env["FETCHY_DATA_DIR"] = fetchyDataDirectory()
-      process.environment = env
-      process.standardInput = FileHandle.nullDevice
-      process.standardOutput = FileHandle.nullDevice
-      process.standardError = FileHandle.nullDevice
-      try process.run()
-    }.value
-
-    let sock = fetchySocketPath()
-    for _ in 0..<40 {
-      if FileManager.default.fileExists(atPath: sock) { return }
-      try? await Task.sleep(nanoseconds: 100_000_000)
-    }
+    throw FetchyFailure(text: "找不到本机下载服务脚本，请重新构建 Fetchy。")
   }
 
   /// Routes hot bridge commands directly over `NativeSocket` (<10ms) with clean subprocess fallback.
@@ -736,62 +652,78 @@ func detectPlatformLabel(for rawUrl: String) -> String? {
 // MARK: - Complete Failure Reason Mapping
 
 let failureReasons: [String: String] = [
-  "login_required": "需要登录",
-  "login_expired": "登录已过期",
-  "auth_required": "媒体拒绝访问",
-  "verification_required": "网站要求验证",
+  "login_required": "需要登录账号",
+  "login_expired": "登录状态已过期",
+  "auth_required": "需要登录访问",
+  "session_required": "需要站点登录会话",
+  "verification_required": "需要完成安全验证",
   "source_unavailable": "原帖读取失败",
-  "unavailable": "原帖不可用或已删除",
-  "network_error": "网络中断",
-  "timeout": "读取超时",
-  "size_limit": "文件超过上限",
-  "invalid_attachment": "文件格式无法识别",
-  "invalid_url": "媒体地址无法访问",
-  "full_text": "正文不完整",
-  "attachments": "部分媒体缺失",
+  "unavailable": "内容不可用或已删除",
+  "network_error": "网络连接中断",
+  "timeout": "连接响应超时",
+  "rate_limited": "请求过于频繁",
+  "forbidden": "访问被平台拒绝",
+  "size_limit": "文件超过大小上限",
+  "invalid_attachment": "媒体格式无法识别",
+  "invalid_url": "链接无效或已过期",
+  "unsupported_url": "暂不支持此链接",
+  "full_text": "正文未完整加载",
+  "attachments": "部分图片或视频未下齐",
+  "partial": "部分图片或视频未下齐",
   "selection_missing": "收藏夹里已找不到这条",
-  "wrong_video": "视频与原帖不符",
-  "no_formats": "未找到可下载的视频",
-  "save_failed": "下载失败",
-  "partial": "部分媒体缺失",
-  "dependency_missing": "缺少下载依赖",
+  "wrong_video": "视频与原帖不匹配",
+  "no_formats": "未找到可下载的媒体",
+  "save_failed": "保存失败",
+  "dependency_missing": "缺少下载运行组件",
+  "conversion_failed": "音视频合并转码失败",
+  "browser_unavailable": "内置浏览器会话不可用",
+  "native_unavailable": "本地下载服务未就绪",
   "disk_full": "磁盘空间不足",
-  "directory_unwritable": "下载目录不可写",
+  "directory_unwritable": "下载目录无写入权限",
   "drm": "受版权保护 (DRM)",
-  "output_invalid": "输出文件损坏",
-  "premium_required": "需要会员权限",
+  "output_invalid": "下载文件校验未通过",
+  "premium_required": "需要平台会员权限",
   "engine_error": "下载引擎异常",
 ]
 
 let nextSteps: [String: String] = [
-  "login_required": "登录该网站后重试。",
-  "login_expired": "登录已过期，重新登录后重试。",
-  "auth_required": "网站仅允许登录用户访问，登录后重试。",
-  "verification_required": "在浏览器打开原帖完成人机验证，回来重试。",
-  "source_unavailable": "原帖未读出，可能是需要登录、限流或超时。可先重试，或打开原帖确认。",
-  "unavailable": "原帖可能已删除或设为私密。",
-  "network_error": "网络波动，点击重试即可。",
-  "timeout": "网站响应超时，点击重试。",
-  "size_limit": "文件超过大小上限。",
-  "invalid_attachment": "返回的不是有效图片或视频。",
-  "invalid_url": "媒体链接已过期，重试会重新获取。",
-  "full_text": "登录后重试可获取完整内容。",
-  "attachments": "重试可补下缺失的图片或视频。",
-  "selection_missing": "可能已取消收藏。",
-  "wrong_video": "下载到的视频与原帖不一致，已丢弃，可重试。",
-  "no_formats": "该页面没有可直接下载的视频，可在浏览器播放后嗅探。",
-  "save_failed": "检查网络或磁盘空间后重试。",
-  "dependency_missing": "本机缺少 yt-dlp 或 FFmpeg，点击「检查依赖」一键安装。",
-  "disk_full": "目标磁盘剩余空间不足，请清理空间或更换下载目录后重试。",
-  "directory_unwritable": "无法写入当前下载目录，请在设置中检查权限或更改目录。",
-  "drm": "该视频受 DRM 数字版权保护，无法直接下载。",
-  "output_invalid": "下载后的媒体文件校验未通过，可点击重试重新拉取。",
-  "premium_required": "该内容仅限平台付费会员或订阅用户观看。",
-  "engine_error": "下载引擎返回异常，请检查网络或更新 yt-dlp 后重试。",
+  "login_required": "点击「去登录」完成该网站登录后再点击「重试」。",
+  "login_expired": "该站登录态已失效，点击「去登录」重新登录后再试。",
+  "auth_required": "该内容仅对登录用户开放，点击「去登录」在内置浏览器登录后重试。",
+  "session_required": "抖音、小红书等平台要求有效浏览器会话，点击「去登录」登录后即可重试。",
+  "verification_required": "平台触发了人机安全验证，点击「去验证」通过验证后回来重试。",
+  "source_unavailable": "原帖暂时无法读取，可能受网络波动或登录限制影响，可点击「重试」或打开原帖确认。",
+  "unavailable": "原帖可能已被删除、设为私密或为暂不支持的直播内容。",
+  "network_error": "下载中途网络超时或连接重置，检查网络或代理后点击「重试」即可恢复。",
+  "timeout": "平台服务器响应超时，点击「重试」重新连接。",
+  "rate_limited": "触发了平台访问频率限制，稍等片刻后点击「重试」，或登录账号降低限流。",
+  "forbidden": "请求被平台拦截，建议先点击「去登录」刷新会话后再重试。",
+  "size_limit": "单个媒体文件超出了安全大小上限。",
+  "invalid_attachment": "远端返回的不是有效图片或视频文件，可稍后点击「重试」。",
+  "invalid_url": "媒体临时直链已过期，点击「重试」会自动重新解析最新地址。",
+  "unsupported_url": "请确认输入的是受支持的视频或图文网页地址。",
+  "full_text": "未登录时平台仅返回摘要，点击「去登录」后重试可保存完整图文。",
+  "attachments": "已保留已下载部分，点击「重试」可自动补齐缺失的图片或视频。",
+  "partial": "已保留已下载部分，点击「重试」可自动补齐缺失的图片或视频。",
+  "selection_missing": "该条目可能已从原收藏夹移除。",
+  "wrong_video": "校验发现媒体与原帖不一致，已自动拦截，可点击「重试」。",
+  "no_formats": "当前页未解析出直接视频流，可在内置浏览器打开并播放以自动嗅探。",
+  "save_failed": "请检查网络连接或磁盘剩余空间后点击「重试」。",
+  "dependency_missing": "缺少 Node.js、yt-dlp 或 FFmpeg，点击「打开环境设置」可一键自动安装。",
+  "conversion_failed": "FFmpeg 转码或音视频合流失败，可打开环境设置检查组件后点击「重试」。",
+  "browser_unavailable": "无法启动内置浏览器组件，请重试或重启应用。",
+  "native_unavailable": "本地后台服务暂未响应，点击「重试」将自动重新拉起服务。",
+  "disk_full": "目标磁盘剩余空间不足，请清理磁盘或在设置中更换下载目录。",
+  "directory_unwritable": "当前下载目录无法写入，请在设置中重新选择有效的保存文件夹。",
+  "drm": "该视频受 DRM 数字版权加密保护，无法下载。",
+  "output_invalid": "下载后的媒体文件不完整或已损坏，点击「重试」重新拉取。",
+  "premium_required": "该内容为平台付费或会员专享，需使用开通会员的账号登录后重试。",
+  "engine_error": "解析引擎返回异常，请检查网络或在环境设置中更新组件后重试。",
 ]
 
 let loginReasons: Set<String> = [
-  "login_required", "login_expired", "auth_required",
+  "login_required", "login_expired", "auth_required", "session_required", "full_text",
+  "premium_required", "forbidden",
 ]
 
 // MARK: - Data Models
@@ -1007,10 +939,10 @@ struct FailedDownloadItem: Identifiable, Equatable {
   }
 
   var reasonLabel: String { failureReasons[reason] ?? "下载失败" }
-  var stepHint: String { nextSteps[reason] ?? "点击重试，或打开原帖确认。" }
+  var stepHint: String { nextSteps[reason] ?? "点击「重试」，或在内置浏览器打开原帖确认。" }
   var needsLogin: Bool { loginReasons.contains(reason) }
   var needsVerification: Bool { reason == "verification_required" }
-  var isDependencyMissing: Bool { reason == "dependency_missing" }
+  var isDependencyMissing: Bool { reason == "dependency_missing" || reason == "conversion_failed" }
 }
 
 // MARK: - Safe Native Notifications Helper
@@ -1059,6 +991,7 @@ struct FailedDownloadItem: Identifiable, Equatable {
   @Published var failed: [FailedDownloadItem] = []
   @Published var revision = 0
   @Published var notice = ""
+  @Published var noticeCode: String?
   @Published var dependencies: DependencyStatus?
   @Published var checkingDependencies = false
   let commands = LocalCommands()
@@ -1165,6 +1098,7 @@ struct FailedDownloadItem: Identifiable, Equatable {
   }
 
   func watch() async {
+    try? await NativeSocketClient.shared.ensureCompatibleDaemon()
     startPushListener()
     FetchyNotifications.requestAuthorizationIfNeeded()
     while !Task.isCancelled {
@@ -1180,13 +1114,18 @@ struct FailedDownloadItem: Identifiable, Equatable {
     checkingDependencies = true
     defer { checkingDependencies = false }
 
-    let localNode: NodeRuntimeInfo? = await Task.detached(priority: .utility) {
-      if let info = try? NodeRuntimeResolver.shared.resolve() { return info }
-      return NodeRuntimeResolver.shared.peekCached()
+    let resources = Bundle.main.resourceURL
+    async let localTask: LocalRuntimeSnapshot = Task.detached(priority: .utility) {
+      RuntimeManager.probeLocalRuntime(resources: resources)
     }.value
+    async let rawTask: [String: Any]? = (try? await commands.run(["deps"], bridge: true) as? [String: Any])
 
-    let raw = try? await commands.run(["deps"], bridge: true) as? [String: Any]
-    dependencies = DependencyStatus.parse(raw, localNode: localNode)
+    let localSnapshot = await localTask
+    dependencies = DependencyStatus.parse(nil, localSnapshot: localSnapshot)
+
+    if let raw = await rawTask {
+      dependencies = DependencyStatus.parse(raw, localSnapshot: localSnapshot)
+    }
   }
 
   func loadOutputDirFromSettings() async {
@@ -1238,9 +1177,11 @@ struct FailedDownloadItem: Identifiable, Equatable {
     do {
       _ = try await commands.run(["download-url"], bridge: true, payload: data)
       notice = ""
+      noticeCode = nil
       await refresh()
       return true
     } catch {
+      noticeCode = (error as? FetchyFailure)?.code
       notice = error.localizedDescription
       return false
     }
@@ -1251,6 +1192,7 @@ struct FailedDownloadItem: Identifiable, Equatable {
       _ = try await commands.run(["cancel-item", item.id, item.taskId, item.key], bridge: true)
       await refresh()
     } catch {
+      noticeCode = (error as? FetchyFailure)?.code
       notice = error.localizedDescription
     }
   }
@@ -1274,8 +1216,10 @@ struct FailedDownloadItem: Identifiable, Equatable {
     do {
       _ = try await commands.run(["retry", item.taskId, item.key], bridge: true)
       notice = ""
+      noticeCode = nil
       await refresh()
     } catch {
+      noticeCode = (error as? FetchyFailure)?.code
       notice = error.localizedDescription
     }
   }
@@ -1411,8 +1355,8 @@ struct ToastBanner: View {
         self.signedInSites.remove(site)
       }
     }
-    browser.onToast = { [weak self] text, style in
-      self?.showToast(text, style: style)
+    browser.onToast = { [weak self] text, style, actionTitle, action in
+      self?.showToast(text, style: style, actionTitle: actionTitle, action: action)
     }
   }
 
@@ -1424,8 +1368,9 @@ struct ToastBanner: View {
     withAnimation(.snappy(duration: 0.22)) {
       toast = ToastMessage(text: text, style: style, actionTitle: actionTitle, action: action)
     }
+    let durationNs: UInt64 = actionTitle != nil ? 6_000_000_000 : 3_200_000_000
     toastDismissTask = Task { [weak self] in
-      try? await Task.sleep(nanoseconds: 3_200_000_000)
+      try? await Task.sleep(nanoseconds: durationNs)
       guard !Task.isCancelled else { return }
       withAnimation(.snappy(duration: 0.22)) {
         self?.toast = nil
@@ -1448,6 +1393,43 @@ struct ToastBanner: View {
         if let info = try? await browser.siteInfo(url) { focusedSite = info.site }
       }
     }
+  }
+
+  func openLogin(for site: String, fallbackUrl: String? = nil) {
+    if let loginUrl = loginUrlFor(site: site) {
+      focusedSite = site
+      open(loginUrl, signingIn: true)
+    } else if let shortcut = shortcutFor(site: site) {
+      focusedSite = site
+      open(shortcut.homeUrl, signingIn: true)
+    } else if let fallback = fallbackUrl, !fallback.isEmpty {
+      open(fallback, signingIn: true)
+    } else {
+      if !site.isEmpty { focusedSite = site }
+      pane = .accounts
+    }
+  }
+
+  func showFailureToast(_ message: String, code: String?, targetUrl: String? = nil) {
+    if code == "dependency_missing" || code == "conversion_failed" {
+      showToast(
+        message, style: .error, actionTitle: "打开环境设置",
+        action: { [weak self] in self?.openSettings(tab: .environment) })
+      return
+    }
+    if let code, loginReasons.contains(code) {
+      let site = targetUrl.flatMap { url -> String? in
+        guard let host = URL(string: url)?.host?.lowercased() else { return nil }
+        return knownAccountSites.first(where: { row in
+          row.hosts.contains(where: { host == $0 || host.hasSuffix("." + $0) })
+        })?.site
+      }
+      showToast(
+        message, style: .warning, actionTitle: "去登录",
+        action: { [weak self] in self?.openLogin(for: site ?? "", fallbackUrl: targetUrl) })
+      return
+    }
+    showToast(message, style: .error)
   }
 
   func openFavorites(_ shortcut: PlatformShortcut) {
@@ -1487,7 +1469,10 @@ struct ToastBanner: View {
           style: .success)
       } else {
         let msg = downloads.notice.isEmpty ? "加入下载失败，请检查链接后重试。" : downloads.notice
-        showToast(msg, style: .error)
+        let code = downloads.noticeCode
+        downloads.notice = ""
+        downloads.noticeCode = nil
+        showFailureToast(msg, code: code, targetUrl: batch.first)
       }
     }
   }

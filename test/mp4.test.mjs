@@ -509,3 +509,51 @@ test(
 		assert.deepEqual((await readdir(directory)).sort(), ['fake-ffmpeg.mjs', 'source.mkv']);
 	},
 );
+
+test(
+	'odd-dimension videos transcode cleanly to even H.264 yuv420p dimensions without FFmpeg failure',
+	{
+		skip: skipReason(canEncode('libx264', 'aac')),
+	},
+	async (t) => {
+		const directory = await sandbox(t);
+		const oddSource = path.join(directory, 'odd.mkv');
+		const created = await runProcess(
+			'ffmpeg',
+			[
+				'-hide_banner',
+				'-loglevel',
+				'error',
+				'-nostdin',
+				'-y',
+				'-f',
+				'lavfi',
+				'-i',
+				'color=c=green:size=191x127:rate=10:duration=0.6',
+				'-f',
+				'lavfi',
+				'-i',
+				'sine=frequency=440:sample_rate=48000:duration=0.6',
+				'-c:v',
+				'libx264',
+				'-preset',
+				'ultrafast',
+				'-pix_fmt',
+				'yuv444p',
+				'-c:a',
+				'aac',
+				oddSource,
+			],
+			{timeoutMs: 30_000},
+		);
+		assert.equal(created.code, 0);
+		const converted = await ensureCompatibleMp4(oddSource);
+		assert.equal(converted.mode, 'transcode');
+		const probed = await inspect(converted.filepath);
+		const video = probed.streams.find((stream) => stream.codec_type === 'video');
+		assert.equal(video.codec_name, 'h264');
+		assert.equal(video.pix_fmt, 'yuv420p');
+		assert.equal(video.width, 190);
+		assert.equal(video.height, 126);
+	},
+);

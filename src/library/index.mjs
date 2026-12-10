@@ -146,12 +146,25 @@ function insertItem(db, task, item, status = 'pending', reason = null) {
 	const merged = old ? mergeInput(JSON.parse(old.input), item) : item;
 	db.prepare(stmtItem).run(task, item.key, JSON.stringify(merged), status, reason);
 }
+function normalizeSelectedList(selected, message = 'Selection must contain platform:id keys.') {
+	if (selected === undefined || selected === null) return null;
+	const list = selected instanceof Set ? [...selected] : Array.isArray(selected) ? selected : null;
+	if (!list || list.some((k) => typeof k !== 'string')) throw problem('invalid_options', message);
+	return list;
+}
+
 async function inputsFor(items, folder, root, options, seed) {
+	const selected =
+		options.selected instanceof Set
+			? options.selected
+			: Array.isArray(options.selected)
+				? new Set(options.selected)
+				: null;
 	const result = [];
 	for (const [n, raw] of items.entries()) {
 		try {
 			const {key} = entryIdentity(raw, folder);
-			if (options.selected && !options.selected.has(key)) continue;
+			if (selected && !selected.has(key)) continue;
 			const item = await normalizeEntry(raw, folder, root, options);
 			// A listing row without text or files is read from its post page when
 			// the worker has a reader (see options.readDetails).
@@ -307,19 +320,15 @@ export async function prepareLibraryTask(manifest, options = {}) {
 		(!Array.isArray(manifest.folders) && !Array.isArray(manifest.items))
 	)
 		throw problem('invalid_manifest', 'Use a version 1 manifest with items or folders.');
+	const selectedList = normalizeSelectedList(options.selected);
 	const ctx = await openLibrary(options),
 		id = randomUUID(),
 		cfg = {
 			folders: [],
-			selected: options.selected ?? null,
+			selected: selectedList,
 			nativeQueue: options.nativeQueue === true,
 		};
 	try {
-		if (
-			cfg.selected !== null &&
-			(!Array.isArray(cfg.selected) || cfg.selected.some((k) => typeof k !== 'string'))
-		)
-			throw problem('invalid_options', 'Selection must contain platform:id keys.');
 		const opts = {...options, selected: cfg.selected === null ? null : new Set(cfg.selected)};
 		const rows = [];
 		const add = async (folder, items, rawFolder) => {
@@ -439,6 +448,7 @@ async function fillDetails(ctx, item, details, options) {
 		},
 		null,
 		ctx.root,
+		options,
 	);
 	const headers = {'user-agent': browserHeaders(details.userAgent)['user-agent']};
 	const referer = new URL(read.sourceUrl).origin + '/';
@@ -480,6 +490,7 @@ async function fillDetails(ctx, item, details, options) {
 						signal: options.signal,
 						localOrigin: options.localOrigin,
 						maxBytes: options.maxBytes,
+						ffprobePath: options.ffprobePath,
 						referer,
 						headers,
 						onProgress: ({downloadedBytes, totalBytes}) => {
@@ -564,6 +575,10 @@ async function saveItem(ctx, input, old, options) {
 					outputDir: tmp,
 					signal: options.signal,
 					cookiesFile,
+					...(options.ytDlpPath !== undefined ? {ytDlpPath: options.ytDlpPath} : {}),
+					...(options.ffmpegLocation !== undefined ? {ffmpegLocation: options.ffmpegLocation} : {}),
+					...(options.ffprobePath !== undefined ? {ffprobePath: options.ffprobePath} : {}),
+					...(options.maxHeight !== undefined ? {maxHeight: options.maxHeight} : {}),
 					onProgress: ({stage, bytes, totalBytes}) =>
 						options.onItemEvent?.({
 							stage:
@@ -595,7 +610,7 @@ async function saveItem(ctx, input, old, options) {
 			const attachment = {
 				kind: 'video',
 				name: path.basename(res.filepath),
-				path: await stashFile(ctx.root, source, 'video', 'video/mp4'),
+				path: await stashFile(ctx.root, source, 'video', 'video/mp4', options),
 			};
 			const slot = item.attachments.findIndex((a) => a.kind === 'video');
 			if (slot === -1) item.attachments.push(attachment);
@@ -632,13 +647,10 @@ async function saveItem(ctx, input, old, options) {
 }
 export async function runLibraryTask(id, options = {}) {
 	let retryKeys;
-	if (options.retryFailed && options.selected !== undefined) {
-		if (
-			!Array.isArray(options.selected) ||
-			!options.selected.every((key) => typeof key === 'string')
-		)
-			throw problem('invalid_options', 'Select failed entries by platform:id keys.');
-		retryKeys = new Set(options.selected);
+	if (options.retryFailed && options.selected !== undefined && options.selected !== null) {
+		retryKeys = new Set(
+			normalizeSelectedList(options.selected, 'Select failed entries by platform:id keys.'),
+		);
 	}
 	const ctx = await openLibrary(options),
 		{db} = ctx;
@@ -898,7 +910,17 @@ export async function markLibraryTaskQueued(id, options = {}, retry) {
 			.prepare(
 				"UPDATE tasks SET status='queued', config=json_set(config,'$.nativeQueue',json('true'),'$.retry',json(?)) WHERE id=? AND status<>'running'",
 			)
-			.run(JSON.stringify(retry ? {selected: retry.selected ?? null} : null), id);
+			.run(
+				JSON.stringify(
+					retry
+						? {
+								selected:
+									retry.selected instanceof Set ? [...retry.selected] : (retry.selected ?? null),
+							}
+						: null,
+				),
+				id,
+			);
 	} finally {
 		ctx.db.close();
 	}

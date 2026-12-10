@@ -32,16 +32,55 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run extension:pack
-      - run: npm run desktop:build -- --portable
-      - name: Check the bundled native host
+      - name: Download and verify bundled macOS arm64 runtime
+        run: |
+          runtime_dir="$RUNNER_TEMP/bundled-runtime"
+          dl_dir="$RUNNER_TEMP/runtime-downloads"
+          mkdir -p "$runtime_dir" "$dl_dir"
+
+          curl -fsSL --retry 3 -o "$dl_dir/node-v22.24.0-darwin-arm64.tar.gz" \
+            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz"
+          curl -fsSL --retry 3 -o "$dl_dir/yt-dlp_macos" \
+            "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos"
+          curl -fsSL --retry 3 -o "$dl_dir/ffmpeg-darwin-arm64.gz" \
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz"
+          curl -fsSL --retry 3 -o "$dl_dir/ffprobe-darwin-arm64.gz" \
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64.gz"
+
+          printf '%s\n' \
+            "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b  node-v22.24.0-darwin-arm64.tar.gz" \
+            "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417  yt-dlp_macos" \
+            "8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa  ffmpeg-darwin-arm64.gz" \
+            "d986a8ec7b030899fe66a8a288ed809a3543338705a3ce178cfb85869c5d80be  ffprobe-darwin-arm64.gz" \
+            | (cd "$dl_dir" && shasum -a 256 -c -)
+
+          tar -xzf "$dl_dir/node-v22.24.0-darwin-arm64.tar.gz" -C "$dl_dir" node-v22.24.0-darwin-arm64/bin/node
+          mv "$dl_dir/node-v22.24.0-darwin-arm64/bin/node" "$runtime_dir/node"
+          mv "$dl_dir/yt-dlp_macos" "$runtime_dir/yt-dlp"
+          gunzip -c "$dl_dir/ffmpeg-darwin-arm64.gz" > "$runtime_dir/ffmpeg"
+          gunzip -c "$dl_dir/ffprobe-darwin-arm64.gz" > "$runtime_dir/ffprobe"
+
+          printf '%s\n' \
+            "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584  ffmpeg" \
+            "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64  ffprobe" \
+            | (cd "$runtime_dir" && shasum -a 256 -c -)
+
+          chmod 0755 "$runtime_dir/node" "$runtime_dir/yt-dlp" "$runtime_dir/ffmpeg" "$runtime_dir/ffprobe"
+      - run: npm run desktop:build -- --bundle-runtime --runtime-dir "$RUNNER_TEMP/bundled-runtime"
+      - name: Check the bundled native host and runtime
         env:
           FETCHY_DATA_DIR: ${{ runner.temp }}/fetchy-native
         run: |
           resources=dist/Fetchy.app/Contents/Resources
           cmp "$resources/app/extension/manifest.json" dist/extension/manifest.json
+          for bin in node yt-dlp ffmpeg ffprobe; do
+            test -x "$resources/bin/$bin"
+            lipo "$resources/bin/$bin" -verify_arch arm64
+          done
           jq -e --arg cache "$RUNNER_TOOL_CACHE" --arg repo "$GITHUB_WORKSPACE" \
-            '.node == null and (.path | contains($cache) or contains($repo) | not)' "$resources/tools.json"
-          node "$resources/app/native/install.mjs" --browser chrome --manifest-dir "$RUNNER_TEMP/manifests"
+            '.bundledBin == "bin" and .node == null and (.path | contains($cache) or contains($repo) | not)' "$resources/tools.json"
+          install_out=$(PATH="$resources/bin:/usr/bin:/bin" "$resources/bin/node" "$resources/app/native/install.mjs" --browser chrome --manifest-dir "$RUNNER_TEMP/manifests")
+          jq -e '.installed == true and (.missingDependencies | length == 0)' <<< "$install_out"
           test -x "$FETCHY_DATA_DIR/fetchy-native-host"
       - name: Verify and package the macOS app
         run: |

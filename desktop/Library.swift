@@ -308,6 +308,7 @@ struct DownloadsHomePane: View {
   @EnvironmentObject var app: AppState
   @ObservedObject var downloads: DownloadsModel
   @ObservedObject private var prefs = FetchyPrefs.shared
+  @ObservedObject private var runtimeManager = RuntimeManager.shared
   @AppStorage("library.view") private var viewMode = "grid"
   @AppStorage("library.sort") private var sortRaw = LibrarySort.newest.rawValue
   @State private var filter: LibraryFilter = .all
@@ -401,6 +402,12 @@ struct DownloadsHomePane: View {
                 ActiveDownloadsSection(downloads: downloads)
               }
 
+              if filter != .failed && !downloads.failed.isEmpty {
+                InlineFailedDownloadsSection(downloads: downloads) {
+                  filter = .failed
+                }
+              }
+
               filterBar
 
               if filter == .failed {
@@ -477,8 +484,10 @@ struct DownloadsHomePane: View {
     .onChange(of: downloads.revision) { _, _ in Task { await reload() } }
     .onChange(of: downloads.notice) { _, newNotice in
       if !newNotice.isEmpty {
-        app.showToast(newNotice, style: .error)
+        let code = downloads.noticeCode
         downloads.notice = ""
+        downloads.noticeCode = nil
+        app.showFailureToast(newNotice, code: code)
       }
     }
     .onChange(of: filter) { _, _ in selection.removeAll() }
@@ -566,26 +575,66 @@ struct DownloadsHomePane: View {
   private var dependencyBanner: some View {
     let missing = downloads.dependencies?.missingCoreNames.joined(separator: "、") ?? "yt-dlp / FFmpeg"
     return HStack(spacing: 10) {
-      Image(systemName: "exclamationmark.triangle.fill")
-        .foregroundStyle(.orange)
-      Text("未检测到核心组件（\(missing)），部分视频下载与合流可能受限。")
-        .font(.callout)
-        .lineLimit(2)
-      Spacer()
-      Button("检查并修复依赖") {
-        app.openSettings(tab: .environment)
+      Image(
+        systemName: runtimeManager.isInstalling
+          ? "arrow.down.circle.fill" : "exclamationmark.triangle.fill"
+      )
+      .foregroundStyle(runtimeManager.isInstalling ? fetchyAccent : .orange)
+
+      if runtimeManager.isInstalling {
+        Text(runtimeManager.statusText.isEmpty ? "正在自动配置运行组件…" : runtimeManager.statusText)
+          .font(.callout)
+          .lineLimit(1)
+        ProgressView(value: runtimeManager.overallProgress)
+          .progressViewStyle(.linear)
+          .tint(fetchyAccent)
+          .frame(maxWidth: 180)
+        Spacer()
+        Button("取消") {
+          runtimeManager.cancelInstall()
+        }
+        .controlSize(.small)
+      } else {
+        VStack(alignment: .leading, spacing: 1) {
+          Text("未检测到运行组件（\(missing)），点击右侧即可一键自动安装。")
+            .font(.callout)
+            .lineLimit(1)
+          if let err = runtimeManager.lastError, !err.isEmpty {
+            Text(err)
+              .font(.caption2)
+              .foregroundStyle(.orange)
+              .lineLimit(1)
+          }
+        }
+        Spacer()
+        Button(runtimeManager.lastError != nil ? "重试安装" : "一键安装组件") {
+          runtimeManager.installMissingRuntime(
+            currentStatus: downloads.dependencies,
+            forceAll: false
+          ) {
+            await downloads.checkDependencies(force: true)
+            await runtimeManager.refreshIntegrationStatus()
+            app.showToast("运行组件已安装就绪", style: .success)
+          }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+
+        Button("打开环境设置") {
+          app.openSettings(tab: .environment)
+        }
+        .controlSize(.small)
+
+        Button {
+          withAnimation(.snappy(duration: 0.2)) { dismissedDepBanner = true }
+        } label: {
+          Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
       }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.small)
-      Button {
-        withAnimation(.snappy(duration: 0.2)) { dismissedDepBanner = true }
-      } label: {
-        Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
-      }
-      .buttonStyle(.plain)
     }
     .padding(.horizontal, 20).padding(.vertical, 8)
-    .background(Color.orange.opacity(0.1))
+    .background((runtimeManager.isInstalling ? fetchyAccent : Color.orange).opacity(0.1))
   }
 
   private func clipboardPillBanner(_ clip: (url: String, platform: String)) -> some View {

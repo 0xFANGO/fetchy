@@ -516,6 +516,7 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
   @Published var showFindBar = false
   @Published var findQuery = ""
   @Published var findFound: Bool? = nil
+  @Published var blockedRednoteURL: URL? = nil
   var isPaneActive = false
   private var userPinnedSidePanel: Bool? = nil
   @Published private(set) var webView: WKWebView?
@@ -523,7 +524,7 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
   weak var downloads: DownloadsModel?
   var onOpenDownloads: (() -> Void)?
   var onSignInChanged: ((String, Bool) -> Void)?
-  var onToast: ((String, ToastStyle) -> Void)?
+  var onToast: ((String, ToastStyle, String?, (() -> Void)?) -> Void)?
   private static var cachedPageTools: String?
   let panel = SitePanelModel()
   let commands = LocalCommands()
@@ -536,6 +537,12 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
   private var siteLookupTask: Task<Void, Never>?
   private var copiedResetTask: Task<Void, Never>?
   private var regionalSessionBound = false
+  private var allowRednoteOnce = false
+  private var allowRednoteSession = false
+  private var navigatingXiaohongshuDomestic = false
+  private var rednoteFallbackCount = 0
+  private var rednoteWindowStart: Date = .distantPast
+  private var rednoteToastShownInWindow = false
   private var popups: [BrowserPopupController] = []
   private var downloadHandlers: [ObjectIdentifier: BrowserDownloadHandler] = [:]
   private var lastTerminateDates: [Date] = []
@@ -612,6 +619,29 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
     if !keepPendingFavorites {
       cancelPendingFavorites(clearNotice: false)
     }
+    if XiaohongshuLogin.isRednoteHost(url.host) {
+      allowRednoteOnce = true
+      allowRednoteSession = true
+      navigatingXiaohongshuDomestic = false
+      blockedRednoteURL = nil
+      rednoteFallbackCount = 0
+      rednoteToastShownInWindow = false
+    } else if XiaohongshuLogin.isDomesticHost(url.host) {
+      allowRednoteOnce = false
+      allowRednoteSession = false
+      navigatingXiaohongshuDomestic = true
+      blockedRednoteURL = nil
+      rednoteFallbackCount = 0
+      rednoteWindowStart = Date()
+      rednoteToastShownInWindow = false
+    } else {
+      allowRednoteOnce = false
+      allowRednoteSession = false
+      navigatingXiaohongshuDomestic = false
+      blockedRednoteURL = nil
+      rednoteFallbackCount = 0
+      rednoteToastShownInWindow = false
+    }
     showingStartPage = false
     loadError = nil
     failedUrl = nil
@@ -639,9 +669,40 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
     cancelPendingFavorites(clearNotice: true)
     loadError = nil
     failedUrl = nil
+    blockedRednoteURL = nil
     showOpenDownloads = false
     showOpenDownloadsFolder = false
     showingStartPage = true
+  }
+
+  /// Explicit opt-in when the user clicks "仍访问 RedNote" after an automatic redirect was blocked.
+  func visitRednoteAnyway() {
+    let target = blockedRednoteURL ?? URL(string: "https://www.rednote.com/")!
+    allowRednoteOnce = true
+    allowRednoteSession = true
+    navigatingXiaohongshuDomestic = false
+    blockedRednoteURL = nil
+    loadError = nil
+    failedUrl = nil
+    showingStartPage = false
+    ensureWebView()
+    navigationGeneration += 1
+    let gen = navigationGeneration
+    address = target.absoluteString
+    Task { @MainActor [weak self] in
+      guard let self, self.navigationGeneration == gen else { return }
+      if let info = try? await self.siteInfo(target.absoluteString) {
+        await migrateLegacyProfileIfNeeded(info.profile, hosts: Set(info.hosts))
+        guard self.navigationGeneration == gen else { return }
+        self.applySiteInfo(info)
+      }
+      guard self.navigationGeneration == gen else { return }
+      self.webView?.load(URLRequest(url: target))
+    }
+  }
+
+  func dismissRednoteBanner() {
+    blockedRednoteURL = nil
   }
 
   func cancelPendingFavorites(clearNotice: Bool = true) {
@@ -683,7 +744,7 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
       notice = "已加入下载队列，文件将直接保存到下载文件夹。"
       showOpenDownloads = true
       showOpenDownloadsFolder = false
-      onToast?("已加入下载队列", .success)
+      onToast?("已加入下载队列", .success, nil, nil)
     } else if !downloads.notice.isEmpty {
       notice = downloads.notice
       showOpenDownloads = false
@@ -1120,6 +1181,78 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
 
   // MARK: - WKNavigationDelegate
 
+  private func shouldInterceptRednoteRedirect(
+    targetURL: URL?, isMainFrame: Bool, navigationType: WKNavigationType?
+  ) -> Bool {
+    guard isMainFrame, let targetURL else { return false }
+    if XiaohongshuLogin.isDomesticHost(targetURL.host) {
+      navigatingXiaohongshuDomestic = true
+      if let navigationType,
+        [.linkActivated, .formSubmitted, .backForward].contains(navigationType)
+      {
+        allowRednoteOnce = false
+        allowRednoteSession = false
+        blockedRednoteURL = nil
+        rednoteFallbackCount = 0
+        rednoteWindowStart = Date()
+        rednoteToastShownInWindow = false
+      }
+      return false
+    }
+    if !XiaohongshuLogin.isRednoteHost(targetURL.host) {
+      if let navigationType,
+        [.linkActivated, .formSubmitted, .backForward, .reload].contains(navigationType)
+      {
+        navigatingXiaohongshuDomestic = false
+      }
+      return false
+    }
+    if navigationType == .linkActivated {
+      allowRednoteSession = true
+      return false
+    }
+    if allowRednoteOnce {
+      allowRednoteOnce = false
+      allowRednoteSession = true
+      return false
+    }
+    if allowRednoteSession {
+      return false
+    }
+    return navigatingXiaohongshuDomestic
+      || XiaohongshuLogin.isDomesticHost(webView?.url?.host)
+      || XiaohongshuLogin.isDomesticHost(URL(string: address)?.host)
+  }
+
+  private func handleInterceptedRednoteRedirect(_ targetURL: URL, on webView: WKWebView) {
+    let now = Date()
+    if now.timeIntervalSince(rednoteWindowStart) > 12 {
+      rednoteWindowStart = now
+      rednoteFallbackCount = 0
+      rednoteToastShownInWindow = false
+    }
+    blockedRednoteURL = targetURL
+    loadError = nil
+    failedUrl = nil
+    if !rednoteToastShownInWindow {
+      rednoteToastShownInWindow = true
+      onToast?(
+        XiaohongshuLogin.rednoteBlockedBannerText,
+        .info,
+        XiaohongshuLogin.visitRednoteButtonTitle,
+        { [weak self] in self?.visitRednoteAnyway() }
+      )
+    }
+    if !XiaohongshuLogin.isDomesticLoginURL(webView.url) && rednoteFallbackCount < 1 {
+      rednoteFallbackCount += 1
+      address = XiaohongshuLogin.domesticLoginURLString
+      DispatchQueue.main.async { [weak self, weak webView] in
+        guard let self, let webView, !self.allowRednoteSession else { return }
+        webView.load(URLRequest(url: XiaohongshuLogin.domesticLoginURL))
+      }
+    }
+  }
+
   func webView(
     _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
@@ -1128,6 +1261,14 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
       ["http", "https", "about", "blob", "data"].contains(url.scheme ?? "")
     else {
       decisionHandler(.cancel)
+      return
+    }
+    let isMain = action.targetFrame == nil || action.targetFrame?.isMainFrame == true
+    if shouldInterceptRednoteRedirect(
+      targetURL: url, isMainFrame: isMain, navigationType: action.navigationType)
+    {
+      decisionHandler(.cancel)
+      handleInterceptedRednoteRedirect(url, on: webView)
       return
     }
     if action.shouldPerformDownload {
@@ -1141,6 +1282,15 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
     _ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
   ) {
+    if shouldInterceptRednoteRedirect(
+      targetURL: response.response.url, isMainFrame: response.isForMainFrame, navigationType: nil)
+    {
+      decisionHandler(.cancel)
+      if let target = response.response.url {
+        handleInterceptedRednoteRedirect(target, on: webView)
+      }
+      return
+    }
     decisionHandler(isAttachmentResponse(response) ? .download : .allow)
   }
 
@@ -1658,6 +1808,27 @@ struct BrowserPane: View {
       }
       .padding(.horizontal, 12).padding(.vertical, 7)
       .background(Color.orange.opacity(0.1))
+    } else if browser.blockedRednoteURL != nil {
+      HStack(spacing: 10) {
+        Image(systemName: "shield.lefthalf.filled")
+          .foregroundStyle(fetchyAccent)
+        Text(XiaohongshuLogin.rednoteBlockedBannerText)
+          .font(.callout)
+          .lineLimit(2)
+        Spacer()
+        Button(XiaohongshuLogin.visitRednoteButtonTitle) {
+          browser.visitRednoteAnyway()
+        }
+        .controlSize(.small)
+        Button {
+          browser.dismissRednoteBanner()
+        } label: {
+          Image(systemName: "xmark").font(.caption)
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+      }
+      .padding(.horizontal, 12).padding(.vertical, 7)
+      .background(fetchyAccent.opacity(0.08))
     } else if !browser.notice.isEmpty {
       HStack(spacing: 10) {
         Text(browser.notice).font(.callout).foregroundStyle(.secondary)

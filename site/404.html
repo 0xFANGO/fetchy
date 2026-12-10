@@ -3,7 +3,8 @@
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
-		<title>Page Not Found — Fetchy</title>
+		<title>404 — Fetchy</title>
+		<meta name="theme-color" content="#F8F6F1" />
 		<link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
 		<link rel="stylesheet" href="styles/tokens.css" />
 		<link rel="stylesheet" href="styles/main.css" />
@@ -12,18 +13,83 @@
 		<header class="site-header">
 			<div class="container header-inner">
 				<a class="brand-link" href="./">
-					<img class="brand-icon" src="assets/icon.svg" alt="" width="28" height="28" />
+					<img class="brand-icon" src="assets/icon.svg" alt="" width="26" height="26" />
 					<span>Fetchy</span>
 				</a>
 			</div>
 		</header>
+
 		<main class="notfound-main">
-			<div class="notfound-card">
+			<div class="notfound-box">
 				<div class="notfound-code">404</div>
-				<h1>Page not found</h1>
-				<p>The page you requested does not exist on the Fetchy download site.</p>
-				<a class="btn btn-primary" href="./">Back to Fetchy Download</a>
+				<h1 id="nf-title" class="notfound-title">Page not found</h1>
+				<p id="nf-desc" class="notfound-desc">
+					This URL does not exist on the Fetchy download site.
+				</p>
+				<a id="nf-cta" class="btn-download" href="./">Back to Fetchy</a>
 			</div>
 		</main>
+
+		<footer class="site-footer">
+			<div class="container footer-inner">
+				<a class="footer-brand" href="./">
+					<img src="assets/icon.svg" alt="" width="20" height="20" />
+					<span>Fetchy</span>
+				</a>
+				<nav class="footer-nav" aria-label="Footer">
+					<a href="https://github.com/0xFANGO/fetchy" target="_blank" rel="noopener noreferrer">
+						GitHub
+					</a>
+					<a
+						href="https://github.com/0xFANGO/fetchy/releases"
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						Releases
+					</a>
+					<a
+						href="https://github.com/0xFANGO/fetchy/blob/main/CHANGELOG.md"
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						Changelog
+					</a>
+					<a
+						href="https://github.com/0xFANGO/fetchy/blob/main/LICENSE"
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						AGPL-3.0
+					</a>
+				</nav>
+			</div>
+		</footer>
+
+		<script>
+			(function () {
+				var isZh = false;
+				try {
+					var saved = window.localStorage.getItem('fetchy-site-lang');
+					if (saved === 'zh') isZh = true;
+					else if (saved === 'en') isZh = false;
+					else
+						isZh =
+							String(navigator.language || '')
+								.toLowerCase()
+								.indexOf('zh') === 0;
+				} catch (_err) {
+					isZh =
+						String(navigator.language || '')
+							.toLowerCase()
+							.indexOf('zh') === 0;
+				}
+				if (isZh) {
+					document.documentElement.lang = 'zh-CN';
+					document.getElementById('nf-title').textContent = '页面不存在';
+					document.getElementById('nf-desc').textContent = '你访问的链接不在 Fetchy 下载页中。';
+					document.getElementById('nf-cta').textContent = '返回 Fetchy 首页';
+				}
+			})();
+		</script>
 	</body>
 </html>

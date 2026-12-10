@@ -222,3 +222,54 @@ test('release never removes a replacement lock owned by another process identity
 		'{"pid":1,"identity":null}',
 	);
 });
+
+test('owner.json stores daemon version and scriptPath, and shutdown RPC respects active tasks and force', async (t) => {
+	const {directory, lockDirectory, start} = await fixture(t);
+	const child = start();
+	await ready(directory);
+	const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'));
+	const pkg = JSON.parse(
+		await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'),
+	);
+	assert.equal(owner.pid, child.pid);
+	assert.equal(owner.version, pkg.version);
+	assert.equal(owner.scriptPath, daemonPath);
+
+	const callRpc = (method, params = {}) =>
+		new Promise((resolve, reject) => {
+			const socket = net.createConnection(path.join(directory, 'bridge.sock'));
+			const decoder = new MessageDecoder();
+			const timer = setTimeout(() => finish(new Error('rpc timeout')), 2000);
+			function finish(err, msg) {
+				clearTimeout(timer);
+				socket.destroy();
+				if (err) reject(err);
+				else resolve(msg);
+			}
+			socket.on('error', finish);
+			decoder.on('error', finish);
+			socket.pipe(decoder);
+			socket.once('connect', () => socket.write(encodeMessage({id: 'rpc-1', method, params})));
+			decoder.on('data', (msg) => {
+				if (msg.id === 'rpc-1') finish(null, msg);
+			});
+		});
+
+	const statusReply = await callRpc('status');
+	assert.equal(statusReply.ok, true);
+	assert.equal(statusReply.result.version, pkg.version);
+	assert.equal(statusReply.result.pid, child.pid);
+	assert.equal(statusReply.result.scriptPath, daemonPath);
+	assert.equal(statusReply.result.activeTasks, 0);
+	assert.ok(statusReply.result.state);
+
+	const exited = once(child, 'exit');
+	const shutdownReply = await callRpc('shutdown');
+	assert.equal(shutdownReply.ok, true);
+	assert.deepEqual(shutdownReply.result, {ok: true});
+	const [exitCode] = await exited;
+	assert.equal(exitCode, 0);
+	const remaining = await readdir(directory);
+	assert.equal(remaining.includes('daemon.lock'), false);
+	assert.equal(remaining.includes('bridge.sock'), false);
+});

@@ -6,14 +6,16 @@ import {publicError, bridgeError} from './errors.mjs';
 export async function startServer(controller, socketPath) {
 	const clients = new Set();
 	let lastActivity = Date.now();
-	const send = (socket, message) => {
+	const send = (socket, message, onFlushed) => {
 		if (!socket.destroyed && socket.writable) {
 			try {
-				socket.write(encodeMessage(message));
+				socket.write(encodeMessage(message), onFlushed);
+				return;
 			} catch {
 				socket.destroy();
 			}
 		}
+		onFlushed?.();
 	};
 	const broadcast = (state) => {
 		for (const socket of clients) send(socket, {event: 'state', state});
@@ -37,7 +39,18 @@ export async function startServer(controller, socketPath) {
 			try {
 				if (!id || typeof message.method !== 'string') throw bridgeError('invalid_request');
 				const result = await controller.request(message.method, message.params);
-				send(socket, {id, ok: true, result});
+				if (message.method === 'shutdown') {
+					send(socket, {id, ok: true, result}, () => {
+						socket.end();
+						if (typeof controller.onShutdown === 'function') {
+							setImmediate(
+								() => void controller.onShutdown({force: Boolean(message.params?.force)}),
+							);
+						}
+					});
+				} else {
+					send(socket, {id, ok: true, result});
+				}
 			} catch (error) {
 				send(socket, {id, ok: false, error: publicError(error)});
 			}

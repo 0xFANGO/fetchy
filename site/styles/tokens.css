@@ -1,68 +1,46 @@
 :root {
-	/* Warm editorial paper & ink (70/20/10 discipline) */
-	--bg-ground: #faf8f4;
-	--bg-surface: #fffefa;
-	--bg-wash: #f0eee6;
-	--bg-wash-strong: #e8e5db;
+	/* Warm editorial macOS paper & ink (70/20/10 discipline) */
+	--bg-ground: #f8f6f1;
+	--bg-surface: #fcfbf8;
+	--bg-wash: #efece4;
+	--bg-wash-strong: #e5e1d6;
 
-	--ink-primary: #1c211e;
-	--ink-heading: #242923;
-	--ink-secondary: #434942;
-	--ink-muted: #626860;
+	--ink-heading: #171715;
+	--ink-primary: #2a2926;
+	--ink-secondary: #4e4c46;
+	--ink-muted: #5d5a53;
 
-	--border-hairline: #e6e4dc;
-	--border-strong: #d5d2c7;
+	--border-hairline: #e2dfd5;
+	--border-strong: #cfcbc0;
 
-	/* <=10% accent & semantic tokens */
-	--accent: #e4573a;
-	--accent-hover: #c94227;
-	--accent-soft: #fdf0ed;
-	--accent-border: #f3c8be;
+	/* <=10% primary CTA & focus accent (WCAG AA >=4.8:1 with #fffdf9) */
+	--accent: #cf3b26;
+	--accent-hover: #b6311e;
+	--accent-active: #9e2918;
+	--accent-ink: #fffdf9;
+	--selection-bg: rgba(207, 59, 38, 0.16);
 
-	--pine: #2f7a5b;
-	--pine-soft: #eaf4ef;
-	--pine-border: #c5e1d4;
-
-	--amber: #9a5b13;
-	--amber-soft: #fdf4e7;
-	--amber-border: #edd3ad;
-
-	--slate: #525954;
-	--slate-soft: #eff0ec;
-	--slate-border: #d8dad4;
-
-	/* Dark obsidian macOS hardware showcase frame */
-	--obsidian: #161917;
-	--obsidian-surface: #1e221f;
-	--obsidian-elevated: #252a26;
-	--obsidian-hairline: rgba(255, 250, 244, 0.1);
-	--obsidian-hairline-strong: rgba(255, 250, 244, 0.16);
-	--obsidian-ink: #f7f4ee;
-	--obsidian-muted: #a6aba3;
-
-	/* Typography (zero blocking webfonts, crisp immediate first paint) */
+	/* Native macOS typography: SF Pro + PingFang SC */
 	--font-sans:
-		'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC',
-		sans-serif;
-	--font-mono:
-		'JetBrains Mono', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace;
+		-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'PingFang SC',
+		'Hiragino Sans GB', 'Noto Sans CJK SC', system-ui, sans-serif;
+	--font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-	/* Corner grammar */
-	--radius-xl: 18px;
-	--radius-lg: 14px;
+	/* Unified corner grammar */
+	--radius-window: 12px;
 	--radius-md: 10px;
 	--radius-sm: 7px;
 	--radius-pill: 999px;
 
-	/* Layout & spacing */
-	--container-max: 1120px;
-	--section-gap: clamp(3.5rem, 6vw, 5.5rem);
+	/* Layout rhythm */
+	--container-max: 1060px;
+	--section-space: clamp(3.25rem, 6vw, 5.25rem);
 
-	/* Subtle physical shadows */
-	--shadow-card: 0 1px 2px rgba(28, 33, 30, 0.04), 0 8px 24px rgba(28, 33, 30, 0.03);
+	/* Physical window shadow (offset + soft blur, zero neon halo) */
 	--shadow-window:
-		0 24px 60px rgba(22, 25, 23, 0.2), 0 4px 14px rgba(22, 25, 23, 0.12),
-		inset 0 1px 0 rgba(255, 250, 244, 0.1);
+		0 0 0 1px rgba(23, 23, 21, 0.1), 0 22px 52px -12px rgba(23, 23, 21, 0.14),
+		0 6px 16px -4px rgba(23, 23, 21, 0.06);
+	--shadow-cta: 0 1px 2px rgba(23, 23, 21, 0.12), 0 6px 16px -4px rgba(207, 59, 38, 0.24);
 
 	/* Motion */
 	--ease-out: cubic-bezier(0.22, 1, 0.36, 1);

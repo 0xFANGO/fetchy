@@ -254,6 +254,7 @@ test('download verifies actual tracks and records stages only after success', as
 	assert.equal(result.validation.audioCodec, 'aac');
 	assert.equal(result.validation.pixelFormat, 'yuv420p');
 	assert.equal(result.validation.compatibleMp4, true);
+	assert.equal(result.title, 'Test video');
 	assert.equal(result.selectionPolicy, 'prefer-native-h264-aac');
 	assert.equal(result.conversion, 'copy');
 	assert.equal(result.transport, 'hls');
@@ -821,4 +822,66 @@ test('the reused extraction drops cookies only when a sign-in was lent', async (
 		'premium_required',
 	);
 	assert.equal(classifyEngineError('Please log in to view this video').code, 'auth_required');
+	assert.equal(
+		classifyEngineError('ERROR: [BiliBili] BV1xx404c7mD: HTTP Error 502: Bad Gateway').code,
+		'network_error',
+	);
+	assert.equal(
+		classifyEngineError('ERROR: [twitter] 1600252502217211404: Connection timed out').code,
+		'network_error',
+	);
+	assert.equal(
+		classifyEngineError('ERROR: [Douyin] 7404123456789012345: HTTP Error 567').code,
+		'network_error',
+	);
+	assert.equal(
+		classifyEngineError('ERROR: [youtube] dQw4w9WgXcQ: HTTP Error 404: Not Found').code,
+		'unavailable',
+	);
+	assert.equal(
+		classifyEngineError(
+			"ERROR: [youtube] abc12345678: Private video. Sign in if you've been granted access to this video",
+		).code,
+		'unavailable',
+	);
+});
+
+test('Bilibili yt-dlp invokes --http-chunk-size 10M upfront and HTTP Error 567 retries with chunked Range', async (t) => {
+	const biliTarget = {
+		platform: 'bilibili',
+		id: 'BV19Pnb6REhD',
+		page: 1,
+		url: 'https://www.bilibili.com/video/BV19Pnb6REhD/',
+	};
+	const biliFixture = await fixture(t, {
+		info: {...metadata, id: 'BV19Pnb6REhD', title: 'B站原始标题：完整保留？'},
+	});
+	const biliResult = await downloadWithYtDlp(biliTarget, biliFixture.options);
+	assert.equal(biliResult.title, 'B站原始标题：完整保留？');
+	const biliCalls = (await readFile(biliFixture.trace, 'utf8')).trim().split('\n').map(JSON.parse);
+	for (const args of biliCalls) {
+		const idx = args.indexOf('--http-chunk-size');
+		assert.notEqual(idx, -1, 'Bilibili args must include --http-chunk-size');
+		assert.equal(args[idx + 1], '10M');
+	}
+
+	const retryFixture = await fixture(t, {
+		before:
+			'if (args.includes("--no-simulate") && !args.includes("--http-chunk-size")) { process.stderr.write("ERROR: unable to download video data: HTTP Error 567"); process.exit(1); }',
+	});
+	const stages = [];
+	const retried = await downloadWithYtDlp(target, {
+		...retryFixture.options,
+		onProgress: ({stage}) => stages.push(stage),
+	});
+	assert.equal(retried.title, 'Test video');
+	assert.ok(stages.includes('retrying'));
+	const retryCalls = (await readFile(retryFixture.trace, 'utf8'))
+		.trim()
+		.split('\n')
+		.map(JSON.parse)
+		.filter((args) => args.includes('--no-simulate'));
+	assert.equal(retryCalls.length, 2);
+	assert.equal(retryCalls[0].includes('--http-chunk-size'), false);
+	assert.equal(retryCalls[1][retryCalls[1].indexOf('--http-chunk-size') + 1], '10M');
 });

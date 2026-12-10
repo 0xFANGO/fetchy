@@ -172,22 +172,63 @@ private enum SocketFraming {
     }
     return json
   }
+
+  static func canConnect(path: String, timeoutSeconds: TimeInterval = 0.8) -> Bool {
+    guard let fd = try? openUnixSocket(path: path, timeoutSeconds: timeoutSeconds) else {
+      return false
+    }
+    Darwin.close(fd)
+    return true
+  }
 }
 
-/// Coordinates single-flight daemon startup so concurrent UI requests spawn at most one Node bootstrap.
+/// Coordinates single-flight daemon startup & version handshake so concurrent UI requests spawn at most one Node bootstrap.
 private actor DaemonBootstrapper {
-  private var inFlight: Task<Void, Error>?
+  private var isBusy = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+  private var verifiedCompatible = false
+  private var deferredUpgradeUntil: Date?
 
-  func ensureRunning(bootstrapper: @escaping @Sendable () async throws -> Void) async throws {
-    if let existing = inFlight {
-      return try await existing.value
+  func invalidateCompatibility() {
+    verifiedCompatible = false
+    deferredUpgradeUntil = nil
+  }
+
+  func isVerifiedCompatible() -> Bool {
+    verifiedCompatible
+  }
+
+  func markVerifiedCompatible() {
+    verifiedCompatible = true
+    deferredUpgradeUntil = nil
+  }
+
+  func isUpgradeDeferred(now: Date = Date()) -> Bool {
+    if let until = deferredUpgradeUntil, until > now { return true }
+    deferredUpgradeUntil = nil
+    return false
+  }
+
+  func deferUpgrade(seconds: TimeInterval = 60) {
+    deferredUpgradeUntil = Date().addingTimeInterval(seconds)
+  }
+
+  func runExclusive(_ operation: @escaping @Sendable () async throws -> Void) async throws {
+    if isBusy {
+      await withCheckedContinuation { continuation in
+        waiters.append(continuation)
+      }
     }
-    let task = Task {
-      try await bootstrapper()
+    isBusy = true
+    defer {
+      if !waiters.isEmpty {
+        let next = waiters.removeFirst()
+        next.resume()
+      } else {
+        isBusy = false
+      }
     }
-    inFlight = task
-    defer { inFlight = nil }
-    try await task.value
+    try await operation()
   }
 }
 
@@ -213,23 +254,261 @@ final class NativeSocketClient: @unchecked Sendable {
     stateLock.unlock()
   }
 
+  static func canConnectSocket() -> Bool {
+    SocketFraming.canConnect(path: fetchySocketPath())
+  }
+
   /// Sends a single JSON-RPC call directly over `bridge.sock`.
-  /// If the daemon is not running yet, runs the single-flight bootstrap hook once and reconnects.
+  /// Automatically verifies running daemon version/path compatibility once and bootstraps if needed.
   func call(
     method: String,
     params: [String: Any] = [:],
     timeoutSeconds: TimeInterval = 30
   ) async throws -> Any {
+    if !(await bootstrapper.isVerifiedCompatible()) {
+      try? await ensureCompatibleDaemon()
+    }
     do {
       return try await performSingleCall(
         method: method, params: params, timeoutSeconds: timeoutSeconds)
     } catch let error as NativeSocketError where error.isConnectionError {
       let hook = stateLock.withLock { bootstrapHook }
       guard let hook else { throw error }
-      try await bootstrapper.ensureRunning(bootstrapper: hook)
+      try await bootstrapper.runExclusive {
+        _ = RuntimeManager.repairStaleRuntimeJsonIfNeeded()
+        if !SocketFraming.canConnect(path: fetchySocketPath()) {
+          try await hook()
+        }
+      }
+      await bootstrapper.markVerifiedCompatible()
       return try await performSingleCall(
         method: method, params: params, timeoutSeconds: timeoutSeconds)
     }
+  }
+
+  /// Repairs stale `runtime.json` and auto-upgrades an older or relocated idle daemon on startup/connect.
+  func ensureCompatibleDaemon() async throws {
+    let hook = stateLock.withLock { bootstrapHook }
+    try await bootstrapper.runExclusive { [weak self] in
+      guard let self else { return }
+      if await self.bootstrapper.isVerifiedCompatible() { return }
+      _ = RuntimeManager.repairStaleRuntimeJsonIfNeeded()
+
+      let sockPath = fetchySocketPath()
+      guard SocketFraming.canConnect(path: sockPath) else {
+        if let hook {
+          try await hook()
+          await self.bootstrapper.markVerifiedCompatible()
+        }
+        return
+      }
+
+      let bundleVersion =
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let expectedScript = Bundle.main.resourceURL?
+        .appendingPathComponent("app/native/daemon.mjs")
+        .resolvingSymlinksInPath().path
+
+      do {
+        if let status = try await self.performSingleCall(
+          method: "status", params: [:], timeoutSeconds: 2.5) as? [String: Any]
+        {
+          let daemonVersion = (status["version"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          let daemonScript = (status["scriptPath"] as? String).map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().path
+          }
+          let activeTasks = (status["activeTasks"] as? NSNumber)?.intValue ?? 0
+          let daemonPid = (status["pid"] as? NSNumber)?.int32Value
+
+          let versionMismatch =
+            if let bundleVersion, !bundleVersion.isEmpty {
+              daemonVersion != bundleVersion
+            } else {
+              false
+            }
+          let scriptMismatch =
+            if let expectedScript, let daemonScript, !daemonScript.isEmpty {
+              daemonScript != expectedScript
+            } else {
+              false
+            }
+
+          if versionMismatch || (scriptMismatch && activeTasks == 0) {
+            if await self.bootstrapper.isUpgradeDeferred() {
+              return
+            }
+            let shutDown = await self.requestGracefulShutdownAndWait(
+              socketPath: sockPath, pid: daemonPid, allowLegacyTerm: false)
+            if shutDown {
+              if let hook { try await hook() }
+              await self.bootstrapper.markVerifiedCompatible()
+            } else {
+              await self.bootstrapper.deferUpgrade(seconds: 60)
+            }
+            return
+          }
+          await self.bootstrapper.markVerifiedCompatible()
+          return
+        }
+      } catch let failure as FetchyFailure where failure.code == "invalid_request" {
+        // Running daemon predates `status` RPC: check `hello` + `daemon.lock` and upgrade if idle & mismatched.
+        let upgraded = await self.upgradeLegacyDaemonIfNeeded(
+          socketPath: sockPath, bundleVersion: bundleVersion, expectedScript: expectedScript,
+          hook: hook)
+        if upgraded {
+          await self.bootstrapper.markVerifiedCompatible()
+        }
+        return
+      } catch {
+        return
+      }
+    }
+  }
+
+  /// Restarts an idle daemon after `RuntimeManager` installs or repairs runtime binaries so new PATH takes effect immediately.
+  func restartIdleDaemonForRuntimeUpdate() async {
+    await bootstrapper.invalidateCompatibility()
+    let hook = stateLock.withLock { bootstrapHook }
+    try? await bootstrapper.runExclusive { [weak self] in
+      guard let self else { return }
+      let sockPath = fetchySocketPath()
+      if SocketFraming.canConnect(path: sockPath) {
+        let legacyBusy = await self.isLegacyDaemonBusy()
+        let shutDown = await self.requestGracefulShutdownAndWait(
+          socketPath: sockPath, pid: Self.readLockedDaemonPid()?.pid, allowLegacyTerm: !legacyBusy)
+        if shutDown, let hook {
+          try? await hook()
+        }
+      }
+    }
+  }
+
+  private func isLegacyDaemonBusy(helloPayload: [String: Any]? = nil) async -> Bool {
+    let hello: [String: Any]?
+    if let helloPayload {
+      hello = helloPayload
+    } else {
+      hello = try? await performSingleCall(method: "hello", params: [:], timeoutSeconds: 2.5)
+        as? [String: Any]
+    }
+    if let state = hello?["state"] as? [String: Any] {
+      let taskStatus = (state["task"] as? [String: Any])?["status"] as? String ?? ""
+      if ["running", "cancelling"].contains(taskStatus) { return true }
+    }
+    if let dl = try? await performSingleCall(
+      method: "libraryDownloads", params: [:], timeoutSeconds: 2.5) as? [String: Any],
+      let active = dl["active"] as? [[String: Any]],
+      active.contains(where: { ($0["status"] as? String) == "running" })
+    {
+      return true
+    }
+    return false
+  }
+
+  private func upgradeLegacyDaemonIfNeeded(
+    socketPath: String,
+    bundleVersion: String?,
+    expectedScript: String?,
+    hook: (@Sendable () async throws -> Void)?
+  ) async -> Bool {
+    guard
+      let hello = try? await performSingleCall(
+        method: "hello", params: [:], timeoutSeconds: 2.5) as? [String: Any]
+    else { return false }
+
+    let helloVersion = (hello["version"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let lockInfo = Self.readLockedDaemonPid()
+
+    let versionMismatch =
+      if let bundleVersion, !bundleVersion.isEmpty {
+        helloVersion != bundleVersion
+      } else {
+        false
+      }
+    let scriptMismatch: Bool
+    if let expectedScript, let cmd = lockInfo?.command, cmd.contains("daemon.mjs") {
+      scriptMismatch = !cmd.contains(expectedScript)
+    } else {
+      scriptMismatch = false
+    }
+
+    guard versionMismatch || scriptMismatch else {
+      return true
+    }
+
+    // Check active tasks before terminating a legacy daemon without `shutdown` RPC.
+    if await isLegacyDaemonBusy(helloPayload: hello) {
+      return false
+    }
+
+    let shutDown = await requestGracefulShutdownAndWait(
+      socketPath: socketPath, pid: lockInfo?.pid, allowLegacyTerm: true)
+    if shutDown, let hook {
+      try? await hook()
+      return true
+    }
+    return false
+  }
+
+  private func requestGracefulShutdownAndWait(
+    socketPath: String,
+    pid: Int32?,
+    allowLegacyTerm: Bool
+  ) async -> Bool {
+    do {
+      _ = try await performSingleCall(method: "shutdown", params: [:], timeoutSeconds: 2.0)
+    } catch let failure as FetchyFailure {
+      if failure.code == "busy" { return false }
+      if failure.code == "invalid_request" {
+        guard allowLegacyTerm, let pid, pid > 1 else { return false }
+        Darwin.kill(pid, SIGTERM)
+      }
+    } catch let sockErr as NativeSocketError where sockErr.isConnectionError {
+      // Daemon closed connection immediately during shutdown — expected.
+    } catch {
+      return false
+    }
+
+    // Wait up to 2.0s for the old daemon to exit cleanly and release bridge.sock.
+    for _ in 0..<25 {
+      let sockAlive = SocketFraming.canConnect(path: socketPath, timeoutSeconds: 0.25)
+      let pidAlive: Bool
+      if let pid, pid > 1 {
+        pidAlive = (Darwin.kill(pid, 0) == 0)
+      } else {
+        pidAlive = false
+      }
+      if !sockAlive && !pidAlive { return true }
+      try? await Task.sleep(nanoseconds: 80_000_000)
+    }
+    return !SocketFraming.canConnect(path: socketPath, timeoutSeconds: 0.25)
+  }
+
+  private static func readLockedDaemonPid() -> (pid: Int32, command: String)? {
+    let lockDir = (fetchyDataDirectory() as NSString).appendingPathComponent("daemon.lock")
+    let pidFile = (lockDir as NSString).appendingPathComponent("pid")
+    let ownerFile = (lockDir as NSString).appendingPathComponent("owner.json")
+    guard let rawPid = try? String(contentsOfFile: pidFile, encoding: .utf8),
+      let parsed = Int32(rawPid.trimmingCharacters(in: .whitespacesAndNewlines)),
+      parsed > 1
+    else { return nil }
+    var command = ""
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: ownerFile)),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    {
+      if let scriptPath = json["scriptPath"] as? String, !scriptPath.isEmpty {
+        command = scriptPath
+      } else if let ident = json["identity"] as? [String: Any],
+        let cmd = ident["command"] as? String
+      {
+        command = cmd
+      }
+    }
+    guard command.isEmpty || command.contains("daemon.mjs") else { return nil }
+    return (parsed, command)
   }
 
   private func performSingleCall(

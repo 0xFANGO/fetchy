@@ -10,10 +10,17 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
   let readingPost: Bool
   let extractPlatform: String?
   let extractId: String?
+  let explicitRednoteInput: Bool
+  let domesticXiaohongshuInput: Bool
   var extractingMedia: Bool { extractPlatform != nil && extractId != nil }
   var interactive: Bool { destination == nil && !readingPost && !extractingMedia }
   let view: WKWebView
   var window: NSWindow?
+  var rednoteBanner: NSView?
+  var blockedRednoteURL: URL?
+  var allowRednoteOnce = false
+  var allowRednoteSession = false
+  var rednoteFallbackCount = 0
   var download: WKDownload?
   var title = ""
   var tries = 0
@@ -32,6 +39,11 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
     self.destination = destination
     self.extractPlatform = extractPlatform
     self.extractId = extractId
+    self.explicitRednoteInput = XiaohongshuLogin.isRednoteHost(url.host)
+    self.domesticXiaohongshuInput = XiaohongshuLogin.isDomesticHost(url.host)
+    if explicitRednoteInput {
+      self.allowRednoteSession = true
+    }
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = sharedBrowserStore()
     configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -44,11 +56,20 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
       self, selector: #selector(endSiteSession),
       name: Notification.Name("app.fetchy.desktop.logout." + profile.uuidString), object: nil)
     // Keep even a non-visible capture view attached to a window for WebKit media loading.
+    let container = NSView(frame: view.frame)
+    view.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(view)
+    NSLayoutConstraint.activate([
+      view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      view.topAnchor.constraint(equalTo: container.topAnchor),
+      view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+    ])
     let window = NSWindow(
-      contentRect: view.frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
+      contentRect: container.frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
       backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
-    window.contentView = view
+    window.contentView = container
     window.delegate = self
     self.window = window
     if interactive {
@@ -86,6 +107,101 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
 
   func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 
+  private func shouldInterceptRednoteRedirect(_ targetUrl: URL?, isMainFrame: Bool) -> Bool {
+    guard isMainFrame, let targetUrl, XiaohongshuLogin.isRednoteHost(targetUrl.host) else {
+      return false
+    }
+    if allowRednoteOnce {
+      allowRednoteOnce = false
+      allowRednoteSession = true
+      return false
+    }
+    if explicitRednoteInput || allowRednoteSession {
+      return false
+    }
+    return domesticXiaohongshuInput || XiaohongshuLogin.isDomesticHost(view.url?.host)
+  }
+
+  private func interceptRednoteRedirect(_ targetUrl: URL) {
+    blockedRednoteURL = targetUrl
+    if interactive {
+      presentRednoteBlockedBanner()
+      if !XiaohongshuLogin.isDomesticLoginURL(view.url) && rednoteFallbackCount < 1 {
+        rednoteFallbackCount += 1
+        handingOffNavigation = true
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.allowRednoteSession else { return }
+          self.handingOffNavigation = false
+          self.view.load(URLRequest(url: XiaohongshuLogin.domesticLoginURL))
+        }
+      } else {
+        handingOffNavigation = true
+        DispatchQueue.main.async { [weak self] in self?.handingOffNavigation = false }
+      }
+    } else {
+      fail("auth_required")
+    }
+  }
+
+  private func presentRednoteBlockedBanner() {
+    guard rednoteBanner == nil, let container = window?.contentView else { return }
+    let bar = NSVisualEffectView()
+    bar.material = .headerView
+    bar.blendingMode = .withinWindow
+    bar.state = .active
+    bar.translatesAutoresizingMaskIntoConstraints = false
+
+    let label = NSTextField(labelWithString: XiaohongshuLogin.rednoteBlockedBannerText)
+    label.font = .systemFont(ofSize: 12, weight: .medium)
+    label.lineBreakMode = .byTruncatingTail
+
+    let visitBtn = NSButton(
+      title: XiaohongshuLogin.visitRednoteButtonTitle,
+      target: self,
+      action: #selector(visitRednoteAnyway))
+    visitBtn.bezelStyle = .rounded
+    visitBtn.controlSize = .small
+
+    let closeBtn = NSButton(
+      title: "✕",
+      target: self,
+      action: #selector(dismissRednoteBanner))
+    closeBtn.isBordered = false
+    closeBtn.controlSize = .small
+
+    let stack = NSStackView(views: [label, NSView(), visitBtn, closeBtn])
+    stack.orientation = .horizontal
+    stack.spacing = 8
+    stack.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    bar.addSubview(stack)
+    container.addSubview(bar)
+
+    NSLayoutConstraint.activate([
+      bar.topAnchor.constraint(equalTo: container.topAnchor),
+      bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      stack.topAnchor.constraint(equalTo: bar.topAnchor),
+      stack.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
+      stack.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
+    ])
+    rednoteBanner = bar
+  }
+
+  @objc private func visitRednoteAnyway() {
+    let target = blockedRednoteURL ?? URL(string: "https://www.rednote.com/")!
+    allowRednoteOnce = true
+    allowRednoteSession = true
+    dismissRednoteBanner()
+    view.load(URLRequest(url: target))
+  }
+
+  @objc private func dismissRednoteBanner() {
+    rednoteBanner?.removeFromSuperview()
+    rednoteBanner = nil
+  }
+
   func webView(
     _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
@@ -100,6 +216,12 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
     {
       decisionHandler(.cancel)
       fail("unavailable")
+      return
+    }
+    let isMain = action.targetFrame == nil || action.targetFrame?.isMainFrame == true
+    if shouldInterceptRednoteRedirect(url, isMainFrame: isMain) {
+      decisionHandler(.cancel)
+      interceptRednoteRedirect(url)
       return
     }
     if !interactive && action.targetFrame?.isMainFrame == true && !sameSite(url) {
@@ -122,6 +244,13 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
     _ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
   ) {
+    if shouldInterceptRednoteRedirect(response.response.url, isMainFrame: response.isForMainFrame) {
+      decisionHandler(.cancel)
+      if let target = response.response.url {
+        interceptRednoteRedirect(target)
+      }
+      return
+    }
     guard !interactive, response.isForMainFrame else {
       decisionHandler(.allow)
       return
@@ -173,17 +302,23 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
     }
   }
 
+  private func isIgnorableCancelError(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    return nsError.code == NSURLErrorCancelled
+      || (nsError.domain == "WebKitErrorDomain" && nsError.code == 102)
+  }
+
   func webView(
     _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
-    if !handingOffNavigation && (error as NSError).code != NSURLErrorCancelled {
+    if !handingOffNavigation && !isIgnorableCancelError(error) {
       fail("network_error")
     }
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-    if !handingOffNavigation && (error as NSError).code != NSURLErrorCancelled && download == nil {
+    if !handingOffNavigation && !isIgnorableCancelError(error) && download == nil {
       fail("network_error")
     }
   }

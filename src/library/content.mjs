@@ -18,6 +18,7 @@ import {pipeline} from 'node:stream/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {problem} from './storage.mjs';
 import {runProcess} from '../process.mjs';
+import {bundledBinary, findExecutable, managedBinary} from '../dependencies.mjs';
 import {saveWebFile} from '../public-http.mjs';
 import {videoFilename} from '../filenames.mjs';
 import {normalizeUrl} from '../urls.mjs';
@@ -125,7 +126,7 @@ function matchesMediaHeader(bytes, ext) {
 			return false;
 	}
 }
-async function stash(root, stream, ext) {
+async function stash(root, stream, ext, options = {}) {
 	const hash = createHash('sha256');
 	const dir = path.join(root, 'media');
 	await mkdir(dir, {recursive: true, mode: 0o700});
@@ -156,7 +157,11 @@ async function stash(root, stream, ext) {
 			if (e.code !== 'ENOENT') throw e;
 		}
 		const probe = await runProcess(
-			'ffprobe',
+			options?.ffprobePath ??
+				bundledBinary('ffprobe') ??
+				findExecutable('ffprobe') ??
+				managedBinary('ffprobe') ??
+				'ffprobe',
 			[
 				'-v',
 				'error',
@@ -196,7 +201,7 @@ async function stash(root, stream, ext) {
 		await rm(tmp, {force: true});
 	}
 }
-export async function stashFile(root, file, kind, mimeType) {
+export async function stashFile(root, file, kind, mimeType, options = {}) {
 	const suffix = path.extname(file).toLowerCase();
 	const ext =
 		MIME[mimeType] ||
@@ -208,7 +213,7 @@ export async function stashFile(root, file, kind, mimeType) {
 		([mime, suffix]) => mime.startsWith(kind + '/') && suffix === ext,
 	);
 	if (!valid) throw problem('invalid_attachment', 'Attachment type differs from its file type.');
-	return stash(root, createReadStream(file), ext);
+	return stash(root, createReadStream(file), ext, options);
 }
 async function sniffMime(file, kind) {
 	const handle = await open(file, 'r');
@@ -252,6 +257,7 @@ export async function downloadAttachment(root, url, kind, options = {}) {
 				headers,
 				localOrigin: options.localOrigin,
 				maxBytes: options.maxBytes ?? 8 * 1024 ** 3,
+				retries: 0,
 				onProgress: options.onProgress,
 			}).catch((error) => {
 				if (signal.aborted && !options.signal?.aborted)
@@ -262,7 +268,7 @@ export async function downloadAttachment(root, url, kind, options = {}) {
 				mimeType = await sniffMime(file, kind);
 			if (!mimeType.startsWith(kind + '/'))
 				throw problem('invalid_attachment', 'Downloaded media has another type.');
-			return await stashFile(root, file, kind, mimeType);
+			return await stashFile(root, file, kind, mimeType, options);
 		} catch (error) {
 			options.signal?.throwIfAborted();
 			if (!retryable(error) || attempt + 1 >= attempts) throw error;
@@ -294,13 +300,13 @@ export async function normalizeEntry(raw, folder, root, options = {}) {
 				const ext = MIME[a.mimeType];
 				if (typeof ext !== 'string' || !a.mimeType.startsWith(kind + '/'))
 					throw problem('invalid_attachment', 'Unsupported inline media type.');
-				item.path = await stash(root, Readable.from([Buffer.from(a.data, 'base64')]), ext);
+				item.path = await stash(root, Readable.from([Buffer.from(a.data, 'base64')]), ext, options);
 			} else if (typeof a?.path === 'string' && options.sourceDir && !path.isAbsolute(a.path)) {
 				const parent = await realpath(options.sourceDir),
 					file = await realpath(path.resolve(parent, a.path));
 				if (!file.startsWith(parent + path.sep))
 					throw problem('invalid_attachment', 'Attachment leaves the selected directory.');
-				item.path = await stashFile(root, file, kind, a.mimeType);
+				item.path = await stashFile(root, file, kind, a.mimeType, options);
 			} else item.missing = true;
 		} catch (e) {
 			if (!['ENOENT', 'invalid_attachment', 'empty_attachment', 'ENOTDIR'].includes(e.code))

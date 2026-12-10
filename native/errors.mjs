@@ -39,6 +39,7 @@ const messages = {
 	file_missing: '本次下载文件已被移动或删除，无法在文件夹中显示。',
 	reveal_failed: '无法在 Finder 中显示文件，请检查文件是否仍然存在。',
 	task_busy: '已有一个下载任务正在执行，请等待完成或取消。',
+	busy: '当前有进行中的下载任务，请稍后再重启后台服务。',
 	task_not_found: '无法找到这个任务，请重新打开插件。',
 	task_already_finished: '这个启动请求已经处理过，请使用重试按钮开始新任务。',
 	interrupted: '下载已中断，请重新下载。',

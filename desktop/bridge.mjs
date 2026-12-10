@@ -97,6 +97,12 @@ try {
 	const [command, ...args] = process.argv.slice(2);
 	let result;
 	switch (command) {
+		case 'status':
+			result = await rpc('status', {});
+			break;
+		case 'shutdown':
+			result = await rpc('shutdown', args.includes('--force') ? {force: true} : {});
+			break;
 		case 'deps':
 			result = await rpc('dependencies', {});
 			break;

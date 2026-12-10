@@ -17,6 +17,7 @@ export const KNOWN_SITES = [
 		site: 'xiaohongshu',
 		label: '小红书',
 		url: 'https://www.xiaohongshu.com/',
+		loginUrl: 'https://www.xiaohongshu.com/login',
 		session: ['web_session'],
 	},
 	{
@@ -84,8 +85,10 @@ export async function findAccount(input) {
 	if (row) {
 		const account = describe(row);
 		// An explicit regional login opens the domain the user selected.
-		if (account.site === 'xiaohongshu' && isRednoteHost(target.url.hostname))
+		if (account.site === 'xiaohongshu' && isRednoteHost(target.url.hostname)) {
 			account.url = target.url.origin + '/';
+			delete account.loginUrl;
+		}
 		return account;
 	}
 	const url = new URL(input);
@@ -108,19 +111,40 @@ export async function addAccount(input) {
 const matchesCookieHost = (host, domain) =>
 	host === domain.replace(/^\./, '') || (domain.startsWith('.') && host.endsWith(domain));
 
+const isXhsShortHost = (host) => (xiaohongshu.shortHosts ?? []).includes(host);
+
+function isCookieLive(c, now = Date.now() / 1000) {
+	if (c.expires === undefined || c.expires === null || c.expires === 0) return true;
+	const exp = Number(c.expires);
+	return Number.isFinite(exp) && exp > now;
+}
+
+function matchesCookiePath(requestPath, rawCookiePath) {
+	const reqPath = requestPath || '/';
+	const cookiePath =
+		typeof rawCookiePath === 'string' && rawCookiePath.startsWith('/') ? rawCookiePath : '/';
+	if (reqPath === cookiePath) return true;
+	if (!reqPath.startsWith(cookiePath)) return false;
+	return cookiePath.endsWith('/') || reqPath[cookiePath.length] === '/';
+}
+
 // The two regional logins live in one WebKit store, but either can expire independently.
 // Pre-verification state only proved a cookie existed, which is also true for guests.
 function loginScopes(account) {
 	if (account.site !== 'xiaohongshu') return [account];
+	const domesticHosts = [
+		...new Set([...xiaohongshu.hosts, ...account.hosts, 'm.xiaohongshu.com']),
+	].filter((h) => !isRednoteHost(h) && !isXhsShortHost(h));
+	const rednoteHosts = [...new Set([...xiaohongshu.hosts, ...account.hosts])].filter(isRednoteHost);
 	return [
 		{
 			...account,
-			hosts: xiaohongshu.hosts.filter((h) => !isRednoteHost(h)),
+			hosts: domesticHosts,
 			stateKey: account.profile + ':verified:xiaohongshu.com',
 		},
 		{
 			...account,
-			hosts: account.hosts.filter(isRednoteHost),
+			hosts: rednoteHosts,
 			stateKey: account.profile + ':verified:rednote.com',
 		},
 	];
@@ -212,7 +236,7 @@ export async function readSiteCookies(account, {force = false} = {}) {
 
 function sessionDigest(account, cookies) {
 	const now = Date.now() / 1000;
-	const live = cookies.filter((c) => !c.expires || c.expires > now);
+	const live = cookies.filter((c) => isCookieLive(c, now));
 	const names = account.session?.length ? account.session : null;
 	const session = names ? live.filter((c) => names.includes(c.name)) : live;
 	return session.length
@@ -317,11 +341,13 @@ export async function markExpired(account, {readCookies = readSiteCookies} = {})
 
 export function cookieHeader(cookies, url) {
 	const u = new URL(url);
+	const now = Date.now() / 1000;
 	return cookies
 		.filter((c) => {
 			return (
+				isCookieLive(c, now) &&
 				matchesCookieHost(u.hostname, c.domain) &&
-				u.pathname.startsWith(c.path || '/') &&
+				matchesCookiePath(u.pathname, c.path) &&
 				(!c.secure || u.protocol === 'https:')
 			);
 		})
@@ -331,15 +357,19 @@ export function cookieHeader(cookies, url) {
 
 export function netscapeCookies(cookies) {
 	const lines = ['# Netscape HTTP Cookie File'];
+	const now = Date.now() / 1000;
 	for (const c of cookies) {
+		if (!isCookieLive(c, now)) continue;
 		if (/[\t\n\r]/.test(c.name + c.value + c.domain + (c.path || ''))) continue;
+		const exp = c.expires ? Math.floor(Number(c.expires)) : 0;
+		if (!Number.isFinite(exp) || exp < 0) continue;
 		lines.push(
 			[
 				(c.httpOnly ? '#HttpOnly_' : '') + c.domain,
 				c.domain.startsWith('.') ? 'TRUE' : 'FALSE',
 				c.path || '/',
 				c.secure ? 'TRUE' : 'FALSE',
-				String(Math.max(0, Math.floor(c.expires || 0))),
+				String(exp),
 				c.name,
 				c.value,
 			].join('\t'),
@@ -558,7 +588,12 @@ export async function extractExternalBrowserCookies(
 	const parsed = normalizeBrowserSpec(browserSpec);
 	const script = fileURLToPath(new URL('../src/browser-cookies.py', import.meta.url));
 	const python = findPythonForCookies();
-	if (!python) throw new EngineError('unavailable', MISSING_YTDLP_MESSAGE);
+	if (!python) {
+		throw new EngineError(
+			'unavailable',
+			'读取外部浏览器登录信息需要本机 Python 3，或请直接在 Fetchy 内置浏览器中登录。',
+		);
+	}
 	const args = [script, parsed.spec, hosts.join(',')];
 	if (nonInteractive) args.push('--non-interactive');
 	if (allProfiles) args.push('--all-profiles');
@@ -577,7 +612,11 @@ export async function extractExternalBrowserCookies(
 			typeof payload?.message === 'string' && payload.message
 				? payload.message
 				: `无法从 ${parsed.label} 读取登录信息。`;
-		if (message.includes('npm run deps:install')) message = MISSING_YTDLP_MESSAGE;
+		if (message.includes('npm run deps:install')) {
+			message = findExecutable(ytDlpCommand())
+				? `读取 ${parsed.label} 登录信息需要 Python 版 yt-dlp（如 brew install yt-dlp），或请改用 Chromium 系浏览器 / Fetchy 内置浏览器登录。`
+				: MISSING_YTDLP_MESSAGE;
+		}
 		throw new EngineError(code, message);
 	}
 	return payload.cookies.filter(
@@ -589,12 +628,24 @@ export async function extractExternalBrowserCookies(
 	);
 }
 
-async function resolveScope(input) {
+export async function resolveScope(input) {
 	const account = await findAccount(input);
 	if (account.site !== 'xiaohongshu') return {account, hosts: account.hosts};
 	const {url} = sessionTarget(URL.canParse(input) ? input : account.url);
-	const scope = loginScopes(account).find((s) => s.hosts.includes(url.hostname));
+	const scopes = loginScopes(account);
+	if (isXhsShortHost(url.hostname)) {
+		const domestic = scopes[0];
+		return {account: domestic, hosts: domestic.hosts};
+	}
+	const scope = scopes.find((s) => s.hosts.includes(url.hostname));
 	if (!scope) return {account, hosts: []};
+	if (
+		url.hostname === 'rednote.com' ||
+		url.hostname === 'xiaohongshu.com' ||
+		url.hostname === 'm.xiaohongshu.com'
+	) {
+		return {account: scope, hosts: scope.hosts};
+	}
 	return {account: scope, hosts: [url.hostname]};
 }
 
@@ -623,6 +674,7 @@ async function requestCookies(
 		});
 		return {
 			account,
+			hosts,
 			cookies: cookiesForHosts(raw, hosts),
 			source: 'browser',
 			sourceLabel: parsed.label,
@@ -650,6 +702,7 @@ async function requestCookies(
 			if (sessionDigest(account, filtered)) {
 				return {
 					account,
+					hosts,
 					cookies: filtered,
 					source: 'browser',
 					sourceLabel: parsed.label,
@@ -663,6 +716,7 @@ async function requestCookies(
 			if (sessionDigest(account, desktopCookies)) {
 				return {
 					account,
+					hosts,
 					cookies: desktopCookies,
 					source: 'desktop',
 					sourceLabel: 'Fetchy 内置浏览器',
@@ -674,12 +728,95 @@ async function requestCookies(
 				['keychain_interaction_required', 'permission_denied'].includes(error?.code)
 			)
 				throw error;
-			return {account, cookies: [], source: 'none', explicit: false};
+			return {account, hosts, cookies: [], source: 'none', explicit: false};
 		}
 	}
 
 	const cookies = cookiesForHosts(await readCookies({...account, hosts}), hosts);
-	return {account, cookies, source: 'desktop', sourceLabel: 'Fetchy 内置浏览器', explicit: false};
+	return {
+		account,
+		hosts,
+		cookies,
+		source: 'desktop',
+		sourceLabel: 'Fetchy 内置浏览器',
+		explicit: false,
+	};
+}
+
+/**
+ * Verify whether an account's session itself is still valid so a single restricted/private
+ * post does not falsely mark a healthy login as expired. Returns `false` only when the
+ * session cookie has disappeared/expired or the site explicitly rejects the session.
+ */
+export async function verifyAccountSession(
+	account,
+	cookies,
+	{
+		hosts = account.hosts,
+		source = 'desktop',
+		readCookies = readSiteCookies,
+		fetchImpl = fetch,
+	} = {},
+) {
+	if (!sessionDigest(account, cookies)) return false;
+	if (source === 'desktop' && readCookies) {
+		try {
+			const fresh = cookiesForHosts(await readCookies({...account, hosts}), hosts);
+			if (!sessionDigest(account, fresh)) return false;
+		} catch {}
+	}
+	try {
+		if (account.site === 'bilibili') {
+			const navUrl = 'https://api.bilibili.com/x/web-interface/nav';
+			const header = cookieHeader(cookies, navUrl);
+			if (!header) return false;
+			const res = await fetchImpl(navUrl, {
+				headers: {
+					Accept: 'application/json',
+					Referer: 'https://www.bilibili.com/',
+					Cookie: header,
+				},
+				redirect: 'manual',
+				signal: AbortSignal.timeout(5000),
+			});
+			if (res.status === 401 || res.status === 403) return false;
+			if (res.ok) {
+				const body = await res.json().catch(() => null);
+				if (body?.code === -101 || body?.data?.isLogin === false) return false;
+				if (body?.code === 0 && body?.data?.isLogin === true) return true;
+			}
+			return true;
+		}
+		if (account.site === 'youtube') {
+			const acctUrl = 'https://www.youtube.com/account';
+			const header = cookieHeader(cookies, acctUrl);
+			if (!header) return false;
+			const res = await fetchImpl(acctUrl, {
+				headers: {Cookie: header},
+				redirect: 'manual',
+				signal: AbortSignal.timeout(5000),
+			});
+			const loc = res.headers?.get?.('location') ?? '';
+			if (res.status >= 300 && res.status < 400 && /accounts\.google\.com|ServiceLogin/i.test(loc))
+				return false;
+			return true;
+		}
+		if (account.site === 'zhihu') {
+			const meUrl = 'https://www.zhihu.com/api/v4/me';
+			const header = cookieHeader(cookies, meUrl);
+			if (!header) return false;
+			const res = await fetchImpl(meUrl, {
+				headers: {Accept: 'application/json', Cookie: header},
+				redirect: 'manual',
+				signal: AbortSignal.timeout(5000),
+			});
+			if (res.status === 401 || res.status === 403) return false;
+			return true;
+		}
+	} catch {
+		return true;
+	}
+	return true;
 }
 
 /**
@@ -696,11 +833,13 @@ export async function withSiteCookies(
 		extractCookies = extractExternalBrowserCookies,
 		cookieSource,
 		onAuthSource,
+		verifySession,
+		fetchImpl,
 	} = {},
 ) {
-	let account, cookies, source, sourceLabel, explicit;
+	let account, hosts, cookies, source, sourceLabel, explicit;
 	try {
-		({account, cookies, source, sourceLabel, explicit} = await requestCookies(input, {
+		({account, hosts, cookies, source, sourceLabel, explicit} = await requestCookies(input, {
 			readCookies,
 			fromBrowser,
 			extractCookies,
@@ -734,19 +873,41 @@ export async function withSiteCookies(
 		return await action(file);
 	} catch (error) {
 		// Only a refused sign-in marks the site expired. Paid or members-only content
-		// (premium_required) and a missing browser session (session_required) do not.
+		// (premium_required), a missing browser session (session_required), or a single
+		// restricted/private item while the session itself remains valid do not.
 		if (signedIn && ['auth_required', 'login_required'].includes(error.code)) {
-			if (source === 'desktop') {
-				await markExpired(account, {readCookies: async () => cookies});
+			let sessionFailed = error.code === 'login_required';
+			if (!sessionFailed) {
+				if (typeof verifySession === 'function') {
+					sessionFailed = (await verifySession(account, cookies)) === false;
+				} else if (
+					fetchImpl ||
+					(readCookies === readSiteCookies && extractCookies === extractExternalBrowserCookies)
+				) {
+					sessionFailed =
+						(await verifyAccountSession(account, cookies, {
+							hosts: hosts ?? account.hosts,
+							source,
+							readCookies,
+							fetchImpl: fetchImpl ?? fetch,
+						})) === false;
+				} else {
+					sessionFailed = true;
+				}
+			}
+			if (sessionFailed) {
+				if (source === 'desktop') {
+					await markExpired(account, {readCookies: async () => cookies});
+					throw new EngineError(
+						'login_expired',
+						`${account.label} 的登录已过期，请运行 fetchy auth import ${account.site} 或 fetchy login ${account.site} 重新登录后重试。`,
+					);
+				}
 				throw new EngineError(
 					'login_expired',
-					`${account.label} 的登录已过期，请运行 fetchy auth import ${account.site} 或 fetchy login ${account.site} 重新登录后重试。`,
+					`${sourceLabel ?? '浏览器'} 中的 ${account.label} 登录态已过期，请先在该浏览器重新登录 ${account.label} 后重试。`,
 				);
 			}
-			throw new EngineError(
-				'login_expired',
-				`${sourceLabel ?? '浏览器'} 中的 ${account.label} 登录态已过期，请先在该浏览器重新登录 ${account.label} 后重试。`,
-			);
 		}
 		throw error;
 	} finally {
@@ -816,6 +977,7 @@ export async function importBrowserCookies(
 	const account = await findAccount(input);
 	const cookies = (
 		await extractCookies(parsed.spec, account.hosts, {
+			allProfiles: true,
 			sessionNames: account.session ?? [],
 		})
 	).filter(
