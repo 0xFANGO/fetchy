@@ -26,7 +26,9 @@ func otherWindowInstance() -> NSRunningApplication? {
   var window: NSWindow?
   var cookieView: WKWebView?
   let state = AppState()
+  let menuBar = MenuBarController()
   private var confirmedQuit = false
+  private var keyMonitor: Any?
 
   private var activeDownloadCount: Int {
     state.downloads.active.filter { !$0.isInterrupted }.count
@@ -69,22 +71,44 @@ func otherWindowInstance() -> NSRunningApplication? {
     // The panes' titles, search field and toolbar buttons go into the window's own toolbar.
     host.sceneBridgingOptions = [.toolbars, .title]
     host.sizingOptions = [.minSize]
-    let panel = NSWindow(
+    let panel = FetchyMainWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1200, height: 780),
       styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
       backing: .buffered, defer: false
     )
     panel.contentViewController = host
     panel.toolbarStyle = .unified
-    panel.setContentSize(NSSize(width: 1200, height: 780))
     panel.title = "Fetchy"
     panel.isReleasedWhenClosed = false
     panel.delegate = self
+
+    // Preserve user's saved window frame across launches; only center on first run.
+    let hasSavedFrame = UserDefaults.standard.string(forKey: "NSWindow Frame FetchyMain") != nil
+    if !hasSavedFrame {
+      panel.setContentSize(NSSize(width: 1200, height: 780))
+    }
     panel.setFrameAutosaveName("FetchyMain")
+    if !hasSavedFrame {
+      panel.center()
+    }
     window = panel
-    panel.center()
     panel.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+
+    // Attach native Menu Bar companion
+    menuBar.attach(appState: state) { [weak self] in
+      self?.bringMainWindowToFront()
+    }
+
+    // Install keyboard shortcuts monitor for Space (Quick Look) and ⌘V (Global Paste-to-Download)
+    installKeyMonitor()
+
+    // Preload signed-in site badges in-process so Browser Start Page shows live green dots
+    Task { @MainActor [weak self] in
+      let rows = await AccountStatusInspector.loadAll()
+      self?.state.signedInSites = Set(rows.filter(\.isLoggedIn).map(\.site))
+    }
+
     // `fetchy logout` clears the store in another process; this window drops its copy too.
     DistributedNotificationCenter.default().addObserver(
       self, selector: #selector(receiveLogout(_:)), name: siteLoggedOut, object: nil)
@@ -93,13 +117,91 @@ func otherWindowInstance() -> NSRunningApplication? {
     if route.count == 2, ["login", "browse"].contains(route[0]) { self.open(route[0], route[1]) }
   }
 
+  func applicationWillTerminate(_ notification: Notification) {
+    NativeSocketClient.shared.stopEventListener()
+    if let monitor = keyMonitor {
+      NSEvent.removeMonitor(monitor)
+      keyMonitor = nil
+    }
+  }
+
+  func bringMainWindowToFront() {
+    window?.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  private func installKeyMonitor() {
+    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self, let win = self.window, NSApp.keyWindow === win,
+        win.attachedSheet == nil, self.state.pane == .downloads
+      else { return event }
+
+      let isEditingText = (win.firstResponder is NSTextView) || (win.firstResponder is NSTextField)
+      guard !isEditingText else { return event }
+
+      let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+      // Space -> Native Quick Look preview
+      if event.keyCode == 49 && flags.isEmpty {
+        self.state.quickLookToken += 1
+        return nil
+      }
+      // ⌘V -> Global Paste-to-Download
+      if flags == .command && event.charactersIgnoringModifiers?.lowercased() == "v" {
+        self.state.pasteAndDownloadFromClipboard()
+        return nil
+      }
+      return event
+    }
+  }
+
+  // MARK: - URL Scheme (`fetchy://download?url=...` and `fetchy://open?url=...`)
+
+  func application(_ application: NSApplication, open urls: [URL]) {
+    for url in urls {
+      handleCustomURL(url)
+    }
+  }
+
+  private func handleCustomURL(_ url: URL) {
+    guard url.scheme?.lowercased() == "fetchy",
+      let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    else { return }
+    let action = (url.host ?? "").lowercased()
+    let target = comps.queryItems?.first(where: { $0.name == "url" })?.value?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    bringMainWindowToFront()
+
+    switch action {
+    case "download", "save":
+      state.pane = .downloads
+      if let target, !target.isEmpty {
+        let extracted = extractDownloadableURLs(from: target)
+        if !extracted.isEmpty {
+          state.queueURLs(extracted)
+        } else {
+          state.queueURLs([target])
+        }
+      }
+    case "open":
+      if let target, !target.isEmpty {
+        state.open(target)
+      } else {
+        state.pane = .browser
+      }
+    case "settings":
+      state.openSettings(tab: .general)
+    default:
+      break
+    }
+  }
+
   @objc func receiveOpen(_ notification: Notification) {
     guard let info = notification.userInfo, let command = info["command"] as? String,
       let url = info["url"] as? String
     else { return }
     self.open(command, url)
-    window?.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    bringMainWindowToFront()
     if let nonce = info["nonce"] as? String {
       DistributedNotificationCenter.default().postNotificationName(
         openAcknowledged, object: nonce, userInfo: nil, deliverImmediately: true)
@@ -121,6 +223,8 @@ func otherWindowInstance() -> NSRunningApplication? {
         self.state.browser.reload()
         self.state.browser.refreshSignIn()
       }
+      let rows = await AccountStatusInspector.loadAll()
+      self.state.signedInSites = Set(rows.filter(\.isLoggedIn).map(\.site))
     }
   }
 
@@ -130,6 +234,10 @@ func otherWindowInstance() -> NSRunningApplication? {
       state.browser.reload()
       state.browser.refreshSignIn()
     }
+    Task { @MainActor [weak self] in
+      let rows = await AccountStatusInspector.loadAll()
+      self?.state.signedInSites = Set(rows.filter(\.isLoggedIn).map(\.site))
+    }
   }
 
   func open(_ command: String, _ url: String) {
@@ -138,8 +246,60 @@ func otherWindowInstance() -> NSRunningApplication? {
 
   // MARK: - Menu Actions
 
+  @objc func openSettings(_ sender: Any?) {
+    state.openSettings(tab: .general)
+  }
+
+  @objc func openDownloadsFolder(_ sender: Any?) {
+    state.downloads.openDownloadsFolder()
+  }
+
+  @objc func importManifest(_ sender: Any?) {
+    state.pane = .downloads
+    bringMainWindowToFront()
+    state.openImportManifestToken += 1
+  }
+
+  @objc func performFind(_ sender: Any?) {
+    bringMainWindowToFront()
+    switch state.pane {
+    case .downloads:
+      state.focusSearchToken += 1
+    case .browser:
+      state.findInPageToken += 1
+    case .accounts:
+      break
+    }
+  }
+
+  @objc func showDownloadsPane(_ sender: Any?) {
+    state.pane = .downloads
+    bringMainWindowToFront()
+  }
+
+  @objc func showBrowserPane(_ sender: Any?) {
+    state.pane = .browser
+    bringMainWindowToFront()
+  }
+
+  @objc func showAccountsPane(_ sender: Any?) {
+    state.pane = .accounts
+    bringMainWindowToFront()
+  }
+
+  @objc func triggerQuickLook(_ sender: Any?) {
+    guard state.pane == .downloads else { return }
+    state.quickLookToken += 1
+  }
+
+  @objc func toggleInspector(_ sender: Any?) {
+    guard state.pane == .downloads else { return }
+    state.toggleInspectorToken += 1
+  }
+
   @objc func browserFocusAddress(_ sender: Any?) {
     state.pane = .browser
+    bringMainWindowToFront()
     state.browser.requestFocusAddress()
   }
 
@@ -160,6 +320,7 @@ func otherWindowInstance() -> NSRunningApplication? {
 
   @objc func browserGoHome(_ sender: Any?) {
     state.pane = .browser
+    bringMainWindowToFront()
     state.browser.goHome()
   }
 
@@ -192,7 +353,7 @@ func otherWindowInstance() -> NSRunningApplication? {
     let alert = NSAlert()
     alert.alertStyle = .informational
     alert.messageText = "仍有 \(running) 个下载正在进行中"
-    alert.informativeText = "隐藏窗口后，下载会继续在后台完成；点击 Dock 图标可随时重新打开 Fetchy。"
+    alert.informativeText = "隐藏窗口后，下载会继续在后台完成；点击 Dock 或菜单栏图标可随时重新打开 Fetchy。"
     alert.addButton(withTitle: "后台继续下载")
     alert.addButton(withTitle: "取消")
     alert.addButton(withTitle: "仍要退出")
@@ -228,13 +389,12 @@ func otherWindowInstance() -> NSRunningApplication? {
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-    activeDownloadCount == 0
+    activeDownloadCount == 0 && !FetchyPrefs.shared.menuBarEnabled
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if !flag {
-      window?.makeKeyAndOrderFront(nil)
-      NSApp.activate(ignoringOtherApps: true)
+      bringMainWindowToFront()
     }
     return true
   }
@@ -387,11 +547,16 @@ func otherWindowInstance() -> NSRunningApplication? {
 @MainActor private func buildMainMenu(_ delegate: Application) -> NSMenu {
   let bar = NSMenu()
 
+  // App Menu
   let appItem = NSMenuItem()
   let appMenu = NSMenu(title: "Fetchy")
   appMenu.addItem(
     withTitle: "关于 Fetchy", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
     keyEquivalent: "")
+  appMenu.addItem(.separator())
+  let settingsItem = appMenu.addItem(
+    withTitle: "设置…", action: #selector(Application.openSettings(_:)), keyEquivalent: ",")
+  settingsItem.target = delegate
   appMenu.addItem(.separator())
   appMenu.addItem(
     withTitle: "隐藏 Fetchy", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -408,13 +573,23 @@ func otherWindowInstance() -> NSRunningApplication? {
   appItem.submenu = appMenu
   bar.addItem(appItem)
 
+  // File Menu
   let fileItem = NSMenuItem()
   let fileMenu = NSMenu(title: "文件")
+  let importItem = fileMenu.addItem(
+    withTitle: "导入清单…", action: #selector(Application.importManifest(_:)), keyEquivalent: "o")
+  importItem.target = delegate
+  let openFolderItem = fileMenu.addItem(
+    withTitle: "打开下载文件夹", action: #selector(Application.openDownloadsFolder(_:)),
+    keyEquivalent: "")
+  openFolderItem.target = delegate
+  fileMenu.addItem(.separator())
   fileMenu.addItem(
     withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
   fileItem.submenu = fileMenu
   bar.addItem(fileItem)
 
+  // Edit Menu
   let editItem = NSMenuItem()
   let editMenu = NSMenu(title: "编辑")
   editMenu.addItem(withTitle: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
@@ -427,23 +602,43 @@ func otherWindowInstance() -> NSRunningApplication? {
   ] {
     editMenu.addItem(withTitle: name, action: NSSelectorFromString(selector), keyEquivalent: key)
   }
+  editMenu.addItem(.separator())
+  let findItem = editMenu.addItem(
+    withTitle: "查找", action: #selector(Application.performFind(_:)), keyEquivalent: "f")
+  findItem.target = delegate
   editItem.submenu = editMenu
   bar.addItem(editItem)
 
+  // View Menu
   let viewItem = NSMenuItem()
   let viewMenu = NSMenu(title: "显示")
+  let downloadsTab = viewMenu.addItem(
+    withTitle: "下载", action: #selector(Application.showDownloadsPane(_:)), keyEquivalent: "1")
+  downloadsTab.target = delegate
+  let browserTab = viewMenu.addItem(
+    withTitle: "浏览器", action: #selector(Application.showBrowserPane(_:)), keyEquivalent: "2")
+  browserTab.target = delegate
+  let accountsTab = viewMenu.addItem(
+    withTitle: "账号", action: #selector(Application.showAccountsPane(_:)), keyEquivalent: "3")
+  accountsTab.target = delegate
+  viewMenu.addItem(.separator())
+  let quickLookItem = viewMenu.addItem(
+    withTitle: "快速查看 (Space)", action: #selector(Application.triggerQuickLook(_:)),
+    keyEquivalent: "")
+  quickLookItem.target = delegate
+  let inspectorItem = viewMenu.addItem(
+    withTitle: "显示/隐藏检查器", action: #selector(Application.toggleInspector(_:)),
+    keyEquivalent: "i")
+  inspectorItem.target = delegate
+  viewMenu.addItem(.separator())
   let reloadItem = viewMenu.addItem(
     withTitle: "重新加载页面", action: #selector(Application.browserReload(_:)), keyEquivalent: "r")
   reloadItem.target = delegate
   viewMenu.addItem(.separator())
   let zoomInItem = viewMenu.addItem(
-    withTitle: "放大", action: #selector(Application.browserZoomIn(_:)), keyEquivalent: "+")
-  zoomInItem.target = delegate
-  let zoomInAlt = viewMenu.addItem(
     withTitle: "放大", action: #selector(Application.browserZoomIn(_:)), keyEquivalent: "=")
-  zoomInAlt.target = delegate
-  zoomInAlt.isAlternate = true
-  zoomInAlt.keyEquivalentModifierMask = [.command]
+  zoomInItem.keyEquivalentModifierMask = [.command]
+  zoomInItem.target = delegate
   let zoomOutItem = viewMenu.addItem(
     withTitle: "缩小", action: #selector(Application.browserZoomOut(_:)), keyEquivalent: "-")
   zoomOutItem.target = delegate
@@ -458,6 +653,7 @@ func otherWindowInstance() -> NSRunningApplication? {
   viewItem.submenu = viewMenu
   bar.addItem(viewItem)
 
+  // Go Menu
   let goItem = NSMenuItem()
   let goMenu = NSMenu(title: "前往")
   let focusItem = goMenu.addItem(
@@ -477,6 +673,7 @@ func otherWindowInstance() -> NSRunningApplication? {
   goItem.submenu = goMenu
   bar.addItem(goItem)
 
+  // Window Menu
   let windowItem = NSMenuItem()
   let windowMenu = NSMenu(title: "窗口")
   windowMenu.addItem(

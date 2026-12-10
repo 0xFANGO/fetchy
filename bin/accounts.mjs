@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
+import {closeSync, existsSync, openSync, readSync, realpathSync} from 'node:fs';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {homedir, tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {dataDirectory, privateDirectory, readJson, writeJson} from '../native/settings.mjs';
@@ -127,8 +128,56 @@ function loginScopes(account) {
 const cookiesForHosts = (cookies, hosts) =>
 	cookies.filter((c) => hosts.some((host) => matchesCookieHost(host, c.domain)));
 
+async function hasRecordedAccountState(account) {
+	const state = await readState();
+	for (const scope of loginScopes(account)) {
+		const key = scope.stateKey ?? scope.profile;
+		if (state.seen[key]?.loggedIn) return true;
+	}
+	if (account.stateKey && state.seen[account.stateKey]?.loggedIn) return true;
+	if (state.seen[account.profile]?.loggedIn) return true;
+	return false;
+}
+
+function hasSavedDesktopProfileState(account) {
+	if (process.platform !== 'darwin') return false;
+	const home = homedir();
+	const webkitRoot = path.join(home, 'Library', 'WebKit', 'app.fetchy.desktop');
+	const httpStorage = path.join(home, 'Library', 'HTTPStorages', 'app.fetchy.desktop');
+	const cookiesFile = path.join(home, 'Library', 'Cookies', 'app.fetchy.desktop.binarycookies');
+	const signInPlist = path.join(home, 'Library', 'Preferences', 'app.fetchy.desktop.sign-in.plist');
+	if (process.env.FETCHY_DATA_DIR) {
+		const sharedKey = digest(process.env.FETCHY_DATA_DIR + '\0shared-browser').slice(0, 32);
+		const sharedUuid = [
+			sharedKey.slice(0, 8),
+			sharedKey.slice(8, 12),
+			sharedKey.slice(12, 16),
+			sharedKey.slice(16, 20),
+			sharedKey.slice(20),
+		].join('-');
+		const profileUuid = typeof account?.profile === 'string' ? account.profile : '';
+		const storeBase = path.join(webkitRoot, 'WebsiteDataStore');
+		return [
+			path.join(storeBase, sharedUuid.toUpperCase()),
+			path.join(storeBase, sharedUuid.toLowerCase()),
+			profileUuid ? path.join(storeBase, profileUuid.toUpperCase()) : null,
+			profileUuid ? path.join(storeBase, profileUuid.toLowerCase()) : null,
+		].some((candidate) => candidate && existsSync(candidate));
+	}
+	return [webkitRoot, httpStorage, cookiesFile, signInPlist].some((candidate) =>
+		existsSync(candidate),
+	);
+}
+
 /** Cookies for exactly this site's hosts, read from the desktop app. */
-export async function readSiteCookies(account) {
+export async function readSiteCookies(account, {force = false} = {}) {
+	if (
+		!force &&
+		!(await hasRecordedAccountState(account)) &&
+		!hasSavedDesktopProfileState(account)
+	) {
+		return [];
+	}
 	let binary;
 	try {
 		binary = path.join(await appBundle(), 'Contents/MacOS/Fetchy');
@@ -194,7 +243,11 @@ const statusRow = (account, status) => ({
 });
 
 export async function accountStatus(account, {readCookies = readSiteCookies} = {}) {
-	return (await statuses([account], readCookies))[0];
+	const reader =
+		readCookies === readSiteCookies
+			? (entry) => readSiteCookies(entry, {force: true})
+			: readCookies;
+	return (await statuses([account], reader))[0];
 }
 export async function listAccounts({readCookies = readSiteCookies} = {}) {
 	const state = await readState();
@@ -204,7 +257,11 @@ export async function listAccounts({readCookies = readSiteCookies} = {}) {
 		const account = describe(row);
 		if (!accounts.has(account.profile)) accounts.set(account.profile, account);
 	}
-	return statuses([...accounts.values()], readCookies);
+	const reader =
+		readCookies === readSiteCookies
+			? (entry) => readSiteCookies(entry, {force: true})
+			: readCookies;
+	return statuses([...accounts.values()], reader);
 }
 // Cookies are read in parallel; the state file is then read and written once, with no wait between.
 async function statuses(accounts, readCookies) {
@@ -383,20 +440,103 @@ export async function setCookieSource(target) {
 	return {mode: 'browser', browser: parsed.spec, label: parsed.label};
 }
 
-function findPythonForCookies() {
-	const ytdlp = ytDlpCommand();
-	if (path.isAbsolute(ytdlp)) {
-		const dir = path.dirname(ytdlp);
-		const venvPy =
-			findExecutable(path.join(dir, 'python3')) ?? findExecutable(path.join(dir, 'python'));
-		if (venvPy) return venvPy;
+const MISSING_YTDLP_MESSAGE =
+	'缺少本机依赖 yt-dlp，请在 Fetchy 设置中检查依赖或运行 brew install yt-dlp 后重试。';
+
+function isMacXcodePythonStub(candidate, platform = process.platform) {
+	if (platform !== 'darwin' || path.resolve(candidate) !== '/usr/bin/python3') return false;
+	return ![
+		'/Library/Developer/CommandLineTools/usr/bin/python3',
+		'/Applications/Xcode.app/Contents/Developer/usr/bin/python3',
+		'/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework',
+	].some((p) => existsSync(p));
+}
+
+function isPythonExecutableName(candidate) {
+	const base = path.basename(String(candidate || '')).toLowerCase();
+	return /^python(\d+(\.\d+)*)?(\.exe)?$/.test(base);
+}
+
+function usablePython(candidate, {envPath, platform}) {
+	if (!candidate || !isPythonExecutableName(candidate)) return null;
+	const found = findExecutable(candidate, {envPath, platform});
+	if (!found || isMacXcodePythonStub(found, platform)) return null;
+	return found;
+}
+
+function readShebangPython(scriptPath, {envPath, platform}) {
+	let fd;
+	try {
+		fd = openSync(scriptPath, 'r');
+		const buffer = Buffer.alloc(512);
+		const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+		if (bytesRead < 3 || buffer[0] !== 0x23 || buffer[1] !== 0x21) return null;
+		const firstLine = buffer
+			.subarray(2, bytesRead)
+			.toString('utf8')
+			.split(/[\r\n]/, 1)[0]
+			.trim();
+		if (!firstLine) return null;
+		const direct = usablePython(firstLine, {envPath, platform});
+		if (direct) return direct;
+		const tokens = firstLine.split(/\s+/);
+		if (tokens[0] === 'env' || tokens[0].endsWith('/env')) {
+			const target = tokens.slice(1).find((token) => token && !token.startsWith('-'));
+			return target ? usablePython(target, {envPath, platform}) : null;
+		}
+		return usablePython(tokens[0], {envPath, platform});
+	} catch {
+		return null;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
 	}
-	return findExecutable('python3') ?? 'python3';
+}
+
+export function findPythonForCookies({
+	ytDlpPath,
+	envPath = process.env.PATH ?? '',
+	platform = process.platform,
+} = {}) {
+	const lookupOpts = {envPath, platform};
+	const ytdlp = ytDlpPath ?? ytDlpCommand(lookupOpts);
+	const located = path.isAbsolute(ytdlp) ? ytdlp : findExecutable(ytdlp, lookupOpts);
+	if (located) {
+		let resolved = located;
+		try {
+			resolved = realpathSync(located);
+		} catch {}
+		const fromShebang = readShebangPython(resolved, lookupOpts);
+		if (fromShebang) return fromShebang;
+		for (const dir of new Set([path.dirname(resolved), path.dirname(located)])) {
+			const sibling =
+				usablePython(path.join(dir, 'python3'), lookupOpts) ??
+				usablePython(path.join(dir, 'python'), lookupOpts);
+			if (sibling) return sibling;
+		}
+	}
+	const sep = platform === 'win32' ? ';' : ':';
+	for (const directory of String(envPath).split(sep)) {
+		if (!directory) continue;
+		const found = usablePython(path.join(directory, 'python3'), lookupOpts);
+		if (found) return found;
+	}
+	if (platform === 'darwin') {
+		for (const candidate of ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
+			const found = usablePython(candidate, lookupOpts);
+			if (found) return found;
+		}
+	}
+	return usablePython('python3', lookupOpts);
 }
 
 export async function detectLocalBrowsers() {
 	const script = fileURLToPath(new URL('../src/browser-cookies.py', import.meta.url));
 	const python = findPythonForCookies();
+	if (!python) return [];
 	try {
 		const result = await runProcess(python, [script, '--list-browsers'], {
 			timeoutMs: 10000,
@@ -418,6 +558,7 @@ export async function extractExternalBrowserCookies(
 	const parsed = normalizeBrowserSpec(browserSpec);
 	const script = fileURLToPath(new URL('../src/browser-cookies.py', import.meta.url));
 	const python = findPythonForCookies();
+	if (!python) throw new EngineError('unavailable', MISSING_YTDLP_MESSAGE);
 	const args = [script, parsed.spec, hosts.join(',')];
 	if (nonInteractive) args.push('--non-interactive');
 	if (allProfiles) args.push('--all-profiles');
@@ -432,10 +573,11 @@ export async function extractExternalBrowserCookies(
 	} catch {}
 	if (result.code !== 0 || !payload?.ok || !Array.isArray(payload.cookies)) {
 		const code = typeof payload?.error === 'string' ? payload.error : 'unavailable';
-		const message =
+		let message =
 			typeof payload?.message === 'string' && payload.message
 				? payload.message
 				: `无法从 ${parsed.label} 读取登录信息。`;
+		if (message.includes('npm run deps:install')) message = MISSING_YTDLP_MESSAGE;
 		throw new EngineError(code, message);
 	}
 	return payload.cookies.filter(

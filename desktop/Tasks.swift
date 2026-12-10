@@ -191,7 +191,7 @@ struct FailedDownloadRow: View {
   var body: some View {
     HStack(alignment: .center, spacing: 12) {
       Image(systemName: "exclamationmark.triangle.fill")
-        .foregroundStyle((item.needsLogin || item.needsVerification) ? Color.orange : Color.red)
+        .foregroundStyle((item.needsLogin || item.needsVerification || item.isDependencyMissing) ? Color.orange : Color.red)
         .font(.title3)
 
       VStack(alignment: .leading, spacing: 3) {
@@ -199,10 +199,10 @@ struct FailedDownloadRow: View {
           Text(item.title).font(.callout.weight(.medium)).lineLimit(1)
           Text(item.reasonLabel)
             .font(.caption2.weight(.semibold))
-            .foregroundStyle((item.needsLogin || item.needsVerification) ? Color.orange : Color.red)
+            .foregroundStyle((item.needsLogin || item.needsVerification || item.isDependencyMissing) ? Color.orange : Color.red)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(
-              Capsule().fill(((item.needsLogin || item.needsVerification) ? Color.orange : Color.red).opacity(0.12)))
+              Capsule().fill(((item.needsLogin || item.needsVerification || item.isDependencyMissing) ? Color.orange : Color.red).opacity(0.12)))
         }
         Text(
           ([platformName(item.platform), item.author].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -214,7 +214,13 @@ struct FailedDownloadRow: View {
       Spacer(minLength: 10)
 
       HStack(spacing: 6) {
-        if item.needsVerification, let source = item.sourceUrl {
+        if item.isDependencyMissing {
+          Button("检查依赖") {
+            app.openSettings(tab: .environment)
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+        } else if item.needsVerification, let source = item.sourceUrl {
           Button("去验证") {
             app.open(source, signingIn: false)
           }

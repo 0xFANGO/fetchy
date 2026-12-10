@@ -11,20 +11,102 @@
 	</head>
 	<body>
 		<svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+			<defs>
+				<linearGradient id="fetchy-panel-bg" x1="0" y1="0" x2="0" y2="1">
+					<stop offset="0%" stop-color="#2F3631" />
+					<stop offset="50%" stop-color="#202421" />
+					<stop offset="100%" stop-color="#131614" />
+				</linearGradient>
+				<linearGradient id="fetchy-panel-ribbon" x1="0" y1="0" x2="0" y2="1">
+					<stop offset="0%" stop-color="#F6805E" />
+					<stop offset="38%" stop-color="#E4573A" />
+					<stop offset="100%" stop-color="#BE371E" />
+				</linearGradient>
+				<linearGradient id="fetchy-panel-ivory" x1="0" y1="0" x2="0" y2="1">
+					<stop offset="0%" stop-color="#FFFDF9" />
+					<stop offset="100%" stop-color="#F0E6D8" />
+				</linearGradient>
+			</defs>
 			<symbol id="i-logo" viewBox="0 0 128 128">
-				<rect width="128" height="128" rx="30" fill="#232825" stroke="none" />
-				<path
-					d="M42 28h44a6 6 0 0 1 6 6v66l-28-17-28 17V34a6 6 0 0 1 6-6z"
-					fill="#ef6646"
-					stroke="none"
+				<defs>
+					<linearGradient id="logo-tile" x1="0" y1="0" x2="0" y2="1">
+						<stop offset="0%" stop-color="#ffffff" />
+						<stop offset="100%" stop-color="#f3eae1" />
+					</linearGradient>
+					<linearGradient id="logo-sky" x1="0.2" y1="0" x2="0.8" y2="1">
+						<stop offset="0%" stop-color="#7ad0ff" />
+						<stop offset="100%" stop-color="#286ef2" />
+					</linearGradient>
+					<linearGradient id="logo-mango" x1="0.2" y1="0" x2="0.8" y2="1">
+						<stop offset="0%" stop-color="#ffe26a" />
+						<stop offset="100%" stop-color="#ff8424" />
+					</linearGradient>
+					<linearGradient id="logo-coral" x1="0.2" y1="0" x2="0.8" y2="1">
+						<stop offset="0%" stop-color="#ff865c" />
+						<stop offset="50%" stop-color="#ff5248" />
+						<stop offset="100%" stop-color="#e82c5c" />
+					</linearGradient>
+				</defs>
+				<rect
+					x="5"
+					y="5"
+					width="118"
+					height="118"
+					rx="26.5"
+					fill="url(#logo-tile)"
+					stroke="#241a16"
+					stroke-opacity="0.1"
+					stroke-width="1"
 				/>
-				<path
-					d="M57 44l20 12.5-20 12.5z"
-					fill="#fffaf4"
-					stroke="#fffaf4"
-					stroke-width="6"
-					stroke-linejoin="round"
-				/>
+				<g transform="translate(44 59) rotate(-14.5)">
+					<rect
+						x="-23"
+						y="-27"
+						width="46"
+						height="54"
+						rx="10"
+						fill="url(#logo-sky)"
+						stroke="none"
+					/>
+				</g>
+				<g transform="translate(84 60) rotate(14.5)">
+					<rect
+						x="-23"
+						y="-27"
+						width="46"
+						height="54"
+						rx="10"
+						fill="url(#logo-mango)"
+						stroke="none"
+					/>
+				</g>
+				<g transform="translate(64 69) rotate(2.2)">
+					<rect
+						x="-30"
+						y="-31.5"
+						width="60"
+						height="63"
+						rx="13"
+						fill="url(#logo-coral)"
+						stroke="#ffffff"
+						stroke-opacity="0.55"
+						stroke-width="1"
+					/>
+					<path
+						d="M -9 -17 L 14 -3.5 L -9 10 Z"
+						fill="#ffffff"
+						stroke="#ffffff"
+						stroke-width="4"
+						stroke-linejoin="round"
+					/>
+					<path
+						d="M -13.5 17.5 Q 0 22.5 13.5 17.5"
+						fill="none"
+						stroke="#ffffff"
+						stroke-width="3.8"
+						stroke-linecap="round"
+					/>
+				</g>
 			</symbol>
 			<symbol id="i-download" viewBox="0 0 24 24">
 				<path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4" />

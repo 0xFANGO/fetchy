@@ -2,7 +2,12 @@ import {constants} from 'node:fs';
 import {copyFile, link, mkdtemp, readFile, realpath, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {entryIdentity} from '../src/library/content.mjs';
+
+let clientModule;
+async function rpc(method, params = {}, options) {
+	clientModule ??= await import('../native/client.mjs');
+	return clientModule.requestNative(method, params, options);
+}
 
 async function readManifest(filename) {
 	if (!filename || (await stat(filename)).size > 8 * 1024 * 1024) throw new Error();
@@ -24,7 +29,10 @@ async function readManifest(filename) {
 
 // Only manifests explicitly selected in the desktop picker may refer to local files.
 async function prepareFromFile(manifest, entries, selected, folder) {
-	const {prepareLibraryTask} = await import('../src/library/index.mjs');
+	const [{prepareLibraryTask}, {entryIdentity}] = await Promise.all([
+		import('../src/library/index.mjs'),
+		import('../src/library/content.mjs'),
+	]);
 	if (!entries.some((e) => e.attachments?.some((a) => a.url !== undefined)))
 		return prepareLibraryTask(manifest, {sourceDir: folder, selected});
 	const {stageAttachments} = await import('../native/library-bridge.mjs');
@@ -87,17 +95,27 @@ async function readStdin(limit) {
 
 try {
 	const [command, ...args] = process.argv.slice(2);
-	const {requestNative} = await import('../native/client.mjs');
 	let result;
 	switch (command) {
+		case 'deps':
+			result = await rpc('dependencies', {});
+			break;
+		case 'settings':
+			result = await rpc('getSettings', {});
+			break;
+		case 'set-output-dir':
+			if (!args[0])
+				throw Object.assign(new Error('请提供有效的保存目录路径。'), {code: 'directory_invalid'});
+			result = await rpc('saveSettings', {outputDir: args[0], source: 'desktop'});
+			break;
 		case 'downloads':
-			result = await requestNative('libraryDownloads', {});
+			result = await rpc('libraryDownloads', {});
 			break;
 		case 'download-url':
-			result = await requestNative('libraryDownloadUrl', JSON.parse(await readStdin(64 * 1024)));
+			result = await rpc('libraryDownloadUrl', JSON.parse(await readStdin(64 * 1024)));
 			break;
 		case 'cancel-item':
-			result = await requestNative('libraryCancelItem', {
+			result = await rpc('libraryCancelItem', {
 				id: args[0],
 				taskId: args[1] || '',
 				key: args[2] || '',
@@ -106,42 +124,46 @@ try {
 		case 'dismiss-failed': {
 			const raw = await readStdin(1024 ** 2);
 			const keys = raw.trim() ? JSON.parse(raw) : [];
-			result = await requestNative('libraryDismissFailed', {keys});
+			result = await rpc('libraryDismissFailed', {keys});
 			break;
 		}
 		case 'tasks':
-			result = await requestNative('libraryTasks', {offset: Number(args[0]) || 0});
+			result = await rpc('libraryTasks', {offset: Number(args[0]) || 0});
 			break;
 		case 'search': {
-			const [query, platform, folder, topic, offset, kind] = args;
-			result = await requestNative('librarySearch', {
+			const [query, platform, folder, topic, offset, kind, limit, sort] = args;
+			const parsedLimit = Number(limit);
+			result = await rpc('librarySearch', {
 				filters: {query, platform, folder, topic, kind},
 				offset: Number(offset) || 0,
+				...(Number.isFinite(parsedLimit) && parsedLimit > 0 ? {limit: parsedLimit} : {}),
+				...(sort ? {sort} : {}),
+				paginated: true,
 			});
 			break;
 		}
 		case 'stats':
-			result = await requestNative('libraryStats', {});
+			result = await rpc('libraryStats', {});
 			break;
 		case 'remove':
 			// Keys on stdin; the app moves the returned files to the Trash.
-			result = await requestNative('libraryRemove', {keys: JSON.parse(await readStdin(1024 ** 2))});
+			result = await rpc('libraryRemove', {keys: JSON.parse(await readStdin(1024 ** 2))});
 			break;
 		case 'rename':
-			result = await requestNative('libraryRename', {
+			result = await rpc('libraryRename', {
 				key: args[0],
 				title: await readStdin(8192),
 			});
 			break;
 		case 'retry':
 		case 'resume':
-			result = await requestNative(command === 'retry' ? 'libraryRetry' : 'libraryResume', {
+			result = await rpc(command === 'retry' ? 'libraryRetry' : 'libraryResume', {
 				id: args[0],
 				...(command === 'retry' && args.length > 1 ? {selected: args.slice(1)} : {}),
 			});
 			break;
 		case 'task':
-			result = await requestNative('libraryTask', {
+			result = await rpc('libraryTask', {
 				id: args[0],
 				offset: Number(args[1]) || 0,
 				problems: args[2] === 'failed' ? 'failed' : args[2] === 'problems',
@@ -184,21 +206,22 @@ try {
 				payload.manifest,
 				payload.selected,
 				null,
-				(method, params) => requestNative(method, params, {timeoutMs: 15 * 60_000}),
+				(method, params) => rpc(method, params, {timeoutMs: 15 * 60_000}),
 				{feed: payload.feed === true},
 			);
 			break;
 		}
 		case 'page':
-			result = await requestNative('libraryPage', JSON.parse(await readStdin(1024 ** 2)));
+			result = await rpc('libraryPage', JSON.parse(await readStdin(1024 ** 2)));
 			break;
 		case 'feed-end':
-			result = await requestNative('libraryFeed', {id: args[0], active: false});
+			result = await rpc('libraryFeed', {id: args[0], active: false});
 			break;
 		case 'web-save':
-			result = await requestNative('webSave', {url: args[0]}, {timeoutMs: 31 * 60_000});
+			result = await rpc('webSave', {url: args[0]}, {timeoutMs: 31 * 60_000});
 			break;
 		case 'preview': {
+			const {entryIdentity} = await import('../src/library/content.mjs');
 			const {entries} = await readManifest(args[0]);
 			const items = new Map();
 			for (const entry of entries) {
@@ -221,11 +244,11 @@ try {
 			const selected = payload ? JSON.parse(payload) : undefined;
 			if (entries.some((entry) => entry.attachments?.some((a) => a.path !== undefined))) {
 				const task = await prepareFromFile(manifest, entries, selected, path.dirname(file));
-				result = await requestNative('libraryResume', {id: task.id});
+				result = await rpc('libraryResume', {id: task.id});
 			} else {
 				const {submitArchive} = await import('../extension/archive-rpc.mjs');
 				result = await submitArchive(manifest, selected, null, (method, params) =>
-					requestNative(method, params, {timeoutMs: 15 * 60_000}),
+					rpc(method, params, {timeoutMs: 15 * 60_000}),
 				);
 			}
 			break;

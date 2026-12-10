@@ -1,4 +1,4 @@
-import {cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {findExecutable, ytDlpCommand} from '../src/dependencies.mjs';
@@ -35,6 +35,11 @@ async function tool(name, args) {
 try {
 	await mkdir(path.dirname(binary), {recursive: true});
 	await mkdir(app, {recursive: true});
+	const swiftSources = (await readdir(path.join(root, 'desktop')))
+		.filter((name) => name.endsWith('.swift'))
+		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+		.map((name) => path.join(root, 'desktop', name));
+	if (swiftSources.length === 0) throw new Error('No Swift sources found in desktop/.');
 	await tool('/usr/bin/xcrun', [
 		'swiftc',
 		'-O',
@@ -48,18 +53,15 @@ try {
 		'WebKit',
 		'-framework',
 		'SwiftUI',
+		'-framework',
+		'AVFoundation',
+		'-framework',
+		'QuickLookUI',
+		'-framework',
+		'UserNotifications',
 		'-o',
 		binary,
-		...[
-			'main.swift',
-			'Workspace.swift',
-			'Library.swift',
-			'Tasks.swift',
-			'Session.swift',
-			'XiaohongshuLogin.swift',
-			'Browser.swift',
-			'Accounts.swift',
-		].map((name) => path.join(root, 'desktop', name)),
+		...swiftSources,
 	]);
 	for (const directory of ['bin', 'src', 'native'])
 		await cp(path.join(root, directory), path.join(app, directory), {recursive: true});
@@ -232,28 +234,70 @@ try {
 		path.join(resources, 'tools.json'),
 		JSON.stringify({node: portable ? undefined : process.execPath, path: searchPath}),
 	);
-	await tool('/usr/bin/sips', [
-		'-s',
-		'format',
-		'icns',
-		path.join(root, 'extension/icons/icon128.png'),
-		'-o',
-		path.join(resources, 'Fetchy.icns'),
-	]);
+	const brandIcns = path.join(root, 'assets/brand/Fetchy.icns');
+	const hasBrandIcns = await stat(brandIcns).then(
+		(info) => info.size > 0,
+		() => false,
+	);
+	if (!hasBrandIcns) {
+		await tool(process.execPath, [path.join(root, 'scripts/build-brand.mjs')]);
+	}
+	await cp(brandIcns, path.join(resources, 'Fetchy.icns'));
+	const brandCredits = path.join(root, 'assets/brand/Credits.html');
+	await cp(brandCredits, path.join(resources, 'Credits.html'));
 	await writeFile(
 		path.join(contents, 'Info.plist'),
 		`<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>app.fetchy.desktop</string>
-<key>CFBundleName</key><string>Fetchy</string>
-<key>CFBundleExecutable</key><string>Fetchy</string>
-<key>CFBundleIconFile</key><string>Fetchy.icns</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>${version}</string>
-<key>CFBundleVersion</key><string>${version}</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSHighResolutionCapable</key><true/>
-</dict></plist>`,
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>app.fetchy.desktop</string>
+	<key>CFBundleName</key>
+	<string>Fetchy</string>
+	<key>CFBundleDisplayName</key>
+	<string>Fetchy</string>
+	<key>CFBundleExecutable</key>
+	<string>Fetchy</string>
+	<key>CFBundleIconFile</key>
+	<string>Fetchy.icns</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${version}</string>
+	<key>CFBundleVersion</key>
+	<string>${version}</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh_CN</string>
+		<string>en</string>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Fetchy Contributors. AGPL-3.0-only.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>app.fetchy.desktop.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>fetchy</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
+`,
 	);
 	await tool('/usr/bin/codesign', ['--force', '--sign', '-', bundle]);
 	const destination = path.join(dist, 'Fetchy.app');

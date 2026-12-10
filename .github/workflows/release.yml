@@ -17,7 +17,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -25,7 +25,7 @@ jobs:
       - name: Verify the tag points to a commit on main
         if: github.ref_type == 'tag'
         run: git merge-base --is-ancestor HEAD origin/main
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -43,12 +43,19 @@ jobs:
             '.node == null and (.path | contains($cache) or contains($repo) | not)' "$resources/tools.json"
           node "$resources/app/native/install.mjs" --browser chrome --manifest-dir "$RUNNER_TEMP/manifests"
           test -x "$FETCHY_DATA_DIR/fetchy-native-host"
-      - name: Verify and archive the app
+      - name: Verify and package the macOS app
         run: |
           lipo dist/Fetchy.app/Contents/MacOS/Fetchy -verify_arch arm64
           codesign --verify --deep --strict dist/Fetchy.app
           version=$(node -p "require('./package.json').version")
+          npm run desktop:dmg
+          test -s "dist/Fetchy-$version-arm64.dmg"
           ditto -c -k --keepParent dist/Fetchy.app "dist/fetchy-macos-arm64-$version.zip"
+          (cd dist && shasum -a 256 \
+            "Fetchy-$version-arm64.dmg" \
+            "fetchy-macos-arm64-$version.zip" \
+            "fetchy-extension-$version.zip") > dist/SHA256SUMS.txt
+          test -s dist/SHA256SUMS.txt
       - name: Read release notes from the changelog
         if: github.ref_type == 'tag'
         run: |
@@ -59,32 +66,50 @@ jobs:
           ' CHANGELOG.md > dist/notes.md
           grep -q '[^[:space:]]' dist/notes.md
           docs="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs"
-          printf '\n[Install the macOS app](%s/desktop.md) · [Install or update the extension](%s/extension-install.md)\n' "$docs" "$docs" >> dist/notes.md
-      - uses: actions/upload-artifact@v4
+          printf '\n[Download site](https://0xfango.github.io/fetchy/) · [Install the macOS app](%s/desktop.md) · [Install or update the extension](%s/extension-install.md)\n' "$docs" "$docs" >> dist/notes.md
+          printf '\n### Checksums (SHA-256)\n\n```text\n' >> dist/notes.md
+          cat dist/SHA256SUMS.txt >> dist/notes.md
+          printf '```\n' >> dist/notes.md
+      - name: Prepare preview notes for pull requests
+        if: github.ref_type != 'tag'
+        run: |
+          printf 'Pull request preview build.\n\n### Checksums (SHA-256)\n\n```text\n' > dist/notes.md
+          cat dist/SHA256SUMS.txt >> dist/notes.md
+          printf '```\n' >> dist/notes.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ github.event_name == 'pull_request' && format('fetchy-pr-{0}-{1}', github.event.number, github.event.pull_request.head.sha) || 'release-assets' }}
           path: |
+            dist/Fetchy-*-arm64.dmg
             dist/fetchy-*.zip
+            dist/SHA256SUMS.txt
             dist/notes.md
           if-no-files-found: error
           overwrite: true
   publish:
+    name: Publish release assets
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-assets
-      - name: Publish the two archives together
+      - name: Publish the macOS DMG, archives and checksums
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           version=${RELEASE_TAG#v}
-          assets=("fetchy-extension-$version.zip" "fetchy-macos-arm64-$version.zip")
+          assets=(
+            "Fetchy-$version-arm64.dmg"
+            "fetchy-macos-arm64-$version.zip"
+            "fetchy-extension-$version.zip"
+            "SHA256SUMS.txt"
+          )
           for asset in "${assets[@]}"; do test -s "$asset"; done
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
             if [[ "$draft" == false ]]; then

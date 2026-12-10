@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+	<defs>
+		<linearGradient id="fetchy-mark-tile" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0%" stop-color="#ffffff"/>
+			<stop offset="56%" stop-color="#fcf7f1"/>
+			<stop offset="100%" stop-color="#f3eae1"/>
+		</linearGradient>
+		<linearGradient id="fetchy-mark-sky" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#7ad0ff"/>
+			<stop offset="52%" stop-color="#3c98ff"/>
+			<stop offset="100%" stop-color="#286ef2"/>
+		</linearGradient>
+		<linearGradient id="fetchy-mark-mango" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ffe26a"/>
+			<stop offset="52%" stop-color="#ffae34"/>
+			<stop offset="100%" stop-color="#ff8424"/>
+		</linearGradient>
+		<linearGradient id="fetchy-mark-coral" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ff865c"/>
+			<stop offset="48%" stop-color="#ff5248"/>
+			<stop offset="100%" stop-color="#e82c5c"/>
+		</linearGradient>
+		<filter id="fetchy-mark-hero-shadow" x="-22%" y="-18%" width="144%" height="148%">
+			<feDropShadow dx="0" dy="9" stdDeviation="9" flood-color="#e83648" flood-opacity="0.34"/>
+		</filter>
+	</defs>
+	<rect x="50" y="50" width="412" height="412" rx="92.7" fill="url(#fetchy-mark-tile)" stroke="#241a16" stroke-opacity="0.09" stroke-width="1"/>
+	<g transform="translate(187 238) rotate(-14.5)">
+		<rect x="-80" y="-94" width="160" height="188" rx="33" fill="url(#fetchy-mark-sky)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.75"/>
+	</g>
+	<g transform="translate(326 241) rotate(14.5)">
+		<rect x="-80" y="-94" width="160" height="188" rx="33" fill="url(#fetchy-mark-mango)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.75"/>
+	</g>
+	<g transform="translate(256 274) rotate(2.2)">
+		<rect x="-105.5" y="-110" width="211" height="220" rx="44" fill="url(#fetchy-mark-coral)" stroke="#ffffff" stroke-opacity="0.58" stroke-width="1.75" filter="url(#fetchy-mark-hero-shadow)"/>
+		<g transform="scale(0.5)">
+			<path d="M-75 -75.33A28 28 0 0 1 -33.37 -99.79L55.13 -50.46A28 28 0 0 1 55.13 -1.54L-33.37 47.79A28 28 0 0 1 -75 23.33Z" fill="#ffffff"/>
+			<path d="M -94 122 Q 0 156 94 122" fill="none" stroke="#ffffff" stroke-opacity="0.94" stroke-width="25" stroke-linecap="round"/>
+		</g>
+	</g>
+	<path d="M 376 111 Q 380 124 393 128 Q 380 132 376 145 Q 372 132 359 128 Q 372 124 376 111 Z" fill="#ffffff" fill-opacity="0.96"/>
+</svg>

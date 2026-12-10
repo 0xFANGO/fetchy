@@ -6,7 +6,7 @@
 
 用 CLI、浏览器扩展或 macOS 桌面端把视频、音频和可离线阅读的帖子存进本地资料库。
 
-[English](README.md)
+**[产品下载页（macOS DMG 与扩展）](https://0xfango.github.io/fetchy/?lang=zh)** · [GitHub Releases](https://github.com/0xFANGO/fetchy/releases/latest) · [English](README.md)
 
 ## 演示
 
@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/e5ebb617-7dd1-4369-b044-b7e8900cb662
 
 ## 桌面端和本地资料库
 
-在 macOS 14 及以上运行 `npm run desktop:build` 即可构建可双击的 Fetchy.app。桌面端只有一个窗口，分三个区：资料库（封面或列表显示，可多选后打开、在访达中显示、重命名或删除）、带右侧栏的内置浏览器、账号。在「账号」里登录一次，扩展、命令行和桌面端下载时都会用到。资料库需要 Node 22.13 或更高版本。[桌面端设置](docs/desktop.md) · [收藏清单与命令](docs/library.md)
+前往[产品下载页](https://0xfango.github.io/fetchy/?lang=zh)下载 Apple Silicon 版 macOS `.dmg` 安装包，或在 macOS 14 及以上运行 `npm run desktop:build` 从源码构建可双击的 `Fetchy.app`。桌面端采用统一单窗口设计，包含**下载与资料库**（封面网格/列表切换、剪贴板链接自动识别、`空格` 快速预览 Quick Look、直接拖出到访达或剪辑软件、重命名、移到废纸篓）、**内置浏览器**（共享 WebKit 会话存储与可收起右侧采集栏）、**账号**、**设置**（`⌘,`）、菜单栏常驻助手以及 `fetchy://` 协议唤醒。在「账号」里登录一次，扩展、命令行和桌面端下载时均可按站点域名安全复用登录态。资料库需要 Node 22.13 或更高版本。[桌面端设置](docs/desktop.md) · [收藏清单与命令](docs/library.md)
 
 ```sh
 fetchy '<链接或分享文案>'             # 保存到资料库，同 fetchy get
@@ -80,11 +80,11 @@ npm install
 npm run deps:install
 npm run doctor
 
-# 下载到 ./downloads
-node bin/fetchy.mjs download 'https://www.bilibili.com/video/BV19Pnb6REhD/'
+# 保存到本地资料库并另存一份到 ./downloads
+node bin/fetchy.mjs get 'https://www.bilibili.com/video/BV19Pnb6REhD/' -o ./downloads
 ```
 
-CLI 以 JSON 输出结果，包含文件绝对路径、大小和校验信息；阶段信息写入 stderr。`Ctrl+C` 可干净地取消，不会留下半截文件。
+交互终端默认显示实时进度与摘要（加 `--json` 或管道输出时返回包含绝对路径、任务 ID 和校验信息的原始 JSON）。执行 `npm link` 后可直接运行 `fetchy get ...` 或 `fetchy '<链接>'`。`Ctrl+C` 可干净取消，不会留下半截文件。
 
 ## 浏览器扩展
 

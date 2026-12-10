@@ -512,11 +512,19 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
   @Published var pageZoom: CGFloat = 1.0
   @Published var focusAddressToken = 0
   @Published var showSidePanel: Bool = false
+  @Published var downloadingPage = false
+  @Published var showFindBar = false
+  @Published var findQuery = ""
+  @Published var findFound: Bool? = nil
+  var isPaneActive = false
   private var userPinnedSidePanel: Bool? = nil
   @Published private(set) var webView: WKWebView?
   @Published var pendingFavoritesShortcut: PlatformShortcut?
   weak var downloads: DownloadsModel?
   var onOpenDownloads: (() -> Void)?
+  var onSignInChanged: ((String, Bool) -> Void)?
+  var onToast: ((String, ToastStyle) -> Void)?
+  private static var cachedPageTools: String?
   let panel = SitePanelModel()
   let commands = LocalCommands()
   private var observations: [NSKeyValueObservation] = []
@@ -585,9 +593,7 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
         }
       }
     }
-    var comps = URLComponents(string: "https://duckduckgo.com/")
-    comps?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
-    return comps?.url
+    return FetchyPrefs.shared.searchEngine.searchURL(for: trimmed)
   }
 
   /// Navigate to a URL or search query; empty input returns to the start page.
@@ -659,6 +665,7 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
 
   /// Download the current webpage directly through Fetchy's unified downloader.
   func downloadCurrentPage() async {
+    guard !downloadingPage else { return }
     guard let url = currentUrl?.absoluteString,
       url.hasPrefix("https://") || url.hasPrefix("http://")
     else {
@@ -668,16 +675,51 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
       return
     }
     guard let downloads else { return }
+    downloadingPage = true
+    defer { downloadingPage = false }
     let title = webView?.title
     let ok = await downloads.startUrlDownload(url, title: title, referer: url, pageUrl: url)
     if ok {
       notice = "已加入下载队列，文件将直接保存到下载文件夹。"
       showOpenDownloads = true
       showOpenDownloadsFolder = false
+      onToast?("已加入下载队列", .success)
     } else if !downloads.notice.isEmpty {
       notice = downloads.notice
       showOpenDownloads = false
       showOpenDownloadsFolder = false
+    }
+  }
+
+  func openFindBar() {
+    guard !showingStartPage, webView != nil else { return }
+    withAnimation(.snappy(duration: 0.18)) {
+      showFindBar = true
+    }
+  }
+
+  func closeFindBar() {
+    withAnimation(.snappy(duration: 0.18)) {
+      showFindBar = false
+    }
+    findFound = nil
+    webView?.evaluateJavaScript("window.getSelection()?.removeAllRanges()", completionHandler: nil)
+  }
+
+  func findInPage(backwards: Bool = false) {
+    let term = findQuery.trimmingCharacters(in: .newlines)
+    guard !term.isEmpty, let webView, !showingStartPage else {
+      findFound = nil
+      return
+    }
+    let config = WKFindConfiguration()
+    config.backwards = backwards
+    config.caseSensitive = false
+    config.wraps = true
+    webView.find(term, configuration: config) { [weak self] result in
+      DispatchQueue.main.async {
+        self?.findFound = result.matchFound
+      }
     }
   }
 
@@ -970,6 +1012,7 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
         guard let self, self.webView === webView, self.site?.site == site.site else { return }
         let becameSignedIn = self.signedIn != true && ok
         self.signedIn = ok
+        self.onSignInChanged?(site.site, ok)
         if becameSignedIn, self.pendingFavoritesShortcut != nil {
           self.resolvePendingFavorites(webView)
         }
@@ -998,6 +1041,7 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
       let status: Bool? = verified ? true : (state == "guest" ? false : nil)
       let becameSignedIn = self.signedIn != true && status == true
       if self.signedIn != status { self.signedIn = status }
+      if let status { self.onSignInChanged?(site.site, status) }
       if becameSignedIn, self.pendingFavoritesShortcut != nil {
         self.resolvePendingFavorites(view)
       }
@@ -1046,10 +1090,18 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
 
   /// Run one of the extension's page readers in the open page and return its JSON result.
   func runTool(_ action: String, _ input: [String: Any] = [:]) async throws -> Any {
-    guard let webView,
-      let file = Bundle.main.url(forResource: "page-tools", withExtension: "js"),
-      let script = try? String(contentsOf: file, encoding: .utf8)
-    else { throw FetchyFailure(text: "请重新构建 Fetchy 桌面应用。") }
+    guard let webView else { throw FetchyFailure(text: "请先打开一个网页。") }
+    let script: String
+    if let cached = Self.cachedPageTools {
+      script = cached
+    } else if let file = Bundle.main.url(forResource: "page-tools", withExtension: "js"),
+      let loaded = try? String(contentsOf: file, encoding: .utf8)
+    {
+      Self.cachedPageTools = loaded
+      script = loaded
+    } else {
+      throw FetchyFailure(text: "请重新构建 Fetchy 桌面应用。")
+    }
     let value: Any? = try await withCheckedThrowingContinuation { continuation in
       webView.callAsyncJavaScript(
         script, arguments: ["action": action, "input": input], in: nil, in: .page
@@ -1248,10 +1300,12 @@ struct WebViewHost: NSViewRepresentable {
 }
 
 struct BrowserPane: View {
+  @EnvironmentObject var app: AppState
   @ObservedObject var browser: BrowserModel
   @ObservedObject var panel: SitePanelModel
   @State private var typed = ""
   @FocusState private var editing: Bool
+  @FocusState private var findFieldFocused: Bool
 
   init(browser: BrowserModel) {
     self.browser = browser
@@ -1282,6 +1336,9 @@ struct BrowserPane: View {
       toolbarRow
       progressBar
       bookmarksBar
+      if browser.showFindBar && !browser.showingStartPage {
+        findBar
+      }
       statusBanner
       Divider()
       HStack(spacing: 0) {
@@ -1318,6 +1375,13 @@ struct BrowserPane: View {
       DispatchQueue.main.async {
         NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
       }
+    }
+    .onChange(of: app.findInPageToken) { _, _ in
+      browser.openFindBar()
+      findFieldFocused = true
+    }
+    .onChange(of: browser.showFindBar) { _, shown in
+      if shown { findFieldFocused = true }
     }
   }
 
@@ -1397,11 +1461,18 @@ struct BrowserPane: View {
       Button {
         Task { await browser.downloadCurrentPage() }
       } label: {
-        Label("下载此页", systemImage: "arrow.down.circle")
+        if browser.downloadingPage {
+          HStack(spacing: 5) {
+            ProgressView().controlSize(.small)
+            Text("加入中…")
+          }
+        } else {
+          Label("下载此页", systemImage: "arrow.down.circle")
+        }
       }
       .buttonStyle(.bordered)
       .controlSize(.small)
-      .disabled(browser.currentUrl == nil)
+      .disabled(browser.currentUrl == nil || browser.downloadingPage)
       .help("直接下载当前页面对应的视频或图文")
 
       HStack(spacing: 6) {
@@ -1508,6 +1579,61 @@ struct BrowserPane: View {
     }
   }
 
+  private var findBar: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "magnifyingglass")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      TextField("在页面中查找…", text: $browser.findQuery)
+        .textFieldStyle(.plain)
+        .focused($findFieldFocused)
+        .frame(width: 220)
+        .onSubmit { browser.findInPage(backwards: false) }
+        .onChange(of: browser.findQuery) { _, _ in
+          browser.findInPage(backwards: false)
+        }
+        .onExitCommand { browser.closeFindBar() }
+      if browser.findFound == false && !browser.findQuery.isEmpty {
+        Text("无匹配")
+          .font(.caption2)
+          .foregroundStyle(.orange)
+      }
+      Button {
+        browser.findInPage(backwards: true)
+      } label: {
+        Image(systemName: "chevron.up").font(.caption)
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.mini)
+      .disabled(browser.findQuery.isEmpty)
+      .help("上一个")
+
+      Button {
+        browser.findInPage(backwards: false)
+      } label: {
+        Image(systemName: "chevron.down").font(.caption)
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.mini)
+      .disabled(browser.findQuery.isEmpty)
+      .help("下一个")
+
+      Spacer()
+
+      Button {
+        browser.closeFindBar()
+      } label: {
+        Image(systemName: "xmark").font(.caption)
+      }
+      .buttonStyle(.plain)
+      .foregroundStyle(.secondary)
+      .help("关闭查找 (Esc)")
+    }
+    .padding(.horizontal, 12).padding(.vertical, 6)
+    .background(.bar)
+    .overlay(alignment: .top) { Divider().opacity(0.6) }
+  }
+
   @ViewBuilder private var statusBanner: some View {
     if let errorText = browser.loadError {
       HStack(spacing: 10) {
@@ -1572,36 +1698,12 @@ struct BrowserPane: View {
         }
         LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
           ForEach(platformShortcuts) { shortcut in
-            Button {
-              browser.openFavorites(shortcut)
-            } label: {
-              HStack(spacing: 12) {
-                Image(systemName: shortcut.symbol)
-                  .font(.title3)
-                  .foregroundStyle(fetchyAccent)
-                  .frame(width: 28, height: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                  Text(shortcut.label).font(.headline).foregroundStyle(.primary)
-                  Text(shortcut.favoritesLabel).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-              }
-              .padding(12)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .fill(Color(nsColor: .controlBackgroundColor))
-              )
-              .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
-              )
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
-              Button("打开\(shortcut.favoritesLabel)") { browser.openFavorites(shortcut) }
-              Button("打开\(shortcut.label)主页") { browser.go(shortcut.homeUrl) }
-            }
+            StartPageCard(
+              shortcut: shortcut,
+              signedIn: app.signedInSites.contains(shortcut.site),
+              onOpenFavorites: { browser.openFavorites(shortcut) },
+              onOpenHome: { browser.go(shortcut.homeUrl) }
+            )
           }
         }
       }
@@ -1621,6 +1723,68 @@ struct BrowserPane: View {
       )
       .font(.caption).foregroundStyle(browser.signedIn == true ? Color.green : Color.secondary)
       .lineLimit(1).help("登录状态按本站在 Fetchy 里的登录信息判断")
+    }
+  }
+}
+
+private struct StartPageCard: View {
+  let shortcut: PlatformShortcut
+  let signedIn: Bool
+  let onOpenFavorites: () -> Void
+  let onOpenHome: () -> Void
+  @State private var hovering = false
+
+  var body: some View {
+    Button(action: onOpenFavorites) {
+      HStack(spacing: 12) {
+        ZStack {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(fetchyAccent.opacity(hovering ? 0.16 : 0.1))
+          Image(systemName: shortcut.symbol)
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(fetchyAccent)
+        }
+        .frame(width: 34, height: 34)
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: 5) {
+            Text(shortcut.label).font(.headline).foregroundStyle(.primary)
+            if signedIn {
+              Circle()
+                .fill(Color.green)
+                .frame(width: 7, height: 7)
+                .help("已登录")
+            }
+          }
+          Text(shortcut.favoritesLabel).font(.caption).foregroundStyle(.secondary)
+        }
+        Spacer(minLength: 0)
+        if hovering {
+          Image(systemName: "arrow.up.right")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(fetchyAccent)
+        }
+      }
+      .padding(12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .fill(Color(nsColor: .controlBackgroundColor))
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .stroke(
+            hovering ? fetchyAccent.opacity(0.55) : Color(nsColor: .separatorColor).opacity(0.6),
+            lineWidth: hovering ? 1.25 : 1)
+      )
+      .shadow(color: .black.opacity(hovering ? 0.08 : 0.0), radius: 6, y: 2)
+      .offset(y: hovering ? -1 : 0)
+      .animation(.easeOut(duration: 0.14), value: hovering)
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering = $0 }
+    .contextMenu {
+      Button("打开\(shortcut.favoritesLabel)", action: onOpenFavorites)
+      Button("打开\(shortcut.label)主页", action: onOpenHome)
     }
   }
 }
@@ -2001,6 +2165,10 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
     mediaTask = Task { [weak self] in
       while !Task.isCancelled {
         guard let self, mine == self.generation, let browser = self.browser else { return }
+        if !browser.isPaneActive || !NSApp.isActive || browser.showingStartPage {
+          try? await Task.sleep(nanoseconds: 1_500_000_000)
+          continue
+        }
         if let found = try? await browser.runTool("media") as? [String: Any],
           mine == self.generation
         {
@@ -2087,7 +2255,9 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
         try? await Task.sleep(nanoseconds: interval)
         guard let self, mine == self.generation, !self.reading,
           self.provider != "bilibili",
-          let page = try? await self.browser?.runTool("capture") as? [String: Any],
+          let browser = self.browser,
+          browser.isPaneActive, NSApp.isActive, !browser.showingStartPage,
+          let page = try? await browser.runTool("capture") as? [String: Any],
           mine == self.generation
         else { continue }
         let snapType = page["type"] as? String ?? ""
@@ -2417,43 +2587,57 @@ struct SitePanel: View {
   ]
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 12) {
-        switch panel.kind {
-        case "post": postSection
-        case "feed": feedSection
-        case "collection": collectionSection
-        case "folders": foldersSection
-        default:
-          if panel.media.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-              Label("正在监听当前网页", systemImage: "waveform.badge.magnifyingglass")
-                .font(.headline)
-              Text("打开支持平台的发现页、收藏夹或播放任意视频时，下方会自动列出可下载的视频或图文；也可以直接点工具栏「下载此页」。")
-                .font(.caption).foregroundStyle(.secondary)
+    VStack(spacing: 0) {
+      // Pinned action headers outside ScrollView so primary CTAs never scroll off-screen.
+      if panel.kind == "collection" {
+        collectionHeader
+          .padding(14)
+          .background(.bar)
+        Divider()
+      } else if panel.kind == "none" && !panel.media.isEmpty {
+        sniffedMediaHeader
+          .padding(14)
+          .background(.bar)
+        Divider()
+      }
+
+      if !panel.notice.isEmpty {
+        VStack(alignment: .leading, spacing: 6) {
+          Text(panel.notice).font(.callout).fixedSize(horizontal: false, vertical: true)
+          if panel.showOpenDownloads {
+            Button("查看下载进度") { panel.browser?.onOpenDownloads?() }
+              .buttonStyle(.link).controlSize(.small)
+          }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(fetchyAccent.opacity(0.08))
+        Divider()
+      }
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          switch panel.kind {
+          case "post": postSection
+          case "feed": feedSection
+          case "collection": collectionItemsList
+          case "folders": foldersSection
+          default:
+            if panel.media.isEmpty {
+              VStack(alignment: .leading, spacing: 6) {
+                Label("正在监听当前网页", systemImage: "waveform.badge.magnifyingglass")
+                  .font(.headline)
+                Text("打开支持平台的发现页、收藏夹或播放任意视频时，下方会自动列出可下载的视频或图文；也可以直接点工具栏「下载此页」。")
+                  .font(.caption).foregroundStyle(.secondary)
+              }
+            } else {
+              sniffedMediaList
             }
           }
         }
-        if !panel.notice.isEmpty {
-          VStack(alignment: .leading, spacing: 6) {
-            Text(panel.notice).font(.callout).fixedSize(horizontal: false, vertical: true)
-            if panel.showOpenDownloads {
-              Button("查看下载进度") { panel.browser?.onOpenDownloads?() }
-                .buttonStyle(.link).controlSize(.small)
-            }
-          }
-          .padding(10)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-              .fill(fetchyAccent.opacity(0.08))
-          )
-        }
-        if panel.kind == "none" && !panel.media.isEmpty {
-          if !panel.notice.isEmpty { Divider() }
-          sniffedMediaSection
-        }
-      }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
     }
   }
 
@@ -2538,7 +2722,7 @@ struct SitePanel: View {
     }
   }
 
-  var collectionSection: some View {
+  var collectionHeader: some View {
     VStack(alignment: .leading, spacing: 10) {
       VStack(alignment: .leading, spacing: 3) {
         Text(panel.folderName).font(.headline).lineLimit(2)
@@ -2584,8 +2768,11 @@ struct SitePanel: View {
             .disabled(!panel.canReadMore)
         }
       }
+    }
+  }
 
-      LazyVStack(alignment: .leading, spacing: 8) {
+  var collectionItemsList: some View {
+    LazyVStack(alignment: .leading, spacing: 8) {
         ForEach(panel.items) { item in
           HStack(alignment: .center, spacing: 8) {
             Toggle(
@@ -2641,7 +2828,6 @@ struct SitePanel: View {
           )
         }
       }
-    }
   }
 
   var foldersSection: some View {
@@ -2653,38 +2839,39 @@ struct SitePanel: View {
     }
   }
 
-  var sniffedMediaSection: some View {
+  var sniffedMediaHeader: some View {
     let selectedCount = panel.media.filter { panel.selectedMedia.contains($0.url) }.count
-    return VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 8) {
-        Text("找到的媒体 (\(panel.media.count))").font(.headline)
-        Spacer()
-        if panel.media.count > 1 {
-          Toggle(
-            "全选",
-            isOn: Binding(
-              get: { !panel.media.isEmpty && selectedCount == panel.media.count },
-              set: {
-                panel.userEditedMediaSelection = true
-                panel.selectedMedia = $0 ? Set(panel.media.map(\.url)) : []
-              })
-          )
-          .toggleStyle(.checkbox)
-          .font(.caption)
-        }
-        Button(selectedCount > 0 ? "下载所选 (\(selectedCount))" : "下载所选") {
-          Task { await panel.saveSelectedMedia() }
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-        .disabled(
-          selectedCount == 0
-            || panel.media.filter { panel.selectedMedia.contains($0.url) }
-              .allSatisfy { panel.queuedMediaUrls.contains($0.url) }
+    return HStack(spacing: 8) {
+      Text("找到的媒体 (\(panel.media.count))").font(.headline)
+      Spacer()
+      if panel.media.count > 1 {
+        Toggle(
+          "全选",
+          isOn: Binding(
+            get: { !panel.media.isEmpty && selectedCount == panel.media.count },
+            set: {
+              panel.userEditedMediaSelection = true
+              panel.selectedMedia = $0 ? Set(panel.media.map(\.url)) : []
+            })
         )
+        .toggleStyle(.checkbox)
+        .font(.caption)
       }
+      Button(selectedCount > 0 ? "下载所选 (\(selectedCount))" : "下载所选") {
+        Task { await panel.saveSelectedMedia() }
+      }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.small)
+      .disabled(
+        selectedCount == 0
+          || panel.media.filter { panel.selectedMedia.contains($0.url) }
+            .allSatisfy { panel.queuedMediaUrls.contains($0.url) }
+      )
+    }
+  }
 
-      LazyVStack(alignment: .leading, spacing: 8) {
+  var sniffedMediaList: some View {
+    LazyVStack(alignment: .leading, spacing: 8) {
         ForEach(panel.media) { item in
           HStack(alignment: .center, spacing: 8) {
             Toggle(
@@ -2744,6 +2931,5 @@ struct SitePanel: View {
           )
         }
       }
-    }
   }
 }
