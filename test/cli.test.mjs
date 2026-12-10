@@ -40,7 +40,7 @@ function runCli(args, {env = process.env, cwd = REPO_ROOT, script = CLI} = {}) {
 	return new Promise((resolve, reject) => {
 		const child = spawn(process.execPath, [script, ...args], {
 			cwd,
-			env,
+			env: {NODE_NO_WARNINGS: '1', ...env},
 			stdio: ['ignore', 'pipe', 'pipe'],
 		});
 		const stdout = [];
