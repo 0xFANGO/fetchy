@@ -72,13 +72,142 @@ resolve / download 选项
 
 分享链接的 t= 只记录定位时间，默认下载整片。`;
 
+const AUTH_HELP = `用法:
+  fetchy auth [status] [--json]                    查看默认登录态来源、各站状态与本机浏览器
+  fetchy auth import [站点|all] [-f|--from <浏览器>] [--json]  从本机浏览器导入登录态到 Fetchy
+  fetchy auth use <浏览器|desktop> [--json]         设置 CLI 默认继承的登录态来源
+
+选项:
+  -f, --from <浏览器>   指定导入来源浏览器（如 ego、chrome、chrome:Profile 1、safari）
+  --json                始终输出原始 JSON
+  -h, --help            显示此帮助`;
+
+const ACCOUNTS_HELP = `用法: fetchy accounts [--json] [-h|--help]
+
+列出内置与自定义站点的登录状态。
+
+选项:
+  --json       输出 JSON 数组
+  -h, --help   显示此帮助`;
+
+const LOGIN_HELP = `用法: fetchy login <站点或链接> [-f|--from <浏览器>] [--json] [-h|--help]
+
+在 Fetchy 桌面端内置浏览器打开站点登录页，或直接从本机浏览器导入登录态。
+
+选项:
+  -f, --from <浏览器>   不打开桌面端，直接从本机浏览器导入该站登录态
+  --json                始终输出原始 JSON
+  -h, --help            显示此帮助`;
+
+const LOGOUT_HELP = `用法: fetchy logout <站点或链接> [--json] [-h|--help]
+
+清除 Fetchy 桌面端内置浏览器中该站点的会话与登录记录。
+
+选项:
+  --json       始终输出原始 JSON
+  -h, --help   显示此帮助`;
+
+const BROWSE_HELP = `用法: fetchy browse <HTTPS链接> [--json] [-h|--help]
+
+在 Fetchy 桌面端内置浏览器中打开指定网页。
+
+选项:
+  --json       始终输出原始 JSON
+  -h, --help   显示此帮助`;
+
+const SUBCOMMANDS = new Set([
+	'get',
+	'info',
+	'batch',
+	'auth',
+	'accounts',
+	'login',
+	'logout',
+	'browse',
+	'doctor',
+	'list',
+	'search',
+	'retry',
+	'folders',
+	'sync',
+	'library',
+	'resolve',
+	'download',
+	'help',
+]);
+
+// Flags across CLI commands that consume a separate next argument when written without `=`.
+const VALUE_FLAGS = new Set([
+	'-i',
+	'--input',
+	'-o',
+	'--output',
+	'-b',
+	'--from-browser',
+	'-f',
+	'--from',
+	'--max-height',
+	'--cookies-file',
+	'--timeout-ms',
+	'--transport',
+	'--engine',
+	'--root',
+	'--platform',
+	'--folder',
+	'--topic',
+	'--select',
+	'--query',
+	'--page',
+]);
+
+function findFirstPositional(argv) {
+	for (let i = 0; i < argv.length; i++) {
+		const token = argv[i];
+		if (token === '--') {
+			return i + 1 < argv.length ? {index: i + 1, token: argv[i + 1]} : null;
+		}
+		if (token.startsWith('-') && token !== '-') {
+			if (VALUE_FLAGS.has(token)) {
+				i += 1;
+			}
+			continue;
+		}
+		return {index: i, token};
+	}
+	return null;
+}
+
+function extractErrorContext(argv) {
+	let fromBrowser;
+	let input;
+	for (let i = 0; i < argv.length; i++) {
+		const token = argv[i];
+		if (token === '-b' || token === '--from-browser') {
+			fromBrowser = argv[i + 1];
+			i += 1;
+			continue;
+		}
+		if (token.startsWith('--from-browser=')) {
+			fromBrowser = token.slice('--from-browser='.length);
+			continue;
+		}
+		if (token.startsWith('-')) {
+			if (VALUE_FLAGS.has(token)) i += 1;
+			continue;
+		}
+		if (!SUBCOMMANDS.has(token) && !input) input = token;
+	}
+	return {fromBrowser, input};
+}
+
 async function printVersion() {
 	const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 	console.log(`fetchy ${pkg.version}`);
 }
 
-async function legacy() {
+async function legacy(args = process.argv.slice(2)) {
 	const {values, positionals} = parseArgs({
+		args,
 		allowPositionals: true,
 		strict: true,
 		options: {
@@ -90,16 +219,19 @@ async function legacy() {
 			'cookies-file': {type: 'string'},
 			'from-browser': {type: 'string', short: 'b'},
 			'no-cookies': {type: 'boolean'},
-			help: {type: 'boolean'},
+			json: {type: 'boolean'},
+			help: {type: 'boolean', short: 'h'},
 		},
 	});
 	if (values.help) {
 		console.log(HELP + '\n\n' + HELP_ALL);
-		process.exit(0);
+		return;
 	}
 	const [action, input] = positionals;
 	if (!['resolve', 'download'].includes(action) || !input || positionals.length !== 2)
-		throw Object.assign(new Error(HELP), {code: 'invalid_arguments'});
+		throw Object.assign(new Error(`用法: fetchy ${action || 'resolve'} '<视频链接>' [选项]`), {
+			code: 'invalid_arguments',
+		});
 	if (values['cookies-file'] && (values['from-browser'] || values['no-cookies']))
 		throw Object.assign(
 			new Error('不能同时使用 --cookies-file 与 --from-browser / --no-cookies。'),
@@ -145,8 +277,13 @@ async function runAuthCommand(args) {
 		options: {
 			from: {type: 'string', short: 'f'},
 			json: {type: 'boolean'},
+			help: {type: 'boolean', short: 'h'},
 		},
 	});
+	if (values.help) {
+		console.log(AUTH_HELP);
+		return;
+	}
 	const accounts = await import('./accounts.mjs');
 	const sub = positionals[0] || 'status';
 	if (sub === 'status') {
@@ -223,8 +360,15 @@ async function runAccountsCommand(args) {
 		args,
 		allowPositionals: true,
 		strict: true,
-		options: {json: {type: 'boolean'}},
+		options: {
+			json: {type: 'boolean'},
+			help: {type: 'boolean', short: 'h'},
+		},
 	});
+	if (values.help) {
+		console.log(ACCOUNTS_HELP);
+		return;
+	}
 	if (positionals.length)
 		throw Object.assign(new Error('fetchy accounts 不接受位置参数。'), {code: 'invalid_arguments'});
 	const accounts = await import('./accounts.mjs');
@@ -249,8 +393,13 @@ async function runLoginCommand(args) {
 		options: {
 			from: {type: 'string', short: 'f'},
 			json: {type: 'boolean'},
+			help: {type: 'boolean', short: 'h'},
 		},
 	});
+	if (values.help) {
+		console.log(LOGIN_HELP);
+		return;
+	}
 	const target = positionals[0];
 	if (!target || positionals.length !== 1) {
 		throw Object.assign(
@@ -269,7 +418,81 @@ async function runLoginCommand(args) {
 		return;
 	}
 	const desktop = await import('./desktop.mjs');
-	console.log(JSON.stringify(await desktop.login(target), null, 2));
+	const result = await desktop.login(target);
+	if (isHumanOutput(values.json)) {
+		console.log(`✓ 已在 Fetchy 内置浏览器打开 ${result.site} 登录页: ${result.url}`);
+	} else {
+		console.log(JSON.stringify(result, null, 2));
+	}
+}
+
+async function runDesktopAction(action, args) {
+	const {values, positionals} = parseArgs({
+		args,
+		allowPositionals: true,
+		strict: true,
+		options: {
+			json: {type: 'boolean'},
+			help: {type: 'boolean', short: 'h'},
+		},
+	});
+	if (values.help) {
+		console.log(action === 'logout' ? LOGOUT_HELP : BROWSE_HELP);
+		return;
+	}
+	const target = positionals[0];
+	if (!target || positionals.length !== 1) {
+		throw Object.assign(
+			new Error(
+				action === 'logout'
+					? '请提供要退出登录的站点名称或链接（如 fetchy logout bilibili）。'
+					: '请提供要在内置浏览器打开的 HTTPS 链接。',
+			),
+			{code: 'invalid_arguments'},
+		);
+	}
+	const desktop = await import('./desktop.mjs');
+	const result = await desktop[action](target);
+	if (isHumanOutput(values.json)) {
+		if (action === 'logout') {
+			console.log(`✓ 已清除 ${result.site} (${result.origin}) 的 Fetchy 登录会话`);
+		} else {
+			console.log(`✓ 已在 Fetchy 内置浏览器打开: ${target}`);
+		}
+	} else {
+		console.log(JSON.stringify(result, null, 2));
+	}
+}
+
+async function dispatchSubcommand(action, subArgs, fullArgs) {
+	if (action === 'help') {
+		const topic = subArgs.find((a) => !a.startsWith('-'));
+		if (!topic) {
+			console.log(HELP);
+		} else if (topic === 'all') {
+			console.log(HELP_ALL);
+		} else if (SUBCOMMANDS.has(topic) && topic !== 'help') {
+			await dispatchSubcommand(topic, ['--help'], [topic, '--help']);
+		} else {
+			console.log(HELP_ALL);
+		}
+		return;
+	}
+	if (action === 'doctor') {
+		globalThis.__FETCHY_DOCTOR_NO_AUTORUN__ = true;
+		await (await import('../scripts/doctor.mjs')).runDoctorCli(subArgs);
+		return;
+	}
+	if (action === 'auth') return runAuthCommand(subArgs);
+	if (action === 'accounts') return runAccountsCommand(subArgs);
+	if (action === 'login') return runLoginCommand(subArgs);
+	if (['logout', 'browse'].includes(action)) return runDesktopAction(action, subArgs);
+	if (['get', 'info', 'batch'].includes(action))
+		return (await import('./get.mjs')).runGetCommand(action, subArgs);
+	if (action === 'library') return (await import('./library.mjs')).runLibraryCommand(subArgs);
+	if (['list', 'search', 'retry', 'folders', 'sync'].includes(action))
+		return (await import('./library.mjs')).runShortCommand(action, subArgs);
+	if (['resolve', 'download'].includes(action)) return legacy(fullArgs);
 }
 
 const looksLikeLink = (value) => /https?:\/\/|^[\w-]+(?:\.[\w-]+)+\//i.test(value ?? '');
@@ -277,36 +500,34 @@ const rawArgs = process.argv.slice(2);
 const jsonFlag = rawArgs.includes('--json');
 
 try {
-	const [action, ...args] = rawArgs;
-	const print = (value) => console.log(JSON.stringify(value, null, 2));
-	if (!action || ['-h', '--help'].includes(action) || (action === 'help' && !args.length))
+	if (!rawArgs.length) {
 		console.log(HELP);
-	else if (['-v', '-V', '--version'].includes(action)) await printVersion();
-	else if (action === 'help') console.log(HELP_ALL);
-	else if (action === 'doctor') {
-		globalThis.__FETCHY_DOCTOR_NO_AUTORUN__ = true;
-		await (await import('../scripts/doctor.mjs')).runDoctor({json: args.includes('--json')});
-	} else if (action === 'auth') await runAuthCommand(args);
-	else if (action === 'accounts') await runAccountsCommand(args);
-	else if (action === 'login') await runLoginCommand(args);
-	else if (['get', 'info', 'batch'].includes(action))
-		await (await import('./get.mjs')).runGetCommand(action, args);
-	else if (action === 'library') await (await import('./library.mjs')).runLibraryCommand(args);
-	else if (['list', 'search', 'retry', 'folders', 'sync'].includes(action))
-		await (await import('./library.mjs')).runShortCommand(action, args);
-	else if (['logout', 'browse'].includes(action)) {
-		if (args.length !== 1)
-			throw Object.assign(new Error('请提供一个站点名称或链接。'), {code: 'invalid_arguments'});
-		const desktop = await import('./desktop.mjs');
-		print(await desktop[action](args[0]));
-	} else if (['resolve', 'download'].includes(action)) await legacy();
-	else if (action.startsWith('-')) {
-		if (args.includes('resolve') || args.includes('download')) await legacy();
-		else await (await import('./get.mjs')).runGetCommand('get', [action, ...args]);
-	} else if (looksLikeLink(action) || args.some((a) => /https?:\/\//i.test(a)))
-		await (await import('./get.mjs')).runGetCommand('get', [action, ...args]);
-	else throw Object.assign(new Error(HELP), {code: 'invalid_arguments'});
+	} else {
+		const firstPos = findFirstPositional(rawArgs);
+		if (!firstPos) {
+			if (rawArgs.some((a) => a === '-h' || a === '--help')) {
+				console.log(HELP);
+			} else if (rawArgs.some((a) => a === '-v' || a === '-V' || a === '--version')) {
+				await printVersion();
+			} else {
+				await (await import('./get.mjs')).runGetCommand('get', rawArgs);
+			}
+		} else if (SUBCOMMANDS.has(firstPos.token)) {
+			const subArgs = [...rawArgs.slice(0, firstPos.index), ...rawArgs.slice(firstPos.index + 1)];
+			await dispatchSubcommand(firstPos.token, subArgs, rawArgs);
+		} else if (
+			looksLikeLink(firstPos.token) ||
+			rawArgs.slice(firstPos.index + 1).some((a) => !a.startsWith('-') && looksLikeLink(a))
+		) {
+			await (await import('./get.mjs')).runGetCommand('get', rawArgs);
+		} else {
+			throw Object.assign(
+				new Error(`未知命令 "${firstPos.token}"。请运行 fetchy --help 查看可用命令。`),
+				{code: 'invalid_arguments'},
+			);
+		}
+	}
 } catch (error) {
-	printError(error, {json: jsonFlag});
+	printError(error, {json: jsonFlag, context: extractErrorContext(rawArgs)});
 	process.exitCode = 1;
 }

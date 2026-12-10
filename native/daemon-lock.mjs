@@ -1,6 +1,13 @@
 import {mkdir, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import path from 'node:path';
 import {runProcess} from '../src/process.mjs';
+
+let defaultVersion = '0.4.0';
+try {
+	const pkg = createRequire(import.meta.url)('../package.json');
+	if (typeof pkg?.version === 'string' && pkg.version) defaultVersion = pkg.version;
+} catch {}
 
 export async function processIdentity(pid) {
 	try {
@@ -66,9 +73,20 @@ async function stale(lock, daemonPath) {
 	return !` ${current.command} `.includes(` ${daemonPath} `);
 }
 
-export async function acquireDaemonLock(directory, daemonPath) {
+export async function acquireDaemonLock(directory, daemonPath, metadata = {}) {
 	const identity = await processIdentity(process.pid);
-	const owner = JSON.stringify({pid: process.pid, identity});
+	const version =
+		typeof metadata?.version === 'string' && metadata.version ? metadata.version : defaultVersion;
+	const scriptPath =
+		typeof metadata?.scriptPath === 'string' && metadata.scriptPath
+			? metadata.scriptPath
+			: daemonPath;
+	const owner = JSON.stringify({
+		pid: process.pid,
+		identity,
+		version,
+		...(typeof scriptPath === 'string' && scriptPath ? {scriptPath} : {}),
+	});
 	for (let attempt = 0; attempt < 10; attempt++) {
 		let info;
 		try {

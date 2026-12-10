@@ -1,18 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {spawn} from 'node:child_process';
+import {EventEmitter} from 'node:events';
+import {chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
-import {runProcess} from '../src/process.mjs';
+import {startServer} from '../native/server.mjs';
 import {extractCliUrl, getOne} from '../bin/get.mjs';
 import {
+	createProgress,
 	errorHint,
 	formatAccountsReport,
 	formatGetResult,
 	formatImportResult,
 	formatInfoResult,
 	formatLibraryList,
+	printError,
 } from '../bin/format.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,14 +36,44 @@ async function cliEnv(t) {
 	};
 }
 
+function runCli(args, {env = process.env, cwd = REPO_ROOT, script = CLI} = {}) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, [script, ...args], {
+			cwd,
+			env,
+			stdio: ['ignore', 'pipe', 'pipe'],
+		});
+		const stdout = [];
+		const stderr = [];
+		const timer = setTimeout(() => {
+			child.kill('SIGKILL');
+			reject(new Error('CLI timed out'));
+		}, 15_000);
+		child.stdout.on('data', (chunk) => stdout.push(chunk));
+		child.stderr.on('data', (chunk) => stderr.push(chunk));
+		child.on('error', (err) => {
+			clearTimeout(timer);
+			reject(err);
+		});
+		child.on('close', (code) => {
+			clearTimeout(timer);
+			resolve({
+				code,
+				stdout: Buffer.concat(stdout).toString('utf8'),
+				stderr: Buffer.concat(stderr).toString('utf8'),
+			});
+		});
+	});
+}
+
 test('CLI --version reports package version and doctor --json returns structured checks', async (t) => {
 	const {env} = await cliEnv(t);
 	const pkg = JSON.parse(await readFile(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-	const ver = await runProcess(process.execPath, [CLI, '--version'], {env});
+	const ver = await runCli(['--version'], {env});
 	assert.equal(ver.code, 0);
 	assert.equal(ver.stdout.trim(), `fetchy ${pkg.version}`);
 
-	const doc = await runProcess(process.execPath, [CLI, 'doctor', '--json'], {env});
+	const doc = await runCli(['doctor', '--json'], {env});
 	const parsed = JSON.parse(doc.stdout);
 	assert.equal(typeof parsed.ok, 'boolean');
 	assert.ok(Array.isArray(parsed.checks));
@@ -49,44 +83,41 @@ test('CLI --version reports package version and doctor --json returns structured
 
 test('CLI auth use / status and accounts preserve JSON contracts', async (t) => {
 	const {env} = await cliEnv(t);
-	const setRes = await runProcess(process.execPath, [CLI, 'auth', 'use', 'ego:Profile 2'], {env});
+	const setRes = await runCli(['auth', 'use', 'ego:Profile 2'], {env});
 	assert.equal(setRes.code, 0);
 	const setBody = JSON.parse(setRes.stdout);
 	assert.equal(setBody.mode, 'browser');
 	assert.equal(setBody.browser, 'ego:Profile 2');
 
-	const statusRes = await runProcess(process.execPath, [CLI, 'auth', 'status'], {env});
+	const statusRes = await runCli(['auth', 'status'], {env});
 	assert.equal(statusRes.code, 0);
 	const statusBody = JSON.parse(statusRes.stdout);
 	assert.equal(statusBody.cookieSource.browser, 'ego:Profile 2');
 	assert.ok(Array.isArray(statusBody.accounts));
 
 	// Desktop app expects `fetchy accounts` to output a bare JSON array when piped
-	const accountsRes = await runProcess(process.execPath, [CLI, 'accounts'], {env});
+	const accountsRes = await runCli(['accounts'], {env});
 	assert.equal(accountsRes.code, 0);
 	const accountsBody = JSON.parse(accountsRes.stdout);
 	assert.ok(Array.isArray(accountsBody));
 	assert.ok(accountsBody.some((row) => row.site === 'bilibili'));
 
-	const resetRes = await runProcess(process.execPath, [CLI, 'auth', 'use', 'desktop'], {env});
+	const resetRes = await runCli(['auth', 'use', 'desktop'], {env});
 	assert.equal(resetRes.code, 0);
 	assert.equal(JSON.parse(resetRes.stdout).mode, 'desktop');
 });
 
 test('CLI routes flags before URL to get command instead of legacy resolve/download', async (t) => {
 	const {env} = await cliEnv(t);
-	const res = await runProcess(
-		process.execPath,
-		[CLI, '-o', '/tmp/ignored', '--no-cookies', 'http://user:pw@example.com/v'],
-		{env},
-	);
+	const res = await runCli(['-o', '/tmp/ignored', '--no-cookies', 'http://user:pw@example.com/v'], {
+		env,
+	});
 	assert.equal(res.code, 1);
 	const err = JSON.parse(res.stderr);
 	assert.equal(err.error.code, 'invalid_url');
 
-	const conflict = await runProcess(
-		process.execPath,
-		[CLI, '-b', 'ego', '--no-cookies', 'https://www.youtube.com/watch?v=jNQXAC9IVRw'],
+	const conflict = await runCli(
+		['-b', 'ego', '--no-cookies', 'https://www.youtube.com/watch?v=jNQXAC9IVRw'],
 		{env},
 	);
 	assert.equal(conflict.code, 1);
@@ -297,10 +328,8 @@ test('getOne propagates identity_mismatch from extract-media without falling bac
 
 test('legacy resolve/download reject conflicting --no-cookies and --cookies-file flags', async (t) => {
 	const {env} = await cliEnv(t);
-	const res = await runProcess(
-		process.execPath,
+	const res = await runCli(
 		[
-			CLI,
 			'resolve',
 			'--no-cookies',
 			'--cookies-file',
@@ -311,4 +340,340 @@ test('legacy resolve/download reject conflicting --no-cookies and --cookies-file
 	);
 	assert.equal(res.code, 1);
 	assert.equal(JSON.parse(res.stderr).error.code, 'invalid_arguments');
+});
+
+test('extractCliUrl unescapes zsh query delimiters and normalizes scheme-less links', () => {
+	assert.equal(
+		extractCliUrl('https://www.bilibili.com/video/BV1xx411c7mD/?p=2\\&t=10'),
+		'https://www.bilibili.com/video/BV1xx411c7mD/?p=2&t=10',
+	);
+	assert.equal(
+		extractCliUrl(
+			'https://www.xiaohongshu.com/explore/66112233445566778899aabb\\?xsec_token=tok_1\\&xsec_source=pc_feed',
+		),
+		'https://www.xiaohongshu.com/explore/66112233445566778899aabb?xsec_token=tok_1&xsec_source=pc_feed',
+	);
+	assert.equal(
+		extractCliUrl('bilibili.com/video/BV1xx411c7mD'),
+		'https://bilibili.com/video/BV1xx411c7mD',
+	);
+	assert.equal(extractCliUrl('b23.tv/BV1xx411c7mD'), 'https://b23.tv/BV1xx411c7mD');
+	assert.equal(extractCliUrl('b23.tv/abcDEF123复制此链接'), 'https://b23.tv/abcDEF123');
+	assert.equal(
+		extractCliUrl('http://www.xhslink.com/o/test123'),
+		'https://www.xhslink.com/o/test123',
+	);
+	assert.equal(extractCliUrl('http://bili2233.cn/abc123'), 'https://bili2233.cn/abc123');
+});
+
+test('getOne does not mask MSE platform errors or --max-height no_formats with desktop session/post fallbacks', async (t) => {
+	const {dir} = await cliEnv(t);
+	const fakeYtDlp = path.join(dir, 'yt-dlp');
+
+	// 1. Signed-in Bilibili livestream/unavailable error must NOT invoke downloadWithSession or captureWithSession
+	await writeFile(
+		fakeYtDlp,
+		'#!/bin/sh\necho "ERROR: [BiliBili] BV1xx411c7mD: 当前版本不下载直播" >&2\nexit 1\n',
+		{mode: 0o755},
+	);
+	await assert.rejects(
+		getOne('get', 'https://www.bilibili.com/video/BV1xx411c7mD', {
+			root: path.join(dir, 'lib1'),
+			engine: 'yt-dlp',
+			ytDlpPath: fakeYtDlp,
+			_withSiteCookies: async (_input, run) => run(undefined),
+			_hasSession: async () => true,
+		}),
+		(err) =>
+			err.code === 'unavailable' &&
+			!err.message.includes('同源 MP4') &&
+			!err.message.includes('未找到可归档的正文'),
+	);
+
+	// 2. --max-height no_formats on a post-capable site (X) must rethrow no_formats instead of archiving tweet text
+	await writeFile(
+		fakeYtDlp,
+		'#!/bin/sh\necho "ERROR: [twitter] 1234567890: Requested format is not available." >&2\nexit 1\n',
+		{mode: 0o755},
+	);
+	await assert.rejects(
+		getOne('get', 'https://x.com/example/status/1234567890', {
+			root: path.join(dir, 'lib2'),
+			ytDlpPath: fakeYtDlp,
+			maxHeight: 144,
+			_withSiteCookies: async (_input, run) => run(undefined),
+			_hasSession: async () => true,
+		}),
+		{code: 'no_formats', message: '没有符合要求的视频格式。'},
+	);
+});
+
+test('CLI handles leading flags (--json list/auth, -o download), supports --help/-h on all subcommands, and prints concise unknown-command errors', async (t) => {
+	const {env} = await cliEnv(t);
+
+	const jsonList = await runCli(['--json', 'list'], {env});
+	assert.equal(jsonList.code, 0, jsonList.stderr);
+	assert.deepEqual(JSON.parse(jsonList.stdout), []);
+
+	const jsonAuth = await runCli(['--json', 'auth'], {env});
+	assert.equal(jsonAuth.code, 0, jsonAuth.stderr);
+	assert.ok(Array.isArray(JSON.parse(jsonAuth.stdout).accounts));
+
+	// `-o download` consumes `download` as output directory rather than routing to legacy()
+	const outDownload = await runCli(
+		['-o', 'download', '--no-cookies', 'http://user:pw@example.com/video'],
+		{env},
+	);
+	assert.equal(outDownload.code, 1);
+	assert.equal(JSON.parse(outDownload.stderr).error.code, 'invalid_url');
+
+	// Concise unknown-subcommand error instead of 30-line HELP wall
+	const unknown = await runCli(['unknownsubcmd'], {env});
+	assert.equal(unknown.code, 1);
+	const unknownErr = JSON.parse(unknown.stderr).error;
+	assert.equal(unknownErr.code, 'invalid_arguments');
+	assert.ok(!unknownErr.message.includes('\n'));
+	assert.match(unknownErr.message, /unknownsubcmd/);
+
+	// Every subcommand supports --help and -h cleanly
+	const subcommands = [
+		'get',
+		'info',
+		'batch',
+		'auth',
+		'accounts',
+		'login',
+		'logout',
+		'browse',
+		'doctor',
+		'list',
+		'search',
+		'retry',
+		'folders',
+		'sync',
+		'library',
+	];
+	for (const sub of subcommands) {
+		for (const flag of ['--help', '-h']) {
+			const helpRes = await runCli([sub, flag], {env});
+			assert.equal(helpRes.code, 0, `${sub} ${flag} failed: ${helpRes.stderr}`);
+			assert.match(helpRes.stdout, /用法:/);
+		}
+	}
+});
+
+test('library import --select filters cleanly and retry forwards -b/--from-browser', async (t) => {
+	const {dir, env} = await cliEnv(t);
+	const manifestPath = path.join(dir, 'manifest.json');
+	await writeFile(
+		manifestPath,
+		JSON.stringify({
+			version: 1,
+			items: [
+				{
+					platform: 'x',
+					id: '101',
+					sourceUrl: 'https://x.com/u/status/101',
+					title: 'First Post',
+					body: 'Body 101',
+					bodyComplete: true,
+					attachments: [],
+				},
+				{
+					platform: 'x',
+					id: '202',
+					sourceUrl: 'https://x.com/u/status/202',
+					title: 'Second Post',
+					body: 'Body 202',
+					bodyComplete: true,
+					attachments: [],
+				},
+			],
+		}),
+	);
+
+	const imp = await runCli(['library', 'import', manifestPath, '--select', 'x:202', '--json'], {
+		env,
+	});
+	assert.equal(imp.code, 0, imp.stderr);
+	const task = JSON.parse(imp.stdout);
+	assert.equal(task.status, 'completed');
+	assert.equal(task.items.length, 1);
+	assert.equal(task.items[0].key, 'x:202');
+
+	// Verify `fetchy retry -b invalidbrowser` validates `-b`, and `fetchy retry -b ego --json` forwards cleanly
+	const badRetry = await runCli(['retry', '-b', 'notabrowser'], {env});
+	assert.equal(badRetry.code, 1);
+	assert.equal(JSON.parse(badRetry.stderr).error.code, 'invalid_options');
+
+	const noTaskRetry = await runCli(['retry', '-b', 'ego', '--json'], {env});
+	assert.equal(noTaskRetry.code, 1);
+	assert.equal(JSON.parse(noTaskRetry.stderr).error.code, 'not_found');
+});
+
+test('format.mjs renders byte/percent progress, auth/saving stages, portrait resolution, safe error codes, and -b Douyin/Xiaohongshu hints', async (t) => {
+	const {env} = await cliEnv(t);
+	const chunks = [];
+	const mockStream = {
+		isTTY: true,
+		write(str) {
+			chunks.push(str);
+		},
+	};
+	const progress = createProgress({json: false, stream: mockStream});
+	progress.update({stage: 'auth', label: 'B站', sourceLabel: 'Ego Lite'});
+	progress.update({stage: 'downloading'});
+	progress.update({downloadedBytes: 5 * 1024 * 1024, totalBytes: 20 * 1024 * 1024});
+	progress.update({stage: 'saving'});
+	progress.clear();
+	const joined = chunks.join('\n');
+	assert.match(joined, /Ego Lite.*B站/);
+	assert.match(joined, /25% \(5\.0 MB \/ 20\.0 MB\)/);
+	assert.match(joined, /正在写入资料库/);
+
+	// Portrait 1080x1920 -> 1080p instead of 1920p, plus HLS audio detection
+	const portraitInfo = formatInfoResult({
+		platform: 'douyin',
+		id: '7123',
+		title: '竖屏作品',
+		durationSeconds: 30,
+		formats: [
+			{width: 1080, height: 1920, hasVideo: true, protocol: 'm3u8_native'},
+			{width: 720, height: 1280, hasVideo: true, hasAudio: true},
+		],
+	});
+	assert.match(portraitInfo, /1080p, 720p/);
+	assert.doesNotMatch(portraitInfo, /1920p/);
+	assert.match(portraitInfo, /竖屏/);
+	assert.match(portraitInfo, /含音轨/);
+
+	// Accurate non-circular errorHint when -b is used on Douyin / Xiaohongshu
+	const dyHint = errorHint('session_required', {fromBrowser: 'ego', platform: 'douyin'});
+	assert.match(dyHint, /fetchy auth import douyin --from ego/);
+	assert.doesNotMatch(dyHint, /或单次加 -b/);
+	const xhsHint = errorHint('auth_required', {
+		fromBrowser: 'chrome',
+		input: 'https://www.xiaohongshu.com/explore/66112233445566778899aabb',
+	});
+	assert.match(xhsHint, /fetchy auth import xiaohongshu --from chrome/);
+
+	// ENOENT must not leak raw filesystem paths, and internal TypeError must not masquerade as invalid_arguments
+	const missingInput = await runCli(['get', '-i', '/nonexistent/secret-folder/urls.txt'], {env});
+	assert.equal(missingInput.code, 1);
+	const fileErr = JSON.parse(missingInput.stderr).error;
+	assert.equal(fileErr.code, 'file_not_found');
+	assert.doesNotMatch(fileErr.message, /secret-folder|ENOENT/);
+
+	const capturedErrors = [];
+	const origConsoleError = console.error;
+	console.error = (msg) => capturedErrors.push(msg);
+	try {
+		printError(new TypeError('cannot read properties of undefined'), {json: true});
+	} finally {
+		console.error = origConsoleError;
+	}
+	const internalParsed = JSON.parse(capturedErrors[0]).error;
+	assert.equal(internalParsed.code, 'internal_error');
+	assert.doesNotMatch(internalParsed.message, /--help/);
+});
+
+test('doctor checks bundled/app-managed runtime bins, detects stale runtime.json nodePath and stale running daemon, and omits npm hints outside checkout', async (t) => {
+	const baseDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fy-doc-')));
+	t.after(() => rm(baseDir, {recursive: true, force: true}));
+
+	// Isolated installed copy without `.venv` so yt-dlp is genuinely missing on `/usr/bin:/bin`
+	const installedRoot = path.join(baseDir, 'installed');
+	for (const rel of [
+		'scripts/doctor.mjs',
+		'src/dependencies.mjs',
+		'src/process.mjs',
+		'native/install-paths.mjs',
+	]) {
+		const dst = path.join(installedRoot, rel);
+		await mkdir(path.dirname(dst), {recursive: true});
+		await copyFile(path.join(REPO_ROOT, rel), dst);
+	}
+	await writeFile(
+		path.join(installedRoot, 'package.json'),
+		JSON.stringify({type: 'module', version: '0.4.0'}),
+	);
+
+	const dataDir = path.join(baseDir, 'data');
+	const outsideCwd = path.join(baseDir, 'outside');
+	const fakeApp = path.join(baseDir, 'Fetchy.app');
+	const appMacOS = path.join(fakeApp, 'Contents', 'MacOS');
+	const bundledBin = path.join(fakeApp, 'Contents', 'Resources', 'bin');
+	const managedBin = path.join(dataDir, 'runtime', 'bin');
+	await mkdir(outsideCwd, {recursive: true});
+	await mkdir(appMacOS, {recursive: true});
+	await mkdir(bundledBin, {recursive: true});
+	await mkdir(managedBin, {recursive: true});
+
+	await writeFile(path.join(appMacOS, 'Fetchy'), '#!/bin/sh\nexit 0\n', {mode: 0o755});
+	// Put ffmpeg in bundled runtime and ffprobe in app-managed runtime, while leaving yt-dlp missing!
+	await writeFile(
+		path.join(bundledBin, 'ffmpeg'),
+		'#!/bin/sh\necho "ffmpeg version 7.1-bundled"\n',
+		{mode: 0o755},
+	);
+	await writeFile(
+		path.join(managedBin, 'ffprobe'),
+		'#!/bin/sh\necho "ffprobe version 7.1-managed"\n',
+		{mode: 0o755},
+	);
+
+	// Write a stale runtime.json pointing to a missing nodePath
+	await writeFile(
+		path.join(dataDir, 'runtime.json'),
+		JSON.stringify({nodePath: path.join(baseDir, 'deleted-cellar', 'bin', 'node')}),
+	);
+
+	// Start a mock daemon socket reporting an outdated version v0.0.1
+	const controller = Object.assign(new EventEmitter(), {
+		snapshot: () => ({}),
+		request: async (method) => {
+			if (method === 'status') {
+				return {version: '0.0.1', pid: process.pid, activeTasks: 0};
+			}
+			throw new Error('unexpected');
+		},
+	});
+	const server = await startServer(controller, path.join(dataDir, 'bridge.sock'));
+	t.after(() => server.close());
+
+	const isolatedEnv = {
+		...process.env,
+		PATH: '/usr/bin:/bin',
+		FETCHY_DATA_DIR: dataDir,
+		FETCHY_DESKTOP_APP: fakeApp,
+	};
+
+	const res = await runCli(['--json'], {
+		script: path.join(installedRoot, 'scripts', 'doctor.mjs'),
+		cwd: outsideCwd,
+		env: isolatedEnv,
+	});
+	// Required yt-dlp is missing so exit code is 1
+	assert.equal(res.code, 1);
+	const report = JSON.parse(res.stdout);
+	const byName = new Map(report.checks.map((c) => [c.name, c]));
+
+	// Bundled ffmpeg and app-managed ffprobe were discovered even with minimal PATH!
+	if (process.platform === 'darwin') {
+		assert.equal(byName.get('FFmpeg')?.ok, true);
+		assert.match(byName.get('FFmpeg')?.detail ?? '', /bundled/);
+	}
+	assert.equal(byName.get('ffprobe')?.ok, true);
+	assert.match(byName.get('ffprobe')?.detail ?? '', /app runtime/);
+
+	// Outside checkout, missing yt-dlp hint must NOT tell user to run `npm run deps:install`
+	assert.equal(byName.get('yt-dlp')?.ok, false);
+	assert.doesNotMatch(byName.get('yt-dlp')?.hint ?? '', /npm run deps:install/);
+
+	// Stale runtime.json nodePath and stale running daemon version are both detected
+	const runtimeCheck = byName.get('Runtime');
+	assert.equal(runtimeCheck?.ok, false);
+	assert.match(runtimeCheck?.error ?? '', /stale runtime\.json nodePath/);
+	assert.match(runtimeCheck?.error ?? '', /stale running daemon v0\.0\.1/);
+	await chmod(path.join(appMacOS, 'Fetchy'), 0o755);
 });

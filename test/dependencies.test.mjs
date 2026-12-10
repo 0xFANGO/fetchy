@@ -72,6 +72,19 @@ test('Windows lookup uses .venv Scripts and .exe candidates on semicolon-separat
 	assert.equal(ytDlpCommand(options), installed);
 });
 
+test('packaged macOS .app bundle resolves bundled Contents/Resources/bin/yt-dlp ahead of PATH', async (t) => {
+	const root = await sandbox(t);
+	const appDir = path.join(root, 'Fetchy.app', 'Contents', 'Resources', 'app');
+	await mkdir(appDir, {recursive: true});
+	await writeFile(path.join(root, 'Fetchy.app', 'Contents', 'Info.plist'), '<plist/>');
+	const bundled = await command(
+		path.join(root, 'Fetchy.app', 'Contents', 'Resources', 'bin', 'yt-dlp'),
+	);
+	const pathDir = path.join(root, 'path-tools');
+	await command(path.join(pathDir, 'yt-dlp'));
+	assert.equal(ytDlpCommand({root: appDir, envPath: pathDir, platform: 'darwin'}), bundled);
+});
+
 test('missing yt-dlp retains the command name for the normal dependency error path', async (t) => {
 	const root = await sandbox(t);
 	assert.equal(findExecutable('yt-dlp', {envPath: root, platform: 'linux'}), null);

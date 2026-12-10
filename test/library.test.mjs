@@ -511,3 +511,60 @@ test('task entries carry the title and link of entries that never saved', async 
 	assert.equal(gone.platform, 'x');
 	assert.equal(gone.filepath, null);
 });
+
+test('saveItem forwards tool paths and maxHeight, stash uses ffprobePath, and selection accepts Set or Array', async (t) => {
+	const opts = await setup(t);
+	const dir = path.dirname(opts.root);
+	const probeTrace = path.join(dir, 'ffprobe-trace.txt');
+	const fakeProbe = path.join(dir, 'custom-ffprobe.mjs');
+	await writeFile(
+		fakeProbe,
+		[
+			'#!/usr/bin/env node',
+			`import {appendFileSync} from 'node:fs';`,
+			`appendFileSync(${JSON.stringify(probeTrace)}, process.argv.slice(2).join(' ') + '\\n');`,
+			`console.log(JSON.stringify({streams: [{codec_type: 'video', width: 16, height: 16}], format: {duration: '1.2'}}));`,
+		].join('\n'),
+		{mode: 0o755},
+	);
+
+	let forwardedOpts = null;
+	const mp4Bytes = await shortVideo(opts);
+	const customDownload = async (_url, downloadOpts) => {
+		forwardedOpts = downloadOpts;
+		const out = path.join(downloadOpts.outputDir, 'downloaded.mp4');
+		await writeFile(out, mp4Bytes);
+		return {
+			platform: 'x',
+			id: '901',
+			title: 'Forwarded video title',
+			filepath: out,
+			bytes: mp4Bytes.length,
+			validation: {video: true, durationSeconds: 0.5},
+		};
+	};
+
+	const result = await importLibrary(
+		manifest([
+			post('901', {kind: 'video', body: '', bodyComplete: false}),
+			post('902', {kind: 'video', body: '', bodyComplete: false}),
+		]),
+		{
+			...opts,
+			selected: new Set(['x:901']),
+			ytDlpPath: '/custom/bin/yt-dlp',
+			ffmpegLocation: '/custom/bin/ffmpeg',
+			ffprobePath: fakeProbe,
+			maxHeight: 720,
+			downloadVideo: customDownload,
+		},
+	);
+	assert.equal(result.counts.added, 1);
+	assert.ok(forwardedOpts);
+	assert.equal(forwardedOpts.ytDlpPath, '/custom/bin/yt-dlp');
+	assert.equal(forwardedOpts.ffmpegLocation, '/custom/bin/ffmpeg');
+	assert.equal(forwardedOpts.ffprobePath, fakeProbe);
+	assert.equal(forwardedOpts.maxHeight, 720);
+	const traceContent = await readFile(probeTrace, 'utf8');
+	assert.ok(traceContent.includes('.incoming-'), 'stash must invoke custom options.ffprobePath');
+});

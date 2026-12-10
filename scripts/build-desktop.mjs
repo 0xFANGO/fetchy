@@ -1,5 +1,22 @@
-import {cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {
+	chmod,
+	cp,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	rename,
+	rm,
+	stat,
+	writeFile,
+} from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import {Readable} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
+import {createWriteStream} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {findExecutable, ytDlpCommand} from '../src/dependencies.mjs';
 import {
@@ -31,6 +48,163 @@ const resources = path.join(contents, 'Resources'),
 async function tool(name, args) {
 	const result = await runProcess(name, args, {timeoutMs: 240000});
 	if (result.code !== 0) throw new Error(result.stderr || name + ' failed');
+}
+
+const PINNED_ARM64_RUNTIME = [
+	{
+		name: 'node',
+		cacheFile: 'node-v22.24.0-darwin-arm64.tar.gz',
+		url: 'https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz',
+		sha256: '3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b',
+		binarySha256: '4f84c06153e97c218e58201e9730761b0b7490aabc7eb176b3c358eca045ea92',
+		kind: 'tar.gz',
+		member: 'node-v22.24.0-darwin-arm64/bin/node',
+	},
+	{
+		name: 'yt-dlp',
+		cacheFile: 'yt-dlp_macos-2026.12.06',
+		url: 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos',
+		sha256: '4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417',
+		kind: 'raw',
+	},
+	{
+		name: 'ffmpeg',
+		cacheFile: 'ffmpeg-darwin-arm64-b6.1.1.gz',
+		url: 'https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz',
+		sha256: '8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa',
+		binarySha256: 'a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584',
+		kind: 'gz',
+	},
+	{
+		name: 'ffprobe',
+		cacheFile: 'ffprobe-darwin-arm64-b6.1.1.gz',
+		url: 'https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64.gz',
+		sha256: 'd986a8ec7b030899fe66a8a288ed809a3543338705a3ce178cfb85869c5d80be',
+		binarySha256: 'bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64',
+		kind: 'gz',
+	},
+];
+
+function argValue(flag) {
+	const index = process.argv.indexOf(flag);
+	if (index < 0) return null;
+	const next = process.argv[index + 1];
+	if (!next || next.startsWith('--')) throw new Error(`Missing value for ${flag}`);
+	return next;
+}
+
+async function sha256File(filePath) {
+	const hash = createHash('sha256');
+	for await (const chunk of createReadStream(filePath)) {
+		hash.update(chunk);
+	}
+	return hash.digest('hex');
+}
+
+async function downloadVerified(url, expectedSha256, destination) {
+	const existingOk = await stat(destination).then(
+		async (info) => info.size > 0 && (await sha256File(destination)) === expectedSha256,
+		() => false,
+	);
+	if (existingOk) return;
+
+	let lastError;
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		const tempFile = `${destination}.tmp-${process.pid}-${attempt}`;
+		try {
+			const response = await fetch(url, {redirect: 'follow'});
+			if (!response.ok || !response.body) {
+				throw new Error(`HTTP ${response.status} fetching ${url}`);
+			}
+			await pipeline(Readable.fromWeb(response.body), createWriteStream(tempFile));
+			const digest = await sha256File(tempFile);
+			if (digest !== expectedSha256) {
+				throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${digest}`);
+			}
+			await rename(tempFile, destination);
+			return;
+		} catch (error) {
+			lastError = error;
+			await rm(tempFile, {force: true});
+			if (attempt < 3) {
+				await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+			}
+		}
+	}
+	throw lastError;
+}
+
+async function stageBundledRuntime(targetBinDir, explicitRuntimeDir) {
+	await mkdir(targetBinDir, {recursive: true});
+	if (explicitRuntimeDir) {
+		const resolvedDir = path.resolve(explicitRuntimeDir);
+		for (const item of PINNED_ARM64_RUNTIME) {
+			const candidates =
+				item.name === 'yt-dlp'
+					? [path.join(resolvedDir, 'yt-dlp'), path.join(resolvedDir, 'yt-dlp_macos')]
+					: [path.join(resolvedDir, item.name)];
+			let sourcePath = null;
+			for (const candidate of candidates) {
+				const ok = await stat(candidate).then(
+					(info) => info.isFile() && info.size > 0,
+					() => false,
+				);
+				if (ok) {
+					sourcePath = candidate;
+					break;
+				}
+			}
+			if (!sourcePath) {
+				throw new Error(`Missing required bundled runtime binary '${item.name}' in ${resolvedDir}`);
+			}
+			const expectedBinSha = item.binarySha256 ?? item.sha256;
+			const actualBinSha = await sha256File(sourcePath);
+			if (actualBinSha !== expectedBinSha) {
+				throw new Error(
+					`SHA-256 mismatch for ${item.name} in ${resolvedDir}: expected ${expectedBinSha}, got ${actualBinSha}`,
+				);
+			}
+			await cp(sourcePath, path.join(targetBinDir, item.name));
+		}
+	} else {
+		if (process.arch !== 'arm64') {
+			throw new Error('--bundle-runtime automatic download targets Apple Silicon (arm64).');
+		}
+		const cacheDir = path.join(root, '.local/runtime-cache');
+		await mkdir(cacheDir, {recursive: true});
+		const extractScratch = await mkdtemp(path.join(staging, 'runtime-extract-'));
+		for (const item of PINNED_ARM64_RUNTIME) {
+			const cachedArchive = path.join(cacheDir, item.cacheFile);
+			await downloadVerified(item.url, item.sha256, cachedArchive);
+			const destination = path.join(targetBinDir, item.name);
+			if (item.kind === 'raw') {
+				await cp(cachedArchive, destination);
+			} else if (item.kind === 'gz') {
+				const gzStage = path.join(extractScratch, `${item.name}.gz`);
+				const unpacked = path.join(extractScratch, item.name);
+				await cp(cachedArchive, gzStage);
+				await tool('/usr/bin/gunzip', ['-f', gzStage]);
+				const actual = await sha256File(unpacked);
+				if (actual !== item.binarySha256) {
+					throw new Error(`Uncompressed SHA-256 mismatch for ${item.name}`);
+				}
+				await rename(unpacked, destination);
+			} else if (item.kind === 'tar.gz') {
+				await tool('/usr/bin/tar', ['-xzf', cachedArchive, '-C', extractScratch, item.member]);
+				await rename(path.join(extractScratch, item.member), destination);
+			}
+		}
+		await rm(extractScratch, {recursive: true, force: true});
+	}
+
+	for (const item of PINNED_ARM64_RUNTIME) {
+		const binPath = path.join(targetBinDir, item.name);
+		await chmod(binPath, 0o755);
+		if (process.arch === 'arm64') {
+			await tool('/usr/bin/lipo', [binPath, '-verify_arch', 'arm64']);
+		}
+		await tool('/usr/bin/codesign', ['--force', '--sign', '-', binPath]);
+	}
 }
 try {
 	await mkdir(path.dirname(binary), {recursive: true});
@@ -212,7 +386,15 @@ try {
 		`(${installBrowserCompat.toString()})();\n`,
 	);
 	await cp(path.join(root, 'package.json'), path.join(app, 'package.json'));
-	const portable = process.argv.includes('--portable');
+	for (const executableScript of ['bin/fetchy.mjs', 'native/daemon.mjs', 'native/install.mjs']) {
+		await chmod(path.join(app, executableScript), 0o755);
+	}
+	const bundleRuntime = process.argv.includes('--bundle-runtime');
+	const runtimeDir = argValue('--runtime-dir') || process.env.FETCHY_BUNDLE_RUNTIME_DIR || null;
+	if (bundleRuntime) {
+		await stageBundledRuntime(path.join(resources, 'bin'), runtimeDir);
+	}
+	const portable = process.argv.includes('--portable') || bundleRuntime;
 	const binaries = portable
 		? []
 		: [
@@ -223,6 +405,9 @@ try {
 			].filter(Boolean);
 	const searchPath = [
 		...new Set([
+			...(portable
+				? []
+				: [path.join(os.homedir(), 'Library/Application Support/Fetchy/runtime/bin')]),
 			...binaries.map((file) => path.dirname(file)),
 			'/opt/homebrew/bin',
 			'/usr/local/bin',
@@ -232,7 +417,11 @@ try {
 	].join(path.delimiter);
 	await writeFile(
 		path.join(resources, 'tools.json'),
-		JSON.stringify({node: portable ? undefined : process.execPath, path: searchPath}),
+		JSON.stringify({
+			...(bundleRuntime ? {bundledBin: 'bin'} : {}),
+			node: portable ? undefined : process.execPath,
+			path: searchPath,
+		}),
 	);
 	const brandIcns = path.join(root, 'assets/brand/Fetchy.icns');
 	const hasBrandIcns = await stat(brandIcns).then(

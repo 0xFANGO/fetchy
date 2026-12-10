@@ -41,16 +41,20 @@ async function shutdown() {
 }
 try {
 	await privateDirectory(directory);
-	lock = await acquireDaemonLock(lockDirectory, fileURLToPath(import.meta.url));
+	const scriptPath = fileURLToPath(import.meta.url);
+	const pkg = await readJson(fileURLToPath(new URL('../package.json', import.meta.url)), {});
+	const version = typeof pkg?.version === 'string' ? pkg.version : undefined;
+	lock = await acquireDaemonLock(lockDirectory, scriptPath, {version, scriptPath});
 	if (!lock) process.exit(0);
 	const runtime = await readJson(path.join(directory, 'runtime.json'), {});
 	if (typeof runtime.path === 'string' && runtime.path) {
 		process.env.PATH = mergeEnvPath(runtime.path, process.env.PATH);
 	}
-	const pkg = await readJson(fileURLToPath(new URL('../package.json', import.meta.url)), {});
 	controller = await new NativeController({
 		directory,
-		version: typeof pkg?.version === 'string' ? pkg.version : undefined,
+		version,
+		scriptPath,
+		onShutdown: shutdown,
 		engineOptions: runtime.engineOptions ?? {},
 	}).initialize();
 	await rm(socketPath, {force: true});

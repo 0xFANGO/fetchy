@@ -20,7 +20,13 @@ export function extractSingleUrl(input) {
 	}
 	const links = trimmed.match(/https?:\/\/[^\s<>"\u3000]+/g) || [];
 	// Accept ordinary share prose and Markdown links without eating URL query values.
-	const SHORT_ASCII_HOSTS = new Set(['v.douyin.com', 'xhslink.com', 'b23.tv', 'youtu.be']);
+	const SHORT_ASCII_HOSTS = new Set([
+		'v.douyin.com',
+		'xhslink.com',
+		'b23.tv',
+		'bili2233.cn',
+		'youtu.be',
+	]);
 	const unique = [
 		...new Set(
 			links.map((s) => {

@@ -4,6 +4,11 @@ import Foundation
 /// Both regional sites give anonymous visitors a web_session. Only their own top-level page
 /// can confirm that the current session is a member; CLI account checks reuse that observation.
 struct XiaohongshuLogin {
+  static let domesticLoginURLString = "https://www.xiaohongshu.com/login"
+  static let domesticLoginURL = URL(string: domesticLoginURLString)!
+  static let rednoteBlockedBannerText = "已阻止自动跳往国际版 RedNote，保持在小红书国内站登录"
+  static let visitRednoteButtonTitle = "仍访问 RedNote"
+
   let defaults: UserDefaults
   static let shared = Self(
     defaults: UserDefaults(suiteName: "app.fetchy.desktop.sign-in") ?? .standard)
@@ -23,12 +28,32 @@ struct XiaohongshuLogin {
     })()
     """
 
+  static func isDomesticHost(_ host: String?) -> Bool {
+    guard let raw = host?.lowercased(), !raw.isEmpty else { return false }
+    return raw == "xiaohongshu.com" || raw.hasSuffix(".xiaohongshu.com")
+      || raw == "xhslink.com" || raw.hasSuffix(".xhslink.com")
+  }
+
+  static func isRednoteHost(_ host: String?) -> Bool {
+    guard let raw = host?.lowercased(), !raw.isEmpty else { return false }
+    return raw == "rednote.com" || raw.hasSuffix(".rednote.com")
+  }
+
+  static func isDomesticLoginURL(_ url: URL?) -> Bool {
+    guard let url, isDomesticHost(url.host) else { return false }
+    let path = url.path.lowercased()
+    return path == "/login" || path.hasPrefix("/login/")
+  }
+
   static func region(_ host: String) -> String? {
-    switch host.lowercased() {
-    case "xiaohongshu.com", "www.xiaohongshu.com": return "xiaohongshu.com"
-    case "rednote.com", "www.rednote.com": return "rednote.com"
-    default: return nil
+    let lower = host.lowercased()
+    if lower == "xiaohongshu.com" || lower.hasSuffix(".xiaohongshu.com") {
+      return "xiaohongshu.com"
     }
+    if lower == "rednote.com" || lower.hasSuffix(".rednote.com") {
+      return "rednote.com"
+    }
+    return nil
   }
 
   static func pageHost(_ url: URL?) -> String? {

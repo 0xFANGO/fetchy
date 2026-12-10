@@ -2,17 +2,35 @@ import {siteForPlatform, usesPageMedia} from './sites/index.mjs';
 import {matchingTarget, normalizeUrl, resolveTarget} from './urls.mjs';
 import {resolveWithYtDlp, downloadWithYtDlp} from './yt-dlp.mjs';
 import {resolveWithBrowser, downloadWithBrowser} from './browser.mjs';
+import {resolveWithBilibiliNative, downloadWithBilibiliNative} from './bilibili-native.mjs';
 import {EngineError} from './process.mjs';
 import {ytDlpCommand} from './dependencies.mjs';
 
 export {normalizeUrl, resolveTarget} from './urls.mjs';
 export {EngineError} from './process.mjs';
 
+export {
+	resolveWithBilibiliNative,
+	downloadWithBilibiliNative,
+	deriveMixinKey,
+	signWbiParams,
+} from './bilibili-native.mjs';
+
+const BILIBILI_NATIVE_FALLBACK_CODES = new Set([
+	'unavailable',
+	'no_formats',
+	'network_error',
+	'engine_error',
+]);
+
 function settings(options) {
 	const result = {...options};
 	result.ytDlpPath = ytDlpCommand({ytDlpPath: result.ytDlpPath});
-	if (!['auto', 'yt-dlp', 'browser'].includes(result.engine ?? 'auto'))
-		throw new EngineError('invalid_options', 'engine 必须为 auto、yt-dlp 或 browser。');
+	if (!['auto', 'yt-dlp', 'browser', 'bilibili-native'].includes(result.engine ?? 'auto'))
+		throw new EngineError(
+			'invalid_options',
+			'engine 必须为 auto、yt-dlp、browser 或 bilibili-native。',
+		);
 	return result;
 }
 
@@ -71,9 +89,40 @@ async function execute(action, input, options = {}) {
 		// Xiaohongshu and Douyin use the browser engine only when the extension
 		// supplies media it extracted from the user's own tab; the CLI and plain
 		// API calls fall back to yt-dlp's anonymous extractors.
+		const requestedEngine = options.engine ?? 'auto';
+		if (
+			requestedEngine === 'bilibili-native' ||
+			(requestedEngine === 'auto' && target.platform === 'bilibili')
+		) {
+			const nativeFn =
+				action === 'resolve' ? resolveWithBilibiliNative : downloadWithBilibiliNative;
+			try {
+				return {
+					...(await nativeFn(target, options)),
+					startTimeSeconds: target.startTimeSeconds,
+				};
+			} catch (nativeError) {
+				if (callerSignal?.aborted) throw new EngineError('cancelled', '任务已取消。');
+				if (deadline.aborted) throw new EngineError('timeout', '任务超过时间限制。');
+				if (requestedEngine !== 'auto' || !BILIBILI_NATIVE_FALLBACK_CODES.has(nativeError?.code)) {
+					throw nativeError;
+				}
+				try {
+					options.onProgress?.({
+						stage: 'retrying',
+						engine: 'yt-dlp',
+						reason: 'B 站原生接口不可用，回退至 yt-dlp',
+					});
+				} catch {}
+				options = {
+					...options,
+					timeoutMs: Math.max(1, timeoutMs - (Date.now() - started)),
+				};
+			}
+		}
 		const engine =
-			options.engine && options.engine !== 'auto'
-				? options.engine
+			requestedEngine !== 'auto'
+				? requestedEngine
 				: options.pageMedia && usesPageMedia(target.platform)
 					? 'browser'
 					: 'yt-dlp';

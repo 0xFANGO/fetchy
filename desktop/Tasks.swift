@@ -148,6 +148,59 @@ struct ActiveDownloadRow: View {
   }
 }
 
+/// Compact inline section shown at the top of the Downloads home view whenever recent items failed,
+/// so users immediately see clear Chinese explanations and 1-click recovery actions without hunting filter pills.
+struct InlineFailedDownloadsSection: View {
+  @EnvironmentObject var app: AppState
+  @ObservedObject var downloads: DownloadsModel
+  let onViewAll: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
+        Image(systemName: "exclamationmark.circle.fill")
+          .foregroundStyle(.orange)
+        Text("需要注意的下载 (\(downloads.failed.count))")
+          .font(.headline)
+        Spacer()
+        if downloads.failed.count > 3 {
+          Button("查看全部 \(downloads.failed.count) 条") {
+            onViewAll()
+          }
+          .buttonStyle(.link)
+          .controlSize(.small)
+        }
+        if downloads.failed.count > 1 {
+          Button("重试全部") {
+            Task { await downloads.retryAllFailed() }
+          }
+          .controlSize(.small)
+        }
+        Button("清空") {
+          Task { await downloads.dismissFailed() }
+        }
+        .controlSize(.small)
+        .foregroundStyle(.secondary)
+      }
+
+      VStack(spacing: 8) {
+        ForEach(downloads.failed.prefix(3)) { item in
+          FailedDownloadRow(downloads: downloads, item: item)
+        }
+      }
+    }
+    .padding(14)
+    .background {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .fill(Color.orange.opacity(0.05))
+        .overlay {
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Color.orange.opacity(0.22), lineWidth: 1)
+        }
+    }
+  }
+}
+
 /// Flat list of failed downloads shown when the user selects the "失败" filter pill.
 struct FailedDownloadsSection: View {
   @EnvironmentObject var app: AppState
@@ -215,7 +268,7 @@ struct FailedDownloadRow: View {
 
       HStack(spacing: 6) {
         if item.isDependencyMissing {
-          Button("检查依赖") {
+          Button("打开环境设置") {
             app.openSettings(tab: .environment)
           }
           .buttonStyle(.borderedProminent)
@@ -224,26 +277,27 @@ struct FailedDownloadRow: View {
           Button("去验证") {
             app.open(source, signingIn: false)
           }
+          .buttonStyle(.borderedProminent)
           .controlSize(.small)
         } else if item.needsLogin {
           Button("去登录") {
-            if let shortcut = shortcutFor(site: item.platform) {
-              app.open(shortcut.url, signingIn: true)
-            } else if let source = item.sourceUrl {
-              app.open(source, signingIn: true)
-            } else {
-              app.focusedSite = item.platform
-              app.pane = .accounts
-            }
+            app.openLogin(for: item.platform, fallbackUrl: item.sourceUrl)
           }
+          .buttonStyle(.borderedProminent)
           .controlSize(.small)
         }
         if let source = item.sourceUrl {
           Button("原帖") { app.open(source) }
             .controlSize(.small)
         }
-        Button("重试") { Task { await downloads.retryItem(item) } }
-          .buttonStyle(.borderedProminent).controlSize(.small)
+        if item.isDependencyMissing || item.needsLogin || item.needsVerification {
+          Button("重试") { Task { await downloads.retryItem(item) } }
+            .controlSize(.small)
+        } else {
+          Button("重试") { Task { await downloads.retryItem(item) } }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
         Button {
           Task { await downloads.dismissFailed([item.key]) }
         } label: {

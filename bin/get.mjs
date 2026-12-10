@@ -34,7 +34,25 @@ import {createProgress, formatGetResult, formatInfoResult, isHumanOutput} from '
 
 const invalid = (message) => new EngineError('invalid_arguments', message);
 
-const HTTP_SHORT_HOSTS = new Set(['xhslink.com', 'v.douyin.com', 'b23.tv']);
+const HTTP_SHORT_HOSTS = new Set([
+	'xhslink.com',
+	'www.xhslink.com',
+	'v.douyin.com',
+	'b23.tv',
+	'bili2233.cn',
+]);
+
+const SCHEME_LESS_LINK_RE = /^[\w-]+(?:\.[\w-]+)+\//i;
+const SAME_ORIGIN_SESSION_PLATFORMS = new Set(['peertube']);
+const POST_CAPABLE_PLATFORMS = new Set([
+	'xiaohongshu',
+	'x',
+	'zhihu',
+	'threads',
+	'instagram',
+	'kuaishou',
+	'web',
+]);
 
 const PAGE_MEDIA_FALLBACK_CODES = [
 	'session_required',
@@ -46,16 +64,88 @@ const PAGE_MEDIA_FALLBACK_CODES = [
 	'network_error',
 ];
 
-const ANON_FALLBACK_CODES = ['no_formats', 'unavailable', 'network_error', 'engine_error'];
+const ANON_FALLBACK_CODES = ['no_formats', 'engine_error'];
+
+const POST_FALLBACK_CODES = [
+	'no_formats',
+	'no_video',
+	'unsupported_content',
+	'not_video',
+	'session_required',
+];
+
+export const GET_HELP = {
+	get: `用法: fetchy get <链接或分享文案> [选项]
+      fetchy get -i <文件或 -> [选项]
+
+把视频、音频或图文保存到本机资料库，可选另存到指定目录。
+
+选项:
+  -o, --output <目录>             另存一份到指定目录
+  --audio                         只提取音频（.m4a）
+  -b, --from-browser <浏览器>     临时借用本机浏览器登录态（如 ego、chrome、chrome:Profile 1）
+  --no-cookies                    匿名访问，忽略已保存登录态
+  --cookies-file <文件>           显式提供 Netscape Cookie 文件
+  --max-height <像素>             视频帧高度上限（如 1080）
+  --transport auto|hls            YouTube 传输方式（默认 auto）
+  --timeout-ms <毫秒>             单条超时（默认 30 分钟）
+  -i, --input <文件或 ->          按行或 JSON 数组批量读取链接
+  --allow-local                   允许读取本机回环 HTTP 测试地址
+  --json                          始终输出原始 JSON
+  -h, --help                      显示此帮助`,
+	info: `用法: fetchy info <链接或分享文案> [选项]
+
+解析作品标题、时长与可用格式，不下载媒体文件。
+
+选项:
+  --audio                         查看音频流信息
+  -b, --from-browser <浏览器>     临时借用本机浏览器登录态
+  --no-cookies                    匿名访问，忽略已保存登录态
+  --cookies-file <文件>           显式提供 Netscape Cookie 文件
+  --max-height <像素>             过滤帧高度上限
+  --transport auto|hls            YouTube 传输方式
+  --timeout-ms <毫秒>             超时时间
+  --allow-local                   允许读取本机回环 HTTP 测试地址
+  --json                          始终输出原始 JSON
+  -h, --help                      显示此帮助`,
+	batch: `用法: fetchy batch -i <文件或 -> [选项]
+      fetchy batch <链接1> <链接2> ... [选项]
+
+批量保存多条链接，逐行输出 JSON 结果（同 fetchy get -i）。
+
+选项:
+  -i, --input <文件或 ->          每行一个链接或 JSON URL 数组（- 表示标准输入）
+  -o, --output <目录>             另存一份到指定目录
+  --audio                         只提取音频（.m4a）
+  -b, --from-browser <浏览器>     临时借用本机浏览器登录态
+  --no-cookies                    匿名访问
+  --max-height <像素>             视频帧高度上限
+  --timeout-ms <毫秒>             单条超时
+  --json                          输出 JSON（批量模式默认启用）
+  -h, --help                      显示此帮助`,
+};
 
 /**
  * Extract a clean URL from a direct link or mobile share prose at the CLI boundary,
- * upgrading known mobile HTTP short links to HTTPS without weakening core URL checks.
+ * unescaping shell-escaped query delimiters, normalizing scheme-less links, and upgrading
+ * known mobile HTTP short links to HTTPS without weakening core URL checks.
  */
 export function extractCliUrl(input) {
 	if (typeof input !== 'string') return '';
-	const trimmed = input.trim();
+	let trimmed = input.trim();
 	if (!trimmed) return '';
+	// Unescape zsh-pasted `\?`, `\&`, `\=`, `\#` on both bare URLs and share prose.
+	trimmed = trimmed.replace(/\\([&?=#])/g, '$1');
+	if (!/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+		if (SCHEME_LESS_LINK_RE.test(trimmed) && !/[\s<>"\u3000]/.test(trimmed)) {
+			trimmed = 'https://' + trimmed;
+		} else if (!/https?:\/\//i.test(trimmed)) {
+			trimmed = trimmed.replace(
+				/(^|[\s<>"\u3000【】（）()])((?:[\w-]+\.)+[a-z]{2,}\/[^\s<>"\u3000]*)/i,
+				'$1https://$2',
+			);
+		}
+	}
 	// Direct URL with no surrounding prose: keep verbatim (including CJK paths/queries).
 	const isBareUrl = /^https?:\/\//i.test(trimmed) && !/[\s<>"\u3000]/.test(trimmed);
 	if (isBareUrl) {
@@ -132,6 +222,7 @@ async function media(action, target, input, options) {
 	const category = siteForPlatform(target.platform)?.kind;
 	const signedIn = !options.publicOnly && !options.cookiesFile;
 	if (target.platform === 'web') {
+		let priorSessionError = null;
 		// A generic site signed in through Fetchy is read by WebKit with its own storage.
 		if (downloading && signedIn && (await checkSession(input))) {
 			try {
@@ -141,6 +232,7 @@ async function media(action, target, input, options) {
 				// An explicitly opened loopback site may also be a signed-in article.
 				if (explicitLocalOrigin(input, true) && !options.localOrigin && error.code === 'no_formats')
 					throw error;
+				priorSessionError = error;
 			}
 		}
 		try {
@@ -148,6 +240,8 @@ async function media(action, target, input, options) {
 		} catch (e) {
 			if (e.code === 'auth_required')
 				throw new EngineError(e.code, '该页面要求登录。运行 fetchy login <原链接> 登录后重试。');
+			if (priorSessionError && priorSessionError.code !== 'no_formats' && e.code === 'no_formats')
+				throw priorSessionError;
 			throw e;
 		}
 	}
@@ -253,11 +347,17 @@ async function media(action, target, input, options) {
 			!downloading ||
 			triedPageMedia ||
 			isRednoteAudio ||
+			!SAME_ORIGIN_SESSION_PLATFORMS.has(target.platform) ||
 			!['no_formats', 'network_error', 'unavailable'].includes(error.code) ||
 			!(await checkSession(input))
 		)
 			throw error;
-		return downloadWithSession(input, options);
+		try {
+			return await downloadWithSession(input, options);
+		} catch (sessionError) {
+			if (sessionError?.code === 'no_formats') throw error;
+			throw sessionError;
+		}
 	}
 }
 
@@ -308,13 +408,16 @@ async function exportPost(record, root, destination) {
 }
 
 async function postFor(target, input, settings, error, action) {
+	if (settings.audio) throw error;
+	if (settings.maxHeight !== undefined && error.code === 'no_formats') throw error;
+	if (!target.pageOnly && !POST_CAPABLE_PLATFORMS.has(target.platform)) throw error;
 	const checkSession = settings._hasSession ?? hasSession;
 	const regional = target.platform === 'xiaohongshu' && isRednoteHost(new URL(target.url).hostname);
 	if (!regional && action === 'info' && error.code !== 'no_formats') throw error;
+	if (!regional && !target.pageOnly && !POST_FALLBACK_CODES.includes(error.code)) throw error;
 	let entry;
 	if (regional) {
 		if (
-			settings.audio ||
 			settings.publicOnly ||
 			settings.cookiesFile ||
 			!['unsupported_content', 'no_formats', 'no_video', 'not_video'].includes(error.code)
@@ -340,16 +443,33 @@ async function postFor(target, input, settings, error, action) {
 		!settings.cookiesFile &&
 		((await checkSession(input)) || target.pageOnly)
 	) {
-		const page = await captureWithSession(input, settings);
-		if (page?.type === 'post') entry = page.entry;
+		try {
+			const page = await captureWithSession(input, settings);
+			if (page?.type === 'post') entry = page.entry;
+		} catch (captureError) {
+			if (
+				target.pageOnly &&
+				['auth_required', 'login_required', 'verification_required', 'identity_mismatch'].includes(
+					captureError?.code,
+				)
+			) {
+				throw captureError;
+			}
+			if (captureError?.code === 'identity_mismatch') throw captureError;
+			throw error;
+		}
 	} else if (target.platform === 'web' && error.code === 'no_formats') {
-		entry = await readWebArticle(input, {
-			...settings,
-			signal: AbortSignal.any([
-				AbortSignal.timeout(settings.timeoutMs || 30000),
-				...(settings.signal ? [settings.signal] : []),
-			]),
-		});
+		try {
+			entry = await readWebArticle(input, {
+				...settings,
+				signal: AbortSignal.any([
+					AbortSignal.timeout(settings.timeoutMs || 30000),
+					...(settings.signal ? [settings.signal] : []),
+				]),
+			});
+		} catch {
+			throw error;
+		}
 	}
 	if (!entry || (!entry.body && !entry.attachments?.length)) throw error;
 	if (target.platform !== 'web' && (entry.platform !== target.platform || entry.id !== target.id))
@@ -390,17 +510,9 @@ export async function getOne(action, input, options = {}) {
 		} catch (error) {
 			if (
 				options.publicOnly ||
-				![
-					'no_formats',
-					'no_video',
-					'unsupported_content',
-					'not_video',
-					'session_required',
-					'auth_required',
-					'unavailable',
-					'verification_required',
-					'network_error',
-				].includes(error.code)
+				options.audio ||
+				(options.maxHeight !== undefined && error.code === 'no_formats') ||
+				!POST_FALLBACK_CODES.includes(error.code)
 			)
 				throw error;
 			const entry = await postFor(target, source, settings, error, action);
@@ -413,6 +525,9 @@ export async function getOne(action, input, options = {}) {
 					referer: new URL(entry.sourceUrl || source).origin + '/',
 				},
 			});
+			try {
+				options.onProgress?.({stage: 'saving'});
+			} catch {}
 			const task = await importLibrary(
 				{version: 1, items: [entry]},
 				{
@@ -468,6 +583,9 @@ export async function getOne(action, input, options = {}) {
 				},
 			],
 		};
+		try {
+			options.onProgress?.({stage: 'saving'});
+		} catch {}
 		const task = await importLibrary(
 			{version: 1, items: [entry]},
 			{
@@ -564,14 +682,32 @@ export async function runGetCommand(action, args) {
 			'timeout-ms': {type: 'string'},
 			transport: {type: 'string'},
 			json: {type: 'boolean'},
+			help: {type: 'boolean', short: 'h'},
 		},
 	});
+	if (values.help) {
+		console.log(GET_HELP[action] ?? GET_HELP.get);
+		return;
+	}
 	const publicOnly = Boolean(values['no-cookies'] || values.public);
 	if (values['cookies-file'] && (values['from-browser'] || publicOnly))
 		throw invalid('不能同时使用 --cookies-file 与 --from-browser / --no-cookies。');
 	if (values['from-browser'] && publicOnly)
 		throw invalid('不能同时使用 --from-browser 与 --no-cookies。');
 	if (values['from-browser']) normalizeBrowserSpec(values['from-browser']);
+
+	const numericOpts = {};
+	for (const [name, key] of [
+		['timeout-ms', 'timeoutMs'],
+		['max-height', 'maxHeight'],
+	]) {
+		if (values[name] !== undefined) {
+			const n = Number(values[name]);
+			if (!Number.isSafeInteger(n) || n < 1 || n > 2147483647)
+				throw invalid('超时和高度必须为正整数。');
+			numericOpts[key] = n;
+		}
+	}
 
 	const normalizedPositionals = values.input ? positionals : collapseShareProse(positionals);
 	const inputs = [
@@ -597,19 +733,10 @@ export async function runGetCommand(action, args) {
 					fromBrowser: values['from-browser'],
 					publicOnly,
 					transport: values.transport,
+					...numericOpts,
 					signal: controller.signal,
 					onProgress: (event) => progress.update(event),
 				};
-				for (const [name, key] of [
-					['timeout-ms', 'timeoutMs'],
-					['max-height', 'maxHeight'],
-				])
-					if (values[name] !== undefined) {
-						const n = Number(values[name]);
-						if (!Number.isSafeInteger(n) || n < 1 || n > 2147483647)
-							throw invalid('超时和高度必须为正整数。');
-						opt[key] = n;
-					}
 				const result = await getOne(action === 'info' ? 'info' : 'get', input, opt);
 				progress.clear();
 				if (human) {
@@ -630,7 +757,14 @@ export async function runGetCommand(action, args) {
 					message: known ? e.message : '无法完成此任务。',
 				};
 				// One link on the command line fails as a command; a list (-i) reports each line.
-				if (singleMode) throw new EngineError(error.code, error.message);
+				if (singleMode) {
+					const singleErr = new EngineError(error.code, error.message);
+					singleErr.context = {
+						fromBrowser: values['from-browser'],
+						input,
+					};
+					throw singleErr;
+				}
 				console.log(JSON.stringify({index: i, sourceUrl: publicUrl(input), error}));
 				process.exitCode = 1;
 			}

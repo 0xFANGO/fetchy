@@ -123,10 +123,11 @@ async function openInApp(command, url) {
 export async function login(input) {
 	const {addAccount, findAccount} = await import('./accounts.mjs');
 	const account = await findAccount(input);
-	await openInApp('login', account.url);
+	const openUrl = account.loginUrl ?? account.url;
+	await openInApp('login', openUrl);
 	// Saved only once the app opened, so a failed command leaves no row behind.
 	await addAccount(input);
-	return {opened: true, site: account.site, url: account.url};
+	return {opened: true, site: account.site, url: openUrl};
 }
 
 /** Open a link in the app's built-in browser with that site's storage. */
@@ -151,6 +152,9 @@ export async function logout(input) {
 
 const messages = {
 	auth_required: '本站要求登录，请运行 fetchy login <站点> 登录后重试。',
+	login_required: '本站要求登录，请运行 fetchy login <站点> 登录后重试。',
+	verification_required: '平台要求验证，请在内置浏览器完成验证后重试。',
+	identity_mismatch: '浏览器打开的页面与目标作品不一致。',
 	no_formats: '当前页没有唯一可保存的同源 MP4 或 WebM。请打开具体的视频页。',
 	network_error: '专属浏览器无法加载该内容。',
 	unavailable: '本站没有提供请求的内容。',
@@ -219,8 +223,13 @@ export async function downloadWithSession(input, options = {}) {
 			settings,
 		);
 		if (probe.code !== 0) throw new EngineError('output_invalid', messages.output_invalid);
-		const metadata = JSON.parse(probe.stdout),
-			video = metadata.streams?.find((stream) => stream.codec_type === 'video');
+		let metadata;
+		try {
+			metadata = JSON.parse(probe.stdout);
+		} catch {
+			throw new EngineError('output_invalid', messages.output_invalid);
+		}
+		const video = metadata?.streams?.find((stream) => stream.codec_type === 'video');
 		const durationSeconds = Number(metadata.format?.duration);
 		if (!video || !(durationSeconds > 0))
 			throw new EngineError('output_invalid', messages.output_invalid);
@@ -407,15 +416,9 @@ export async function extractMediaWithSession(target, options = {}) {
 		payload = JSON.parse(result.stdout);
 	} catch {}
 	if (result.code !== 0 || !payload?.ok || !payload?.media) {
-		const code = Object.hasOwn(messages, payload?.error)
-			? payload.error
-			: payload?.error === 'identity_mismatch'
-				? 'identity_mismatch'
-				: 'no_formats';
+		const code = Object.hasOwn(messages, payload?.error) ? payload.error : 'no_formats';
 		const message =
-			code === 'identity_mismatch'
-				? '浏览器打开的页面与目标作品不一致。'
-				: (messages[code] ?? messages.no_formats);
+			code === 'no_formats' ? '专属浏览器未在当前页提取到可下载的视频流。' : messages[code];
 		throw new EngineError(code, message);
 	}
 	return {

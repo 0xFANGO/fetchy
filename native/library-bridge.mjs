@@ -114,8 +114,10 @@ function checkAttachment(a) {
 
 export async function stageAttachments(entries, directory, selected, options = {}) {
 	const state = options.staging ?? stagingBudget(options);
+	const selectedSet =
+		selected instanceof Set ? selected : Array.isArray(selected) ? new Set(selected) : null;
 	for (const entry of entries) {
-		if (selected && !selected.has(entryIdentity(entry).key)) continue;
+		if (selectedSet && !selectedSet.has(entryIdentity(entry).key)) continue;
 		for (const attachment of entry.attachments ?? []) {
 			checkAttachment(attachment);
 			if (attachment.url === undefined) continue;
@@ -680,6 +682,7 @@ export class LibraryBridge {
 									signal: itemSignal ?? options.signal,
 									localOrigin: options.localOrigin,
 									maxBytes: options.maxBytes,
+									ffprobePath: options.ffprobePath,
 									referer: new URL(item.sourceUrl).origin + '/',
 									onProgress,
 								}),

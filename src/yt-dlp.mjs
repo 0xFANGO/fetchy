@@ -4,6 +4,7 @@ import {
 	chmod,
 	mkdir,
 	mkdtemp,
+	readdir,
 	readFile,
 	realpath,
 	rm,
@@ -13,6 +14,7 @@ import {
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {EngineError, fileWriteError, runProcess} from './process.mjs';
+import {bundledBinary, findExecutable, managedBinary} from './dependencies.mjs';
 import {ensureCompatibleMp4} from './mp4.mjs';
 import {pickPublicThumbnail} from './thumbnails.mjs';
 import {publishAudioFile, publishVideoFile} from './filenames.mjs';
@@ -54,47 +56,61 @@ const codecPresent = (value) =>
 
 export function classifyEngineError(text = '') {
 	// Source URLs, signed parameters and credentials never leave this classifier.
-	const storageError = fileWriteError(text);
+	// Strip `ERROR: [Extractor] <video_id>:` prefixes so IDs containing digits like 404 don't misfire.
+	const clean = String(text).replace(/^(\s*ERROR:\s*\[[^\]]+\]\s*)\S+:\s*(?=\S)/gim, '$1');
+	const storageError = fileWriteError(clean);
 	if (storageError) return storageError;
-	if (/DRM|digital rights management/i.test(text))
+	if (/\bDRM\b|digital rights management/i.test(clean))
 		return new EngineError('drm', '该内容包含 DRM 保护，无法通过此方法下载。');
-	if (/no suitable extractor|unsupported url/i.test(text))
+	if (/no suitable extractor|unsupported url/i.test(clean))
 		return new EngineError('unsupported_content', '此链接未提供本站可保存的媒体。');
-	if (/fresh cookies/i.test(text))
+	if (/fresh cookies/i.test(clean))
 		return new EngineError(
 			'session_required',
 			'平台需要有效的浏览器会话或登录态，请导入登录态或使用桌面端会话后重试。',
 		);
-	if (/captcha|verify you|verification|not a bot|sign in to confirm|验证码|验证/i.test(text))
+	if (
+		/captcha|verify you|verification|not a bot|sign in to confirm you(?:'re|’re| are) not a bot|验证码|验证/i.test(
+			clean,
+		)
+	)
 		return new EngineError('verification_required', '平台要求验证，请在浏览器完成验证后重试。');
-	if (/members.only|premium|purchase|会员/i.test(text))
+	if (/members.only|premium|purchase|会员/i.test(clean))
 		return new EngineError('premium_required', '该内容需要会员或购买。');
-	if (/login|log in|sign in|authentication|access restricted|cookies|登录/i.test(text))
+	if (/\bprivate video\b|\bvideo is private\b/i.test(clean))
+		return new EngineError('unavailable', '该内容不可用或不在当前支持范围内。');
+	if (
+		/\b(?:login|log in|sign in|authentication)\b|access restricted|\b(?:pass|use|provide|need|valid|missing)\b[^.\r\n]{0,40}\bcookies\b|\bcookies\b[^.\r\n]{0,40}\b(?:required|needed|expired|invalid)\b|登录/i.test(
+			clean,
+		)
+	)
 		return new EngineError('auth_required', '该内容需要有效的登录或访问权限。');
 	if (
 		/ffmpeg.*not (?:installed|found)|ffprobe.*not (?:installed|found)|no supported javascript runtime|EJS.*not|No such file or directory/i.test(
-			text,
+			clean,
 		)
 	)
 		return new EngineError('dependency_missing', '缺少下载所需的本地依赖。');
 	if (
 		/requested format is not available|no video (?:formats|could be found)|no formats|only images|is not a video/i.test(
-			text,
+			clean,
 		)
 	)
 		return new EngineError('no_formats', '没有符合要求的视频格式。');
 	if (
-		/not available|unavailable|does not exist|deleted|removed|private video|not found|404|geo.?restrict|not support|直播/i.test(
-			text,
+		/not available|unavailable|does not exist|deleted|removed|not found|(?:HTTP Error |HTTP |status |code )404\b|geo.?restrict|not support|直播/i.test(
+			clean,
 		)
 	)
 		return new EngineError('unavailable', '该内容不可用或不在当前支持范围内。');
 	if (
-		/timed? ?out|timeout|connection|network|unable to download|HTTP Error|SSL|TLS|certificate|remote end closed/i.test(
-			text,
+		/timed? ?out|timeout|connection|network|unable to download|HTTP Error|SSL|TLS|certificate|remote end closed|ECONNRESET|ETIMEDOUT|EPIPE/i.test(
+			clean,
 		)
 	)
 		return new EngineError('network_error', '请求失败，请检查网络或稍后重试。');
+	if (/\b404\b/.test(clean))
+		return new EngineError('unavailable', '该内容不可用或不在当前支持范围内。');
 	return new EngineError(
 		'engine_error',
 		'下载工具未能完成解析或下载，请检查工具版本及平台可用性。',
@@ -162,7 +178,14 @@ function argsFor(target, options, compatible = false, kind = 'video') {
 		args.push('--use-extractors', target.extractorName ?? site?.extractorName ?? extractor);
 	// This project already requires Node >= 22; make it available for YouTube's JS challenges.
 	args.push('--js-runtimes', `node:${process.execPath}`);
-	if (options.ffmpegLocation) args.push('--ffmpeg-location', options.ffmpegLocation);
+	if (target.platform === 'bilibili' || options._httpChunkSize)
+		args.push('--http-chunk-size', options._httpChunkSize ?? '10M');
+	const ffmpegLocation =
+		options.ffmpegLocation ??
+		bundledBinary('ffmpeg') ??
+		findExecutable('ffmpeg') ??
+		managedBinary('ffmpeg');
+	if (ffmpegLocation) args.push('--ffmpeg-location', ffmpegLocation);
 	if (options._cookiesFile) args.push('--cookies', options._cookiesFile);
 	else args.push('--no-cookies');
 	return args;
@@ -376,10 +399,14 @@ async function validateTaskFile(filepath, directory) {
 	return outputStat;
 }
 
-async function validateOutput(filepath, directory, info, options, kind) {
+export async function validateMediaOutput(filepath, directory, info, options, kind) {
 	const outputStat = await validateTaskFile(filepath, directory);
 	const result = await runProcess(
-		options.ffprobePath ?? 'ffprobe',
+		options.ffprobePath ??
+			bundledBinary('ffprobe') ??
+			findExecutable('ffprobe') ??
+			managedBinary('ffprobe') ??
+			'ffprobe',
 		['-v', 'error', '-show_streams', '-show_format', '-of', 'json', filepath],
 		{
 			signal: options.signal,
@@ -513,30 +540,52 @@ export async function downloadWithYtDlp(target, options = {}, kind = 'video') {
 				'_old_archive_ids',
 				...identityFields,
 			];
+			const buildDownloadArgs = (runSettings) => [
+				...argsFor(target, runSettings, true, kind),
+				'--no-simulate',
+				'--no-overwrites',
+				...(kind === 'audio'
+					? ['--extract-audio', '--audio-format', 'm4a']
+					: ['--merge-output-format', 'mkv']),
+				'--match-filters',
+				'!is_live',
+				'--output',
+				path.join(directory.replaceAll('%', '%%'), 'media.%(ext)s'),
+				// Serialize the projected object once: optional missing fields otherwise render bare NA.
+				'--print-to-file',
+				`after_move:%(.{${fields.join(',')}})j`,
+				receipt.replaceAll('%', '%%'),
+				'--load-info-json',
+				infoFile,
+			];
 			emit(options, 'downloading');
-			const result = await runProcess(
-				settings.ytDlpPath ?? 'yt-dlp',
-				[
-					...argsFor(target, settings, true, kind),
-					'--no-simulate',
-					'--no-overwrites',
-					...(kind === 'audio'
-						? ['--extract-audio', '--audio-format', 'm4a']
-						: ['--merge-output-format', 'mkv']),
-					'--match-filters',
-					'!is_live',
-					'--output',
-					path.join(directory.replaceAll('%', '%%'), 'media.%(ext)s'),
-					// Serialize the projected object once: optional missing fields otherwise render bare NA.
-					'--print-to-file',
-					`after_move:%(.{${fields.join(',')}})j`,
-					receipt.replaceAll('%', '%%'),
-					'--load-info-json',
-					infoFile,
-				],
-				{signal: settings.signal, timeoutMs: remaining()},
-			);
-			if (result.code !== 0) throw classifyEngineError(result.stderr);
+			const initialArgs = buildDownloadArgs(settings);
+			let result = await runProcess(settings.ytDlpPath ?? 'yt-dlp', initialArgs, {
+				signal: settings.signal,
+				timeoutMs: remaining(),
+			});
+			if (result.code !== 0) {
+				const initialError = classifyEngineError(result.stderr);
+				const shouldRetryChunked =
+					!initialArgs.includes('--http-chunk-size') &&
+					!settings.signal?.aborted &&
+					(/\bHTTP Error 567\b/i.test(result.stderr) ||
+						(!siteForPlatform(target.platform)?.retryHls &&
+							(initialError.code === 'network_error' ||
+								/\bHTTP Error 403\b/i.test(result.stderr))));
+				if (!shouldRetryChunked) throw initialError;
+				for (const name of await readdir(directory).catch(() => [])) {
+					if (name !== 'info.json')
+						await rm(path.join(directory, name), {recursive: true, force: true});
+				}
+				emit(options, 'retrying', {reason: '启用分片 Range 请求重试下载'});
+				result = await runProcess(
+					settings.ytDlpPath ?? 'yt-dlp',
+					buildDownloadArgs({...settings, _httpChunkSize: '10M'}),
+					{signal: settings.signal, timeoutMs: remaining()},
+				);
+				if (result.code !== 0) throw classifyEngineError(result.stderr);
+			}
 			let filepath;
 			let record;
 			try {
@@ -561,7 +610,7 @@ export async function downloadWithYtDlp(target, options = {}, kind = 'video') {
 						});
 			filepath = conversion.filepath;
 			emit(options, 'validating');
-			const validation = await validateOutput(
+			const validation = await validateMediaOutput(
 				filepath,
 				directory,
 				info,
@@ -586,6 +635,7 @@ export async function downloadWithYtDlp(target, options = {}, kind = 'video') {
 				platform: target.platform,
 				id: target.id,
 				sourceId: String(record.id),
+				title: typeof info.title === 'string' ? info.title : target.id,
 				engine: 'yt-dlp',
 				filepath,
 				transport: options.transport ?? 'auto',

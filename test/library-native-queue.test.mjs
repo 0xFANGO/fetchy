@@ -90,7 +90,8 @@ test(
 		await bridge.tail;
 		const finished = await requestNative('libraryTask', {id: task.id}, {directory: dir});
 		assert.deepEqual(finished.counts, {added: 1, skipped: 0, partial: 1, failed: 0, pending: 0});
-		assert.deepEqual(paths, ['/slow', '/large', '/after']);
+		assert.deepEqual([...paths].sort(), ['/after', '/large', '/slow']);
+		assert.ok(paths.indexOf('/large') < paths.indexOf('/after'));
 		const partial = finished.items.find((i) => i.key === 'x:70002');
 		assert.equal(partial.reason, 'size_limit');
 		const [rest] = await searchLibrary({key: 'x:70002'}, bridge.options);

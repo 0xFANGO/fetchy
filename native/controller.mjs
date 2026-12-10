@@ -2,12 +2,13 @@ import {usesPageMedia} from '../src/sites/index.mjs';
 import {EventEmitter} from 'node:events';
 import {realpath, stat} from 'node:fs/promises';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {downloadVideo, resolveVideo} from '../src/index.mjs';
-import {runProcess} from '../src/process.mjs';
+import {EngineError, runProcess} from '../src/process.mjs';
 import {createRequire} from 'node:module';
 import {findExecutable, ytDlpCommand} from '../src/dependencies.mjs';
 
-let packageVersion = '0.3.1';
+let packageVersion = '0.4.0';
 try {
 	const pkg = createRequire(import.meta.url)('../package.json');
 	if (typeof pkg?.version === 'string' && pkg.version) packageVersion = pkg.version;
@@ -40,7 +41,7 @@ export function publicMetadata(media) {
 		title: boundedString(media?.title, 1000) || '未命名视频',
 		durationSeconds: finite(media?.durationSeconds),
 		thumbnailUrl,
-		engine: ['browser', 'yt-dlp'].includes(media?.engine) ? media.engine : null,
+		engine: ['browser', 'yt-dlp', 'bilibili-native'].includes(media?.engine) ? media.engine : null,
 		availability: media?.availability === 'ready' ? 'ready' : undefined,
 		formats: Array.isArray(media?.formats)
 			? media.formats.slice(0, 128).map((format) => ({
@@ -100,6 +101,11 @@ export class NativeController extends EventEmitter {
 		this.execute = options.runProcess ?? runProcess;
 		this.version =
 			typeof options.version === 'string' && options.version ? options.version : packageVersion;
+		this.scriptPath =
+			typeof options.scriptPath === 'string' && options.scriptPath
+				? options.scriptPath
+				: fileURLToPath(new URL('./daemon.mjs', import.meta.url));
+		this.onShutdown = typeof options.onShutdown === 'function' ? options.onShutdown : null;
 		this.engineOptions = options.engineOptions ?? {};
 		// The desktop sign-in for a site, lent to yt-dlp for that site's download only.
 		this.withSiteCookies =
@@ -151,6 +157,15 @@ export class NativeController extends EventEmitter {
 		}
 		await this.persist();
 		return this;
+	}
+	activeTasksCount() {
+		return (
+			(active(this.task) ? 1 : 0) +
+			this.webSaves +
+			(this.library?.active?.size ?? 0) +
+			(this.library?.preparing ?? 0) +
+			(this.library?.urlDownloads?.size ?? 0)
+		);
 	}
 	snapshot() {
 		return clone({
@@ -249,13 +264,30 @@ export class NativeController extends EventEmitter {
 		}
 		switch (method) {
 			case 'hello':
+			case 'status':
 				return {
 					version: this.version,
 					protocolVersion: 1,
+					pid: process.pid,
+					scriptPath: this.scriptPath,
+					activeTasks: this.activeTasksCount(),
 					// Probing yt-dlp and FFmpeg takes seconds; clients ask separately.
 					capabilities: {archive: true, dependencies: true, libraryState: true},
 					state: this.snapshot(),
 				};
+			case 'shutdown': {
+				if (!params?.force && this.activeTasksCount() > 0) {
+					throw new EngineError('busy', '当前有进行中的下载任务，请稍后再重启后台服务。');
+				}
+				const force = Boolean(params?.force);
+				if (this.onShutdown) {
+					setTimeout(() => {
+						void this.onShutdown({force});
+					}, 25).unref();
+				}
+				this.emit('shutdown', {force});
+				return {ok: true};
+			}
 			case 'dependencies':
 				return this.dependencies();
 			case 'webSave': {

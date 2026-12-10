@@ -185,3 +185,42 @@ test('Douyin share support does not admit lookalike hosts or other share paths',
 	);
 	assert.equal(calls, 1);
 });
+
+test('bili2233.cn, m.douyin.com, and m.xiaohongshu.com normalize to canonical targets', async () => {
+	const biliResolved = await resolveTarget('看这个 https://bili2233.cn/AbCdEf复制打开', {
+		fetchImpl: async (url) => {
+			assert.equal(url, 'https://bili2233.cn/AbCdEf');
+			return new Response(null, {
+				status: 302,
+				headers: {location: 'https://m.bilibili.com/video/BV19Pnb6REhD/?p=2&share_source=copy'},
+			});
+		},
+	});
+	assert.deepEqual(biliResolved, {
+		platform: 'bilibili',
+		id: 'BV19Pnb6REhD',
+		page: 2,
+		url: 'https://www.bilibili.com/video/BV19Pnb6REhD/?p=2',
+		startTimeSeconds: null,
+	});
+
+	const dyId = '7677789451007649658';
+	for (const dyUrl of [
+		`https://m.douyin.com/share/video/${dyId}/?region=CN`,
+		`https://m.douyin.com/video/${dyId}`,
+		`https://m.douyin.com/ root?modal_id=${dyId}`.replace(' root', ''),
+	]) {
+		assert.equal(normalizeUrl(dyUrl).url, `https://www.douyin.com/video/${dyId}`);
+	}
+
+	const xhsId = '6adb92b90000000031037a66';
+	const xhs = normalizeUrl(
+		`https://m.xiaohongshu.com/discovery/item/${xhsId}?xsec_token=tok123&xsec_source=pc_feed&utm=1`,
+	);
+	assert.equal(xhs.platform, 'xiaohongshu');
+	assert.equal(xhs.id, xhsId);
+	assert.equal(
+		xhs.url,
+		`https://www.xiaohongshu.com/explore/${xhsId}?xsec_token=tok123&xsec_source=pc_feed`,
+	);
+});

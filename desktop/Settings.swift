@@ -106,13 +106,16 @@ struct DependencyStatus: Equatable {
 
   var allItems: [DependencyItem] { [node, ytdlp, ffmpeg, ffprobe] }
   var allCoreReady: Bool { node.ok && ytdlp.ok && ffmpeg.ok }
+  var allReady: Bool { node.ok && ytdlp.ok && ffmpeg.ok && ffprobe.ok }
   var missingCoreNames: [String] {
     [node, ytdlp, ffmpeg].filter { !$0.ok }.map(\.name)
   }
 
-  static func parse(_ raw: [String: Any]?, localNode: NodeRuntimeInfo?) -> DependencyStatus {
+  static func parse(_ raw: [String: Any]?, localSnapshot: LocalRuntimeSnapshot?) -> DependencyStatus
+  {
     func parseEntry(
-      _ keys: [String], id: String, name: String, subtitle: String, required: Bool
+      _ keys: [String], id: String, name: String, subtitle: String, required: Bool,
+      fallback: DiscoveredToolInfo?
     ) -> DependencyItem {
       var dict: [String: Any]?
       for key in keys {
@@ -121,46 +124,38 @@ struct DependencyStatus: Equatable {
           break
         }
       }
-      let ok = (dict?["ok"] as? Bool) ?? (dict?["available"] as? Bool) ?? false
-      let version = (dict?["version"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-      let path = (dict?["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      var ok = (dict?["ok"] as? Bool) ?? (dict?["available"] as? Bool) ?? false
+      var version = (dict?["version"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      var path = (dict?["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+      if let fallback {
+        if !ok && fallback.ok {
+          ok = true
+          version = fallback.version ?? version
+          path = fallback.path ?? path
+        } else {
+          if version == nil { version = fallback.version }
+          if path == nil { path = fallback.path }
+        }
+      }
+
       return DependencyItem(
         id: id, name: name, subtitle: subtitle, ok: ok, version: version, path: path,
         required: required)
     }
 
-    var nodeItem = parseEntry(
+    let nodeItem = parseEntry(
       ["node"], id: "node", name: "Node.js 22.13+", subtitle: "核心下载引擎与本地守护进程运行时",
-      required: true)
-    if !nodeItem.ok, let localNode {
-      nodeItem = DependencyItem(
-        id: "node",
-        name: "Node.js 22.13+",
-        subtitle: "核心下载引擎与本地守护进程运行时",
-        ok: localNode.isSupported,
-        version: localNode.version,
-        path: localNode.path,
-        required: true)
-    } else if nodeItem.path == nil, let localNode {
-      nodeItem = DependencyItem(
-        id: "node",
-        name: "Node.js 22.13+",
-        subtitle: "核心下载引擎与本地守护进程运行时",
-        ok: nodeItem.ok,
-        version: nodeItem.version ?? localNode.version,
-        path: localNode.path,
-        required: true)
-    }
-
+      required: true, fallback: localSnapshot?.node)
     let ytdlpItem = parseEntry(
       ["ytdlp", "ytDlp", "yt-dlp"], id: "ytdlp", name: "yt-dlp",
-      subtitle: "解析与下载各平台高清视频流", required: true)
+      subtitle: "解析与下载各平台高清视频流", required: true, fallback: localSnapshot?.ytdlp)
     let ffmpegItem = parseEntry(
       ["ffmpeg"], id: "ffmpeg", name: "FFmpeg",
-      subtitle: "音视频合流与标准 MP4 转封装", required: true)
+      subtitle: "音视频合流与标准 MP4 转封装", required: true, fallback: localSnapshot?.ffmpeg)
     let ffprobeItem = parseEntry(
       ["ffprobe"], id: "ffprobe", name: "ffprobe",
-      subtitle: "校验视频编码与音轨完整性", required: false)
+      subtitle: "校验视频编码与音轨完整性", required: false, fallback: localSnapshot?.ffprobe)
 
     return DependencyStatus(
       node: nodeItem, ytdlp: ytdlpItem, ffmpeg: ffmpegItem, ffprobe: ffprobeItem)
@@ -218,7 +213,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     let host = NSHostingController(rootView: root)
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 580, height: 480),
+      contentRect: NSRect(x: 0, y: 0, width: 600, height: 540),
       styleMask: [.titled, .closable, .miniaturizable],
       backing: .buffered,
       defer: false
@@ -243,11 +238,12 @@ struct SettingsView: View {
   @EnvironmentObject var prefs: FetchyPrefs
   @ObservedObject var downloads: DownloadsModel
   @ObservedObject var nav: SettingsNavigationModel
-  @State private var copiedInstallCmd = false
+  @ObservedObject private var runtimeManager = RuntimeManager.shared
+  @State private var copiedPathCmd = false
   @State private var savingDir = false
   @State private var dirStatusMessage = ""
 
-  private let brewCommand = "brew install node yt-dlp ffmpeg"
+  private let pathExportCommand = #"export PATH="$HOME/.local/bin:$PATH""#
 
   var body: some View {
     VStack(spacing: 0) {
@@ -257,8 +253,13 @@ struct SettingsView: View {
           let active = nav.tab == tab
           Button {
             nav.tab = tab
-            if tab == .environment && downloads.dependencies == nil {
-              Task { await downloads.checkDependencies(force: true) }
+            if tab == .environment {
+              Task {
+                if downloads.dependencies == nil {
+                  await downloads.checkDependencies(force: true)
+                }
+                await runtimeManager.refreshIntegrationStatus()
+              }
             }
           } label: {
             VStack(spacing: 4) {
@@ -295,13 +296,14 @@ struct SettingsView: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
-    .frame(width: 580, height: 480)
+    .frame(width: 600, height: 540)
     .tint(fetchyAccent)
     .task {
       await downloads.loadOutputDirFromSettings()
       if downloads.dependencies == nil {
         await downloads.checkDependencies(force: false)
       }
+      await runtimeManager.refreshIntegrationStatus()
     }
   }
 
@@ -464,8 +466,9 @@ struct SettingsView: View {
           Spacer()
           Button {
             Task {
-              NodeRuntimeResolver.shared.invalidate()
+              runtimeManager.invalidateCache()
               await downloads.checkDependencies(force: true)
+              await runtimeManager.refreshIntegrationStatus()
             }
           } label: {
             if downloads.checkingDependencies {
@@ -477,7 +480,7 @@ struct SettingsView: View {
               Label("重新检测", systemImage: "arrow.clockwise")
             }
           }
-          .disabled(downloads.checkingDependencies)
+          .disabled(downloads.checkingDependencies || runtimeManager.isInstalling)
         }
 
         if let status = downloads.dependencies {
@@ -539,37 +542,72 @@ struct SettingsView: View {
           .frame(maxWidth: .infinity, minHeight: 140)
         }
 
-        // Homebrew install helper card
-        VStack(alignment: .leading, spacing: 8) {
-          Text("一键安装 / 更新依赖").font(.callout.weight(.semibold))
-          HStack(spacing: 10) {
-            Text(brewCommand)
-              .font(.system(.caption, design: .monospaced))
-              .textSelection(.enabled)
-              .padding(.horizontal, 10).padding(.vertical, 7)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                  .fill(Color(nsColor: .textBackgroundColor))
-              )
-            Button {
-              NSPasteboard.general.clearContents()
-              NSPasteboard.general.setString(brewCommand, forType: .string)
-              copiedInstallCmd = true
-              DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                copiedInstallCmd = false
-              }
-            } label: {
-              Label(
-                copiedInstallCmd ? "已复制命令" : "复制 Homebrew 安装命令",
-                systemImage: copiedInstallCmd ? "checkmark" : "doc.on.doc")
+        // 1-Click Self-Bootstrapping Runtime Installer Card (zero Node/Terminal required)
+        VStack(alignment: .leading, spacing: 10) {
+          HStack {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("一键自动配置运行组件").font(.callout.weight(.semibold))
+              Text("自动下载经 SHA-256 校验的 Apple Silicon 原生组件，无需打开终端或安装 Homebrew。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            Spacer()
+            if runtimeManager.isInstalling {
+              Button("取消") {
+                runtimeManager.cancelInstall()
+              }
+              .controlSize(.small)
+            } else if let status = downloads.dependencies, status.allReady {
+              Button("重新安装内置运行时") {
+                triggerRuntimeInstall(forceAll: true)
+              }
+              .controlSize(.small)
+            } else {
+              Button("一键安装缺失组件") {
+                triggerRuntimeInstall(forceAll: false)
+              }
+              .buttonStyle(.borderedProminent)
+              .controlSize(.small)
+            }
           }
-          Text("在「终端」粘贴运行后，点击上方「重新检测」即可立即生效。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+
+          if runtimeManager.isInstalling {
+            VStack(alignment: .leading, spacing: 6) {
+              ProgressView(value: runtimeManager.overallProgress)
+                .progressViewStyle(.linear)
+                .tint(fetchyAccent)
+              HStack {
+                Text(runtimeManager.statusText)
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+                Spacer()
+                Text("\(Int((runtimeManager.overallProgress * 100).rounded()))%")
+                  .font(.caption.monospacedDigit())
+                  .foregroundStyle(.secondary)
+              }
+            }
+          } else if let err = runtimeManager.lastError, !err.isEmpty {
+            HStack(spacing: 8) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.caption)
+              Text(err)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+              Spacer()
+              Button("重试") {
+                triggerRuntimeInstall(forceAll: false)
+              }
+              .buttonStyle(.borderedProminent)
+              .controlSize(.mini)
+            }
+          } else if downloads.dependencies?.allReady == true {
+            Label("所有下载与音视频合流组件均已就绪", systemImage: "checkmark.seal.fill")
+              .font(.caption)
+              .foregroundStyle(.green)
+          }
         }
         .padding(12)
         .background(
@@ -580,8 +618,168 @@ struct SettingsView: View {
                 .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
             )
         )
+
+        // 1-Click CLI & Browser Extension Integration Card
+        VStack(alignment: .leading, spacing: 10) {
+          Text("命令行与浏览器扩展").font(.headline)
+
+          VStack(spacing: 0) {
+            // Row 1: Install fetchy CLI symlink
+            VStack(alignment: .leading, spacing: 8) {
+              HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                  HStack(spacing: 6) {
+                    Text("fetchy 命令行工具").font(.callout.weight(.semibold))
+                    statusCapsule(
+                      ok: runtimeManager.cliStatus.installed,
+                      okText: "已安装",
+                      pendingText: "未安装")
+                  }
+                  Text(
+                    runtimeManager.cliStatus.installed
+                      ? "~/.local/bin/fetchy 已链接至当前应用"
+                      : "创建 ~/.local/bin/fetchy 软链接，与桌面端共享资料库与登录态。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(
+                  runtimeManager.cliStatus.pointsToCurrentBundle
+                    ? "重新安装命令行工具" : "安装 fetchy 命令行工具"
+                ) {
+                  Task { await runtimeManager.installCLISymlink() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(runtimeManager.busyIntegration)
+              }
+
+              if runtimeManager.cliStatus.installed && !runtimeManager.cliStatus.inLoginPath {
+                VStack(alignment: .leading, spacing: 5) {
+                  Text("当前登录终端 PATH 尚未包含 ~/.local/bin，可将下面一行加入 ~/.zshrc：")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                  HStack(spacing: 8) {
+                    Text(pathExportCommand)
+                      .font(.system(.caption2, design: .monospaced))
+                      .textSelection(.enabled)
+                      .padding(.horizontal, 8).padding(.vertical, 5)
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                      .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                          .fill(Color(nsColor: .textBackgroundColor))
+                      )
+                    Button(copiedPathCmd ? "已复制" : "复制") {
+                      NSPasteboard.general.clearContents()
+                      NSPasteboard.general.setString(pathExportCommand, forType: .string)
+                      copiedPathCmd = true
+                      DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                        copiedPathCmd = false
+                      }
+                    }
+                    .controlSize(.mini)
+                  }
+                }
+              }
+            }
+            .padding(12)
+
+            Divider().padding(.leading, 12)
+
+            // Row 2: 1-Click Chrome / Ego Lite Native Host Registration
+            VStack(alignment: .leading, spacing: 8) {
+              HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                  HStack(spacing: 6) {
+                    Text("Chrome / Ego Lite 浏览器扩展").font(.callout.weight(.semibold))
+                    statusCapsule(
+                      ok: runtimeManager.extensionStatus.chromeConnected,
+                      okText: "Chrome 已连接",
+                      pendingText: "Chrome 未连接")
+                    statusCapsule(
+                      ok: runtimeManager.extensionStatus.egoConnected,
+                      okText: "Ego Lite 已连接",
+                      pendingText: "Ego Lite 未连接")
+                  }
+                  Text("一键注册本地通信服务，在外部浏览器侧边栏直接调用本机高速下载引擎。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+              }
+
+              HStack(spacing: 8) {
+                Button("连接 Chrome 扩展") {
+                  Task { await runtimeManager.connectBrowserExtension(browser: "chrome") }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(
+                  runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
+
+                Button("连接 Ego Lite 扩展") {
+                  Task { await runtimeManager.connectBrowserExtension(browser: "ego") }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(
+                  runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
+
+                if !runtimeManager.extensionStatus.chromeConnected
+                  || !runtimeManager.extensionStatus.egoConnected
+                {
+                  Button("一键全部连接") {
+                    Task { await runtimeManager.connectBrowserExtension(browser: "all") }
+                  }
+                  .buttonStyle(.borderedProminent)
+                  .controlSize(.small)
+                  .disabled(
+                    runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
+                }
+              }
+            }
+            .padding(12)
+          }
+          .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+              .fill(Color(nsColor: .controlBackgroundColor))
+              .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                  .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+              )
+          )
+
+          if !runtimeManager.integrationFeedback.isEmpty {
+            Text(runtimeManager.integrationFeedback)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+        }
       }
       .padding(20)
+    }
+  }
+
+  @ViewBuilder private func statusCapsule(ok: Bool, okText: String, pendingText: String)
+    -> some View
+  {
+    Text(ok ? okText : pendingText)
+      .font(.caption2.weight(.medium))
+      .foregroundStyle(ok ? Color.green : Color.secondary)
+      .padding(.horizontal, 6).padding(.vertical, 1)
+      .background(
+        Capsule().fill(ok ? Color.green.opacity(0.12) : Color.primary.opacity(0.06))
+      )
+  }
+
+  private func triggerRuntimeInstall(forceAll: Bool) {
+    runtimeManager.installMissingRuntime(
+      currentStatus: downloads.dependencies,
+      forceAll: forceAll
+    ) {
+      await downloads.checkDependencies(force: true)
+      await runtimeManager.refreshIntegrationStatus()
+      app.showToast("运行组件已安装就绪", style: .success)
     }
   }
 

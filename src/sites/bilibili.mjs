@@ -4,8 +4,8 @@ export default {
 	id: 'bilibili',
 	label: 'B站',
 	hosts: ['bilibili.com', 'www.bilibili.com', 'm.bilibili.com'],
-	shortHosts: ['b23.tv'],
-	thumbnailHosts: ['hdslb.com'],
+	shortHosts: ['b23.tv', 'bili2233.cn'],
+	thumbnailHosts: ['hdslb.com', 'biliimg.com'],
 	matchesSource(target, info) {
 		const page = target.page ?? 1;
 		if (target.id.startsWith('BV')) {

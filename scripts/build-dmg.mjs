@@ -45,9 +45,11 @@ if (!(await exists(icnsPath)) || !(await exists(bg1x)) || !(await exists(bg2x)))
 // 2. Ensure dist/Fetchy.app exists (or rebuild when requested).
 const rebuild = process.argv.includes('--rebuild');
 const portable = process.argv.includes('--portable');
+const bundleRuntime = process.argv.includes('--bundle-runtime');
 if (rebuild || !(await exists(appBundle))) {
 	const args = [path.join(root, 'scripts/build-desktop.mjs')];
 	if (portable) args.push('--portable');
+	if (bundleRuntime) args.push('--bundle-runtime');
 	await tool(process.execPath, args);
 }
 

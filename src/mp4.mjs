@@ -3,6 +3,7 @@ import fs, {copyFile, lstat, open, realpath, rm, stat} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {EngineError, fileWriteError, runProcess} from './process.mjs';
+import {bundledBinary, findExecutable, managedBinary} from './dependencies.mjs';
 
 const NO_HARDLINK = new Set(['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EXDEV']);
 const sameFile = (a, b) => a?.isFile() && b?.isFile() && a.dev === b.dev && a.ino === b.ino;
@@ -41,9 +42,15 @@ function checkOptions(filepath, options) {
 	}
 }
 
-async function binaries(options) {
-	let ffmpeg = 'ffmpeg';
-	let ffprobe = options.ffprobePath ?? 'ffprobe';
+export async function resolveMediaBinaries(options = {}) {
+	let ffmpeg =
+		bundledBinary('ffmpeg') ?? findExecutable('ffmpeg') ?? managedBinary('ffmpeg') ?? 'ffmpeg';
+	let ffprobe =
+		options.ffprobePath ??
+		bundledBinary('ffprobe') ??
+		findExecutable('ffprobe') ??
+		managedBinary('ffprobe') ??
+		'ffprobe';
 	if (options.ffmpegLocation) {
 		const location = path.resolve(options.ffmpegLocation);
 		let directory = false;
@@ -110,15 +117,27 @@ async function probe(filepath, binary, settings) {
 	};
 }
 
-function validateConverted(source, output) {
+function validateConverted(source, output, mode = 'copy') {
+	const expectedWidth =
+		mode === 'transcode' && source.video.width >= 2
+			? Math.trunc(source.video.width / 2) * 2
+			: mode === 'transcode'
+				? 2
+				: source.video.width;
+	const expectedHeight =
+		mode === 'transcode' && source.video.height >= 2
+			? Math.trunc(source.video.height / 2) * 2
+			: mode === 'transcode'
+				? 2
+				: source.video.height;
 	const tolerance = Math.max(0.5, Math.min(3, source.duration * 0.001));
 	if (
 		!output.mp4 ||
 		!output.compatibleVideo ||
 		!output.compatibleAudio ||
 		(source.audio.length > 0 && output.audio.length === 0) ||
-		output.video.width !== source.video.width ||
-		output.video.height !== source.video.height ||
+		output.video.width !== expectedWidth ||
+		output.video.height !== expectedHeight ||
 		Math.abs(output.duration - source.duration) > tolerance
 	) {
 		fail('output_invalid', 'MP4 校验失败：编码、音轨、分辨率或时长与要求不符。');
@@ -146,7 +165,7 @@ export async function ensureCompatibleMp4(filepath, options = {}) {
 		fail('output_invalid', '源媒体文件不存在或不是有效文件。');
 	}
 	const directory = path.dirname(sourcePath);
-	const paths = await binaries(options);
+	const paths = await resolveMediaBinaries(options);
 	const source = await probe(sourcePath, paths.ffprobe, {
 		signal: options.signal,
 		timeoutMs: remaining(),
@@ -228,10 +247,21 @@ export async function ensureCompatibleMp4(filepath, options = {}) {
 				'-map_chapters',
 				'-1',
 			];
-			if (source.video.codec_name === 'h264' && source.video.pix_fmt === 'yuv420p')
+			if (
+				source.video.codec_name === 'h264' &&
+				source.video.pix_fmt === 'yuv420p' &&
+				source.video.width % 2 === 0 &&
+				source.video.height % 2 === 0
+			)
 				args.push('-c:v', 'copy');
-			else
+			else {
+				const scaleFilter =
+					source.video.width < 2 || source.video.height < 2
+						? 'scale=max(2\\,trunc(iw/2)*2):max(2\\,trunc(ih/2)*2)'
+						: 'scale=trunc(iw/2)*2:trunc(ih/2)*2';
 				args.push(
+					'-vf',
+					scaleFilter,
 					'-c:v',
 					'libx264',
 					'-crf',
@@ -243,6 +273,7 @@ export async function ensureCompatibleMp4(filepath, options = {}) {
 					'-fps_mode',
 					'passthrough',
 				);
+			}
 			if (source.audio.length) {
 				if (source.audio[0].codec_name === 'aac') args.push('-c:a', 'copy');
 				else args.push('-c:a', 'aac', '-b:a', '192k');
@@ -266,7 +297,7 @@ export async function ensureCompatibleMp4(filepath, options = {}) {
 			signal: options.signal,
 			timeoutMs: remaining(),
 		});
-		validateConverted(source, output);
+		validateConverted(source, output, mode);
 		remaining();
 		// Both paths exclusively create the output, including on volumes without hard links.
 		try {

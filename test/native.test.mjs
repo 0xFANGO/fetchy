@@ -931,3 +931,51 @@ test('identifying a video borrows the sign-in, and its sign-in errors reach the 
 	assert.deepEqual(lent, ['https://youtu.be/test-video']);
 	assert.equal(publicError({code: 'premium_required'}).code, 'premium_required');
 });
+
+test('status reports activeTasks and shutdown rejects with busy unless force is true', async (t) => {
+	const gate = deferred();
+	const shutdownCalls = [];
+	const {controller, directory} = await fixture(t, {
+		core: {
+			downloadVideo: async (_input, settings) => {
+				await gate.promise;
+				return output(settings.outputDir);
+			},
+		},
+	});
+	controller.onShutdown = (info) => {
+		shutdownCalls.push(info);
+	};
+	const idleStatus = await controller.request('status');
+	assert.equal(idleStatus.activeTasks, 0);
+	assert.equal(idleStatus.pid, process.pid);
+	assert.equal(typeof idleStatus.version, 'string');
+	assert.equal(typeof idleStatus.scriptPath, 'string');
+
+	await controller.request('start', {
+		input: 'https://youtu.be/test-video',
+		taskId: 'busy-shutdown-test',
+		metadata,
+	});
+	const busyStatus = await controller.request('status');
+	assert.equal(busyStatus.activeTasks, 1);
+
+	const socketPath = path.join(directory, 'bridge.sock');
+	const server = await startServer(controller, socketPath);
+	t.after(() => server.close());
+	const rpcClient = await client(socketPath);
+	t.after(() => rpcClient.socket.destroy());
+
+	const rejected = await rpcClient.call('s1', 'shutdown', {});
+	assert.equal(rejected.ok, false);
+	assert.equal(rejected.error.code, 'busy');
+	assert.equal(rejected.error.message, '当前有进行中的下载任务，请稍后再重启后台服务。');
+	assert.equal(shutdownCalls.length, 0);
+
+	const forced = await rpcClient.call('s2', 'shutdown', {force: true});
+	assert.equal(forced.ok, true);
+	assert.deepEqual(forced.result, {ok: true});
+
+	gate.resolve();
+	await controller.downloadPromise;
+});

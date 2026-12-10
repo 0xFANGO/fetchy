@@ -525,3 +525,188 @@ test('importAllBrowserCookies requests allProfiles and passes union of site sess
 	assert.ok(seenOpts.sessionNames.includes('SESSDATA'));
 	assert.ok(seenOpts.sessionNames.includes('auth_token'));
 });
+
+test('xiaohongshu keeps url for profile stability while exposing loginUrl for desktop.login', async (t) => {
+	const xhs = await accounts.findAccount('xiaohongshu');
+	assert.equal(xhs.url, 'https://www.xiaohongshu.com/');
+	assert.equal(xhs.loginUrl, 'https://www.xiaohongshu.com/login');
+
+	const rednote = await accounts.findAccount(
+		'https://www.rednote.com/explore/66112233445566778899aabb',
+	);
+	assert.equal(rednote.profile, xhs.profile);
+	assert.equal(rednote.url, 'https://www.rednote.com/');
+	assert.equal(rednote.loginUrl, undefined);
+
+	if (process.platform === 'darwin') {
+		const prevApp = process.env.FETCHY_DESKTOP_APP;
+		const bundle = path.join(dir, 'login-url-test.app');
+		const executable = path.join(bundle, 'Contents/MacOS/Fetchy');
+		const argsLog = path.join(dir, 'login-args.txt');
+		await mkdir(path.dirname(executable), {recursive: true});
+		await writeFile(
+			executable,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argsLog)}\necho '{"delivered":true}'\n`,
+			{mode: 0o755},
+		);
+		process.env.FETCHY_DESKTOP_APP = bundle;
+		t.after(() => {
+			if (prevApp === undefined) delete process.env.FETCHY_DESKTOP_APP;
+			else process.env.FETCHY_DESKTOP_APP = prevApp;
+		});
+		const desktop = await import('../bin/desktop.mjs');
+		const res = await desktop.login('xiaohongshu');
+		assert.equal(res.opened, true);
+		assert.equal(res.site, 'xiaohongshu');
+		assert.equal(res.url, 'https://www.xiaohongshu.com/login');
+		const loggedArgs = (await readFile(argsLog, 'utf8')).trim().split('\n');
+		assert.deepEqual(loggedArgs, ['notify', 'login', 'https://www.xiaohongshu.com/login']);
+	}
+});
+
+test('resolveScope maps xhslink.com to domestic Xiaohongshu cookies and apex rednote.com to regional hosts', async () => {
+	const xhsShort = await accounts.resolveScope('https://xhslink.com/o/test123');
+	assert.equal(xhsShort.account.site, 'xiaohongshu');
+	assert.match(xhsShort.account.stateKey, /:verified:xiaohongshu\.com$/);
+	assert.ok(xhsShort.hosts.includes('www.xiaohongshu.com'));
+	assert.ok(!xhsShort.hosts.includes('www.rednote.com'));
+
+	let lentFileText = '';
+	await accounts.withSiteCookies(
+		'https://xhslink.com/o/test123',
+		async (file) => {
+			assert.ok(file);
+			lentFileText = await readFile(file, 'utf8');
+		},
+		{
+			readCookies: async () => [
+				{name: 'web_session', value: 'dom-sess', domain: '.xiaohongshu.com', path: '/'},
+				{name: 'web_session', value: 'intl-sess', domain: '.rednote.com', path: '/'},
+			],
+		},
+	);
+	assert.match(lentFileText, /dom-sess/);
+	assert.doesNotMatch(lentFileText, /intl-sess/);
+
+	const apexRednote = await accounts.resolveScope(
+		'https://rednote.com/explore/66112233445566778899aabb',
+	);
+	assert.match(apexRednote.account.stateKey, /:verified:rednote\.com$/);
+	assert.ok(apexRednote.hosts.includes('rednote.com'));
+	assert.ok(apexRednote.hosts.includes('www.rednote.com'));
+
+	let rednoteText = '';
+	await accounts.withSiteCookies(
+		'https://rednote.com/explore/66112233445566778899aabb',
+		async (file) => {
+			assert.ok(file);
+			rednoteText = await readFile(file, 'utf8');
+		},
+		{
+			readCookies: async () => [
+				{name: 'web_session', value: 'www-only-rednote', domain: 'www.rednote.com', path: '/'},
+			],
+		},
+	);
+	assert.match(rednoteText, /www-only-rednote/);
+});
+
+test('cookieHeader filters expired cookies and enforces RFC 6265 path boundary; netscapeCookies drops negative expires', () => {
+	const past = Math.floor(Date.now() / 1000) - 60;
+	const future = Math.floor(Date.now() / 1000) + 3600;
+	const cookies = [
+		{name: 'valid_app', value: '1', domain: '.example.com', path: '/app', expires: future},
+		{name: 'slash_app', value: '2', domain: '.example.com', path: '/app/', expires: future},
+		{name: 'expired_pos', value: '3', domain: '.example.com', path: '/', expires: past},
+		{name: 'expired_neg', value: '4', domain: '.example.com', path: '/', expires: -100},
+		{name: 'session_root', value: '5', domain: '.example.com', path: '/', expires: 0},
+	];
+	// `/app` must NOT match `/apple`
+	assert.equal(accounts.cookieHeader(cookies, 'https://www.example.com/apple'), 'session_root=5');
+	// `/app` matches `/app`, while `/app/` requires trailing slash
+	assert.equal(
+		accounts.cookieHeader(cookies, 'https://www.example.com/app'),
+		'valid_app=1; session_root=5',
+	);
+	// Both `/app` and `/app/` match `/app/settings`
+	assert.equal(
+		accounts.cookieHeader(cookies, 'https://www.example.com/app/settings'),
+		'valid_app=1; slash_app=2; session_root=5',
+	);
+
+	const netscape = accounts.netscapeCookies(cookies);
+	assert.match(netscape, /valid_app\t1/);
+	assert.match(netscape, /\t0\tsession_root\t5/);
+	assert.doesNotMatch(netscape, /expired_pos/);
+	assert.doesNotMatch(netscape, /expired_neg/);
+});
+
+test('single-site importBrowserCookies requests allProfiles consistently with import all', async () => {
+	let seenOpts = null;
+	await accounts.importBrowserCookies('bilibili', 'chrome', {
+		extractCookies: async (_browser, _hosts, opts) => {
+			seenOpts = opts;
+			return [{name: 'SESSDATA', value: 'profile2-sess', domain: '.bilibili.com', path: '/'}];
+		},
+		writeCookies: async () => {},
+		readCookies: async () => [
+			{name: 'SESSDATA', value: 'profile2-sess', domain: '.bilibili.com', path: '/'},
+		],
+	});
+	assert.equal(seenOpts?.allProfiles, true);
+	assert.deepEqual(seenOpts?.sessionNames, ['SESSDATA']);
+});
+
+test('withSiteCookies preserves healthy desktop login on single private/restricted video unless session verification fails', async () => {
+	const bilibili = await accounts.findAccount('bilibili');
+	await accounts.forgetAccount(bilibili);
+	const validJar = session('healthy-sess');
+	const readCookies = async () => validJar;
+
+	assert.equal((await accounts.accountStatus(bilibili, {readCookies})).status, 'logged_in');
+
+	// 1. Session verification confirms user is still logged in -> keep auth_required, do NOT mark expired
+	await assert.rejects(
+		accounts.withSiteCookies(
+			'https://www.bilibili.com/video/BV1private',
+			async () => {
+				throw Object.assign(new Error('该内容需要有效的登录或访问权限。'), {
+					code: 'auth_required',
+				});
+			},
+			{
+				readCookies,
+				fetchImpl: async () =>
+					new Response(JSON.stringify({code: 0, data: {isLogin: true, mid: 42}}), {
+						status: 200,
+						headers: {'content-type': 'application/json'},
+					}),
+			},
+		),
+		{code: 'auth_required'},
+	);
+	assert.equal((await accounts.accountStatus(bilibili, {readCookies})).status, 'logged_in');
+
+	// 2. Session verification confirms session itself expired -> mark expired and throw login_expired
+	await assert.rejects(
+		accounts.withSiteCookies(
+			'https://www.bilibili.com/video/BV1expired',
+			async () => {
+				throw Object.assign(new Error('该内容需要有效的登录或访问权限。'), {
+					code: 'auth_required',
+				});
+			},
+			{
+				readCookies,
+				fetchImpl: async () =>
+					new Response(JSON.stringify({code: -101, data: {isLogin: false}}), {
+						status: 200,
+						headers: {'content-type': 'application/json'},
+					}),
+			},
+		),
+		{code: 'login_expired'},
+	);
+	assert.equal((await accounts.accountStatus(bilibili, {readCookies})).status, 'expired');
+	await accounts.forgetAccount(bilibili);
+});

@@ -6,28 +6,59 @@ struct KnownAccountSite {
   let site: String
   let label: String
   let url: String
+  let loginUrl: String
   let hosts: [String]
   let session: [String]
   let monogram: String
   let tint: Color
+
+  init(
+    site: String,
+    label: String,
+    url: String,
+    loginUrl: String? = nil,
+    hosts: [String],
+    session: [String],
+    monogram: String,
+    tint: Color
+  ) {
+    self.site = site
+    self.label = label
+    self.url = url
+    self.loginUrl = loginUrl ?? url
+    self.hosts = hosts
+    self.session = session
+    self.monogram = monogram
+    self.tint = tint
+  }
 }
 
 let knownAccountSites: [KnownAccountSite] = [
   KnownAccountSite(
     site: "xiaohongshu", label: "小红书", url: "https://www.xiaohongshu.com/",
-    hosts: ["www.xiaohongshu.com", "xiaohongshu.com", "www.rednote.com", "rednote.com", "xhslink.com"],
+    loginUrl: XiaohongshuLogin.domesticLoginURLString,
+    hosts: [
+      "www.xiaohongshu.com", "xiaohongshu.com", "m.xiaohongshu.com",
+      "www.rednote.com", "rednote.com", "xhslink.com",
+    ],
     session: ["web_session"],
     monogram: "红",
     tint: Color(red: 0.96, green: 0.19, blue: 0.25)),
   KnownAccountSite(
     site: "douyin", label: "抖音", url: "https://www.douyin.com/",
-    hosts: ["www.douyin.com", "douyin.com", "v.douyin.com", "www.iesdouyin.com", "iesdouyin.com"],
+    hosts: [
+      "www.douyin.com", "douyin.com", "m.douyin.com", "v.douyin.com",
+      "www.iesdouyin.com", "iesdouyin.com",
+    ],
     session: ["sessionid", "sessionid_ss"],
     monogram: "抖",
     tint: Color(red: 0.16, green: 0.18, blue: 0.24)),
   KnownAccountSite(
     site: "bilibili", label: "B站", url: "https://www.bilibili.com/",
-    hosts: ["www.bilibili.com", "bilibili.com", "space.bilibili.com", "m.bilibili.com", "b23.tv"],
+    hosts: [
+      "www.bilibili.com", "bilibili.com", "space.bilibili.com",
+      "m.bilibili.com", "b23.tv", "bili2233.cn",
+    ],
     session: ["SESSDATA"],
     monogram: "B",
     tint: Color(red: 0.98, green: 0.45, blue: 0.60)),
@@ -69,10 +100,15 @@ let knownAccountSites: [KnownAccountSite] = [
     tint: Color(red: 0.10, green: 0.72, blue: 0.68)),
 ]
 
+func loginUrlFor(site: String) -> String? {
+  knownAccountSites.first(where: { $0.site == site })?.loginUrl
+}
+
 struct AccountRow: Identifiable, Equatable {
   let site: String
   let label: String
   let url: String
+  let loginUrl: String
   let hosts: [String]
   let status: String
   let verified: Bool
@@ -186,6 +222,7 @@ private let externalBrowsers: [(id: String, label: String)] = [
         site: item.site,
         label: item.label,
         url: item.url,
+        loginUrl: item.loginUrl,
         hosts: item.hosts,
         status: status,
         verified: !item.session.isEmpty,
@@ -415,7 +452,7 @@ struct AccountsPane: View {
           }
         } else {
           Button("去登录") {
-            app.open(row.url, signingIn: true)
+            app.open(row.loginUrl, signingIn: true)
           }
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
