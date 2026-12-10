@@ -62,84 +62,66 @@ function roundedPolygonSvgPath(vertices) {
 	return parts.join('');
 }
 
-function buildBrandSvg({size, insetRatio, cornerRadiusRatio, includeInnerFrame, idPrefix}) {
-	const {palette, icon} = tokens;
-	const master = icon.masterSize;
+function buildBrandSvg({size, insetRatio, cornerRadiusRatio, idPrefix}) {
 	const inset = size * insetRatio;
 	const sq = size - inset * 2;
 	const rx = sq * cornerRadiusRatio;
-	const scale = sq / icon.squircle.size;
+	const scale = sq / 824;
 	const cx = size / 2;
 	const cy = size / 2;
 
-	const ribW = icon.ribbon.width * scale;
-	const ribH = icon.ribbon.height * scale;
-	const ribCy = cy + (icon.ribbon.y + icon.ribbon.height / 2 - master / 2) * scale;
-	const ribX = cx - ribW / 2;
-	const ribY = ribCy - ribH / 2;
-	const notchDepth = icon.ribbon.notchDepth * scale;
-	const topR = icon.ribbon.topCornerRadius * scale;
-	const notchR = icon.ribbon.notchCornerRadius * scale;
-
-	const ribbonD = roundedPolygonSvgPath([
-		{x: ribX, y: ribY, r: topR},
-		{x: ribX + ribW, y: ribY, r: topR},
-		{x: ribX + ribW, y: ribY + ribH, r: notchR},
-		{x: ribX + ribW / 2, y: ribY + ribH - notchDepth, r: notchR},
-		{x: ribX, y: ribY + ribH, r: notchR},
-	]);
-
-	const playCx = cx + icon.play.opticalOffsetX * scale;
-	const playCy = cy + (icon.play.centerY - master / 2) * scale;
-	const playW = icon.play.width * scale;
-	const playH = icon.play.height * scale;
-	const playR = icon.play.cornerRadius * scale;
+	const card = (dx, dy, w, h, r, rot, fillId, filterId = '') => {
+		const x = -(w / 2);
+		const y = -(h / 2);
+		const fAttr = filterId ? ` filter="url(#${filterId})"` : '';
+		return `<g transform="translate(${fmt(cx + dx * scale)} ${fmt(cy + dy * scale)}) rotate(${rot})">
+		<rect x="${fmt(x * scale)}" y="${fmt(y * scale)}" width="${fmt(w * scale)}" height="${fmt(h * scale)}" rx="${fmt(r * scale)}" fill="url(#${fillId})" stroke="#ffffff" stroke-opacity="0.55" stroke-width="${fmt(3.5 * scale)}"${fAttr}/>
+	</g>`;
+	};
 
 	const playD = roundedPolygonSvgPath([
-		{x: playCx - playW / 2, y: playCy - playH / 2, r: playR},
-		{x: playCx + playW / 2, y: playCy, r: playR},
-		{x: playCx - playW / 2, y: playCy + playH / 2, r: playR},
+		{x: -75, y: -123, r: 28},
+		{x: 99, y: -26, r: 28},
+		{x: -75, y: 71, r: 28},
 	]);
-
-	const innerInset = 34 * scale;
-	const innerSq = sq - innerInset * 2;
-	const innerRx = Math.max(4, rx - innerInset);
-	const innerFrameLine = includeInnerFrame
-		? `\n\t<rect x="${fmt(inset + innerInset)}" y="${fmt(inset + innerInset)}" width="${fmt(innerSq)}" height="${fmt(innerSq)}" rx="${fmt(innerRx)}" fill="none" stroke="#fffaf2" stroke-opacity="0.07" stroke-width="${fmt(1.5 * scale)}"/>`
-		: '';
 
 	return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">
 	<defs>
-		<linearGradient id="${idPrefix}-bg" x1="0" y1="0" x2="0" y2="1">
-			<stop offset="0%" stop-color="${palette.obsidian.top}"/>
-			<stop offset="50%" stop-color="${palette.obsidian.mid}"/>
-			<stop offset="100%" stop-color="${palette.obsidian.bottom}"/>
+		<linearGradient id="${idPrefix}-tile" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0%" stop-color="#ffffff"/>
+			<stop offset="56%" stop-color="#fcf7f1"/>
+			<stop offset="100%" stop-color="#f3eae1"/>
 		</linearGradient>
-		<radialGradient id="${idPrefix}-sheen" cx="50%" cy="14%" r="68%">
-			<stop offset="0%" stop-color="#fff8ec" stop-opacity="0.09"/>
-			<stop offset="100%" stop-color="#fff8ec" stop-opacity="0"/>
-		</radialGradient>
-		<linearGradient id="${idPrefix}-ribbon" x1="0" y1="0" x2="0" y2="1">
-			<stop offset="0%" stop-color="${palette.vermilion.specular}"/>
-			<stop offset="38%" stop-color="${palette.vermilion.body}"/>
-			<stop offset="100%" stop-color="${palette.vermilion.fold}"/>
+		<linearGradient id="${idPrefix}-sky" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#7ad0ff"/>
+			<stop offset="52%" stop-color="#3c98ff"/>
+			<stop offset="100%" stop-color="#286ef2"/>
 		</linearGradient>
-		<linearGradient id="${idPrefix}-ivory" x1="0" y1="0" x2="0" y2="1">
-			<stop offset="0%" stop-color="${palette.ivory.top}"/>
-			<stop offset="100%" stop-color="${palette.ivory.bottom}"/>
+		<linearGradient id="${idPrefix}-mango" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ffe26a"/>
+			<stop offset="52%" stop-color="#ffae34"/>
+			<stop offset="100%" stop-color="#ff8424"/>
 		</linearGradient>
-		<filter id="${idPrefix}-shadow" x="-20%" y="-15%" width="140%" height="145%">
-			<feDropShadow dx="0" dy="${fmt(14 * scale)}" stdDeviation="${fmt(14 * scale)}" flood-color="#000000" flood-opacity="0.42"/>
-		</filter>
-		<filter id="${idPrefix}-play-shadow" x="-25%" y="-25%" width="150%" height="150%">
-			<feDropShadow dx="0" dy="${fmt(5 * scale)}" stdDeviation="${fmt(5 * scale)}" flood-color="#691608" flood-opacity="0.34"/>
+		<linearGradient id="${idPrefix}-coral" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ff865c"/>
+			<stop offset="48%" stop-color="#ff5248"/>
+			<stop offset="100%" stop-color="#e82c5c"/>
+		</linearGradient>
+		<filter id="${idPrefix}-hero-shadow" x="-22%" y="-18%" width="144%" height="148%">
+			<feDropShadow dx="0" dy="${fmt(18 * scale)}" stdDeviation="${fmt(18 * scale)}" flood-color="#e83648" flood-opacity="0.34"/>
 		</filter>
 	</defs>
-	<rect x="${fmt(inset)}" y="${fmt(inset)}" width="${fmt(sq)}" height="${fmt(sq)}" rx="${fmt(rx)}" fill="url(#${idPrefix}-bg)"/>
-	<rect x="${fmt(inset)}" y="${fmt(inset)}" width="${fmt(sq)}" height="${fmt(sq)}" rx="${fmt(rx)}" fill="url(#${idPrefix}-sheen)"/>${innerFrameLine}
-	<rect x="${fmt(inset + 0.75 * scale)}" y="${fmt(inset + 0.75 * scale)}" width="${fmt(sq - 1.5 * scale)}" height="${fmt(sq - 1.5 * scale)}" rx="${fmt(rx - 0.75 * scale)}" fill="none" stroke="#fffaf2" stroke-opacity="0.14" stroke-width="${fmt(1.5 * scale)}"/>
-	<path d="${ribbonD}" fill="url(#${idPrefix}-ribbon)" filter="url(#${idPrefix}-shadow)"/>
-	<path d="${playD}" fill="url(#${idPrefix}-ivory)" filter="url(#${idPrefix}-play-shadow)"/>
+	<rect x="${fmt(inset)}" y="${fmt(inset)}" width="${fmt(sq)}" height="${fmt(sq)}" rx="${fmt(rx)}" fill="url(#${idPrefix}-tile)" stroke="#241a16" stroke-opacity="0.09" stroke-width="${fmt(2 * scale)}"/>
+	${card(-138, -36, 320, 376, 66, -14.5, `${idPrefix}-sky`)}
+	${card(140, -30, 320, 376, 66, 14.5, `${idPrefix}-mango`)}
+	<g transform="translate(${fmt(cx)} ${fmt(cy + 36 * scale)}) rotate(2.2)">
+		<rect x="${fmt(-211 * scale)}" y="${fmt(-220 * scale)}" width="${fmt(422 * scale)}" height="${fmt(440 * scale)}" rx="${fmt(88 * scale)}" fill="url(#${idPrefix}-coral)" stroke="#ffffff" stroke-opacity="0.58" stroke-width="${fmt(3.5 * scale)}" filter="url(#${idPrefix}-hero-shadow)"/>
+		<g transform="scale(${fmt(scale)})">
+			<path d="${playD}" fill="#ffffff"/>
+			<path d="M -94 122 Q 0 156 94 122" fill="none" stroke="#ffffff" stroke-opacity="0.94" stroke-width="25" stroke-linecap="round"/>
+		</g>
+	</g>
+	<path d="M ${fmt(cx + 240 * scale)} ${fmt(cy - 290 * scale)} Q ${fmt(cx + 248 * scale)} ${fmt(cy - 264 * scale)} ${fmt(cx + 274 * scale)} ${fmt(cy - 256 * scale)} Q ${fmt(cx + 248 * scale)} ${fmt(cy - 248 * scale)} ${fmt(cx + 240 * scale)} ${fmt(cy - 222 * scale)} Q ${fmt(cx + 232 * scale)} ${fmt(cy - 248 * scale)} ${fmt(cx + 206 * scale)} ${fmt(cy - 256 * scale)} Q ${fmt(cx + 232 * scale)} ${fmt(cy - 264 * scale)} ${fmt(cx + 240 * scale)} ${fmt(cy - 290 * scale)} Z" fill="#ffffff" fill-opacity="0.96"/>
 </svg>
 `;
 }

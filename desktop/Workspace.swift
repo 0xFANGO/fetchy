@@ -360,7 +360,7 @@ struct LocalCommands {
       return ("getSettings", [:], 15)
     case "set-output-dir":
       guard let dir = args.first else { return nil }
-      return ("saveSettings", ["outputDir": dir], 15)
+      return ("saveSettings", ["outputDir": dir, "source": "desktop"], 15)
     case "download-url":
       guard let payload,
         let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
@@ -422,7 +422,7 @@ struct LocalCommands {
         "limit": limit,
       ]
       if !sort.isEmpty { filters["sort"] = sort }
-      return ("librarySearch", ["filters": filters, "offset": offset, "limit": limit], 25)
+      return ("librarySearch", ["filters": filters, "offset": offset, "limit": limit, "paginated": true], 25)
     default:
       return nil
     }
@@ -1071,7 +1071,10 @@ struct FailedDownloadItem: Identifiable, Equatable {
     NativeSocketClient.shared.startEventListener { [weak self] event, payload in
       guard let self else { return }
       if event == "libraryState" || event == "state" {
-        if let data = payload["data"] as? [String: Any],
+        let directData =
+          (payload["data"] as? [String: Any])
+          ?? ((payload["state"] as? [String: Any])?["libraryState"] as? [String: Any])
+        if let data = directData,
           data["active"] != nil || data["stats"] != nil || data["counts"] != nil
         {
           self.applyDownloadsPayload(data)

@@ -1,34 +1,42 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
 	<defs>
-		<linearGradient id="fetchy-mark-bg" x1="0" y1="0" x2="0" y2="1">
-			<stop offset="0%" stop-color="#2F3631"/>
-			<stop offset="50%" stop-color="#202421"/>
-			<stop offset="100%" stop-color="#131614"/>
+		<linearGradient id="fetchy-mark-tile" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0%" stop-color="#ffffff"/>
+			<stop offset="56%" stop-color="#fcf7f1"/>
+			<stop offset="100%" stop-color="#f3eae1"/>
 		</linearGradient>
-		<radialGradient id="fetchy-mark-sheen" cx="50%" cy="14%" r="68%">
-			<stop offset="0%" stop-color="#fff8ec" stop-opacity="0.09"/>
-			<stop offset="100%" stop-color="#fff8ec" stop-opacity="0"/>
-		</radialGradient>
-		<linearGradient id="fetchy-mark-ribbon" x1="0" y1="0" x2="0" y2="1">
-			<stop offset="0%" stop-color="#F6805E"/>
-			<stop offset="38%" stop-color="#E4573A"/>
-			<stop offset="100%" stop-color="#BE371E"/>
+		<linearGradient id="fetchy-mark-sky" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#7ad0ff"/>
+			<stop offset="52%" stop-color="#3c98ff"/>
+			<stop offset="100%" stop-color="#286ef2"/>
 		</linearGradient>
-		<linearGradient id="fetchy-mark-ivory" x1="0" y1="0" x2="0" y2="1">
-			<stop offset="0%" stop-color="#FFFDF9"/>
-			<stop offset="100%" stop-color="#F0E6D8"/>
+		<linearGradient id="fetchy-mark-mango" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ffe26a"/>
+			<stop offset="52%" stop-color="#ffae34"/>
+			<stop offset="100%" stop-color="#ff8424"/>
 		</linearGradient>
-		<filter id="fetchy-mark-shadow" x="-20%" y="-15%" width="140%" height="145%">
-			<feDropShadow dx="0" dy="7" stdDeviation="7" flood-color="#000000" flood-opacity="0.42"/>
-		</filter>
-		<filter id="fetchy-mark-play-shadow" x="-25%" y="-25%" width="150%" height="150%">
-			<feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#691608" flood-opacity="0.34"/>
+		<linearGradient id="fetchy-mark-coral" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ff865c"/>
+			<stop offset="48%" stop-color="#ff5248"/>
+			<stop offset="100%" stop-color="#e82c5c"/>
+		</linearGradient>
+		<filter id="fetchy-mark-hero-shadow" x="-22%" y="-18%" width="144%" height="148%">
+			<feDropShadow dx="0" dy="9" stdDeviation="9" flood-color="#e83648" flood-opacity="0.34"/>
 		</filter>
 	</defs>
-	<rect x="50" y="50" width="412" height="412" rx="92.7" fill="url(#fetchy-mark-bg)"/>
-	<rect x="50" y="50" width="412" height="412" rx="92.7" fill="url(#fetchy-mark-sheen)"/>
-	<rect x="67" y="67" width="378" height="378" rx="75.7" fill="none" stroke="#fffaf2" stroke-opacity="0.07" stroke-width="0.75"/>
-	<rect x="50.38" y="50.38" width="411.25" height="411.25" rx="92.33" fill="none" stroke="#fffaf2" stroke-opacity="0.14" stroke-width="0.75"/>
-	<path d="M168 125A11 11 0 0 1 179 114L333 114A11 11 0 0 1 344 125L344 364.86A6 6 0 0 1 334.7 369.87L259.3 320.18A6 6 0 0 0 252.7 320.18L177.3 369.87A6 6 0 0 1 168 364.86Z" fill="url(#fetchy-mark-ribbon)" filter="url(#fetchy-mark-shadow)"/>
-	<path d="M225 188.02A9 9 0 0 1 238.47 180.21L287.35 208.19A9 9 0 0 1 287.35 223.81L238.47 251.79A9 9 0 0 1 225 243.98Z" fill="url(#fetchy-mark-ivory)" filter="url(#fetchy-mark-play-shadow)"/>
+	<rect x="50" y="50" width="412" height="412" rx="92.7" fill="url(#fetchy-mark-tile)" stroke="#241a16" stroke-opacity="0.09" stroke-width="1"/>
+	<g transform="translate(187 238) rotate(-14.5)">
+		<rect x="-80" y="-94" width="160" height="188" rx="33" fill="url(#fetchy-mark-sky)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.75"/>
+	</g>
+	<g transform="translate(326 241) rotate(14.5)">
+		<rect x="-80" y="-94" width="160" height="188" rx="33" fill="url(#fetchy-mark-mango)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.75"/>
+	</g>
+	<g transform="translate(256 274) rotate(2.2)">
+		<rect x="-105.5" y="-110" width="211" height="220" rx="44" fill="url(#fetchy-mark-coral)" stroke="#ffffff" stroke-opacity="0.58" stroke-width="1.75" filter="url(#fetchy-mark-hero-shadow)"/>
+		<g transform="scale(0.5)">
+			<path d="M-75 -75.33A28 28 0 0 1 -33.37 -99.79L55.13 -50.46A28 28 0 0 1 55.13 -1.54L-33.37 47.79A28 28 0 0 1 -75 23.33Z" fill="#ffffff"/>
+			<path d="M -94 122 Q 0 156 94 122" fill="none" stroke="#ffffff" stroke-opacity="0.94" stroke-width="25" stroke-linecap="round"/>
+		</g>
+	</g>
+	<path d="M 376 111 Q 380 124 393 128 Q 380 132 376 145 Q 372 132 359 128 Q 372 124 376 111 Z" fill="#ffffff" fill-opacity="0.96"/>
 </svg>
