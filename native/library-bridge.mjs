@@ -8,9 +8,7 @@ import {
 	getLibraryTask,
 	isEmptyPartialShell,
 	libraryRoot,
-	listFailedLibraryItems,
 	listLibraryTasks,
-	listQueuedLibraryItems,
 	listRecoverableNativeTasks,
 	markLibraryTaskInterrupted,
 	markLibraryTaskQueued,
@@ -20,6 +18,7 @@ import {
 	runLibraryTask,
 	searchLibrary,
 } from '../src/library/index.mjs';
+import {openLibrary} from '../src/library/storage.mjs';
 import {downloadAttachment, entryIdentity} from '../src/library/content.mjs';
 import {
 	PAGE_LIMIT,
@@ -270,11 +269,19 @@ function primaryFileFor(root, work) {
 	return work.filepath;
 }
 
+const STATE_PUSH_INTERVAL_MS = 200;
+
 export class LibraryBridge {
-	constructor(directory, {session, getOutputDir} = {}) {
+	constructor(directory, {session, getOutputDir, readOutputDir, engineOptions, onState} = {}) {
 		this.directory = directory;
-		this.options = {root: process.env.FETCHY_LIBRARY_DIR || path.join(directory, 'library')};
+		this.engineOptions = engineOptions ?? {};
+		this.options = {
+			...this.engineOptions,
+			root: process.env.FETCHY_LIBRARY_DIR || path.join(directory, 'library'),
+		};
 		this.getOutputDir = getOutputDir ?? null;
+		this.readOutputDir = readOutputDir ?? null;
+		this.onState = typeof onState === 'function' ? onState : null;
 		this.active = new Map();
 		this.preparing = 0;
 		this.uploads = new LibraryUploads();
@@ -298,6 +305,34 @@ export class LibraryBridge {
 		this.recentStarts = new Map();
 		this.nextXhsFetchAt = 0;
 		this.sessionApi = session;
+		// Cache for read-only DB summary polls, invalidated on local writes or SQLite file change.
+		this.writeGeneration = 0;
+		this.dbSummaryCache = null;
+		// Throttled live push state for Unix socket subscribers.
+		this.statePushTimer = null;
+		this.lastStatePushAt = 0;
+		this.pushingState = false;
+		this.statePushQueued = false;
+		this.closed = false;
+	}
+	markDirty() {
+		this.writeGeneration++;
+		this.dbSummaryCache = null;
+	}
+	async readConfiguredOutputDir() {
+		if (this.options.outputDir) return this.options.outputDir;
+		if (this.readOutputDir) {
+			try {
+				const configured = await this.readOutputDir();
+				if (configured) return configured;
+			} catch {}
+		} else if (this.getOutputDir) {
+			try {
+				const configured = await this.getOutputDir();
+				if (configured) return configured;
+			} catch {}
+		}
+		return defaultOutputDirectory();
 	}
 	async resolveOutputDir() {
 		if (this.options.outputDir) return this.options.outputDir;
@@ -307,6 +342,215 @@ export class LibraryBridge {
 		} catch {
 			return undefined;
 		}
+	}
+	async readDbSummary() {
+		const root = libraryRoot(this.options);
+		const dbPath = path.join(root, 'library.sqlite');
+		const walPath = dbPath + '-wal';
+		let info;
+		try {
+			info = await stat(dbPath, {bigint: true});
+		} catch (error) {
+			if (error.code === 'ENOENT') {
+				return {queued: [], dbFailed: [], total: 0, kinds: {}, platforms: {}, folders: {}};
+			}
+			throw error;
+		}
+		const walInfo = await stat(walPath, {bigint: true}).catch(() => null);
+		const walMtimeNs = walInfo?.mtimeNs ?? 0n;
+		const walSize = walInfo?.size ?? 0n;
+		const cached = this.dbSummaryCache;
+		if (
+			cached &&
+			cached.generation === this.writeGeneration &&
+			cached.mtimeNs === info.mtimeNs &&
+			cached.size === info.size &&
+			cached.walMtimeNs === walMtimeNs &&
+			cached.walSize === walSize
+		) {
+			return cached;
+		}
+		const generation = this.writeGeneration;
+		const ctx = await openLibrary(this.options);
+		try {
+			const queuedRows = ctx.db
+				.prepare(
+					`SELECT i.task, i.key, i.input, i.status, t.status AS taskStatus, t.created
+					 FROM items i JOIN tasks t ON t.id = i.task
+					 WHERE t.status IN ('queued','running','interrupted') AND i.status = 'pending'
+					 ORDER BY t.created ASC, i.rowid ASC
+					 LIMIT 300`,
+				)
+				.all();
+			const queued = queuedRows.map((r) => {
+				const entry = JSON.parse(r.input);
+				return {
+					id: r.task + '::' + r.key,
+					taskId: r.task,
+					key: r.key,
+					title: entry.customTitle || entry.title || r.key,
+					platform: entry.platform ?? r.key.split(':')[0],
+					kind: entry.kind || 'post',
+					folder: entry.folders?.[0]?.name || '',
+					sourceUrl: entry.sourceUrl ?? null,
+					status: r.taskStatus === 'interrupted' ? 'interrupted' : 'queued',
+					stage: r.taskStatus === 'interrupted' ? 'interrupted' : 'waiting',
+					downloadedBytes: 0,
+					totalBytes: 0,
+				};
+			});
+			const failedRows = ctx.db
+				.prepare(
+					`SELECT i.task, i.key, i.input, i.status, i.reason, t.created, w.record
+					 FROM items i
+					 JOIN tasks t ON t.id = i.task
+					 LEFT JOIN works w ON w.key = i.key
+					 WHERE i.status IN ('failed','partial')
+					 ORDER BY t.created DESC, i.rowid DESC
+					 LIMIT 500`,
+				)
+				.all();
+			const seenFailed = new Set();
+			const dbFailed = [];
+			for (const r of failedRows) {
+				if (seenFailed.has(r.key)) continue;
+				seenFailed.add(r.key);
+				const work = r.record ? JSON.parse(r.record) : null;
+				if (work && work.status === 'complete') continue;
+				const entry = work ?? JSON.parse(r.input);
+				dbFailed.push({
+					id: r.task + '::' + r.key,
+					taskId: r.task,
+					key: r.key,
+					title: entry.customTitle || entry.title || '',
+					author: entry.author ?? '',
+					platform: entry.platform ?? r.key.split(':')[0],
+					status: r.status,
+					reason: r.reason || 'save_failed',
+					sourceUrl: entry.sourceUrl ?? null,
+					createdAt: r.created ?? null,
+				});
+			}
+			const kinds = {};
+			const platforms = {};
+			const folders = {};
+			let total = 0;
+			for (const row of ctx.db.prepare('SELECT record FROM works').all()) {
+				const work = JSON.parse(row.record);
+				if (isEmptyPartialShell(work)) continue;
+				total++;
+				const k = desktopKind(work);
+				kinds[k] = (kinds[k] ?? 0) + 1;
+				platforms[work.platform] = (platforms[work.platform] ?? 0) + 1;
+				for (const name of new Set((work.folders ?? []).map((f) => f.name).filter(Boolean))) {
+					folders[name] = (folders[name] ?? 0) + 1;
+				}
+			}
+			const freshInfo = await stat(dbPath, {bigint: true}).catch(() => info);
+			const freshWal = await stat(walPath, {bigint: true}).catch(() => null);
+			const snapshot = {
+				generation,
+				mtimeNs: freshInfo.mtimeNs,
+				size: freshInfo.size,
+				walMtimeNs: freshWal?.mtimeNs ?? 0n,
+				walSize: freshWal?.size ?? 0n,
+				queued,
+				dbFailed,
+				total,
+				kinds,
+				platforms,
+				folders,
+			};
+			if (this.writeGeneration === generation) this.dbSummaryCache = snapshot;
+			return snapshot;
+		} finally {
+			ctx.db.close();
+		}
+	}
+	async buildDownloadsState() {
+		const downloadsDir = await this.readConfiguredOutputDir();
+		const liveById = new Map();
+		for (const item of this.urlDownloads.values()) {
+			liveById.set(item.id, this.publicLiveItem(item));
+		}
+		for (const item of this.liveItems.values()) {
+			liveById.set(item.id, this.publicLiveItem(item));
+		}
+		const dbSummary = await this.readDbSummary();
+		const active = [...liveById.values()];
+		const activeKeys = new Set(active.map((a) => a.key));
+		for (const row of dbSummary.queued) {
+			if (liveById.has(row.id) || this.cancelledItems.has(row.id)) continue;
+			active.push(row);
+			activeKeys.add(row.key);
+		}
+		const failed = [
+			...this.urlFailures.values(),
+			...dbSummary.dbFailed.filter((f) => !activeKeys.has(f.key)),
+		];
+		return {
+			downloadsDir,
+			active: boundedRows(active, 200 * 1024),
+			failed: boundedRows(failed, 200 * 1024),
+			stats: {
+				total: dbSummary.total,
+				activeCount: active.length,
+				failedCount: failed.length,
+				kinds: {...dbSummary.kinds},
+				platforms: {...dbSummary.platforms},
+			},
+		};
+	}
+	scheduleStatePush({immediate = false} = {}) {
+		if (!this.onState || this.closed) return;
+		if (this.pushingState) {
+			this.statePushQueued = true;
+			return;
+		}
+		const now = Date.now();
+		const elapsed = now - this.lastStatePushAt;
+		if (immediate || elapsed >= STATE_PUSH_INTERVAL_MS) {
+			if (this.statePushTimer) {
+				clearTimeout(this.statePushTimer);
+				this.statePushTimer = null;
+			}
+			void this.emitStateNow();
+			return;
+		}
+		if (!this.statePushTimer) {
+			const waitMs = Math.max(10, STATE_PUSH_INTERVAL_MS - elapsed);
+			this.statePushTimer = setTimeout(() => {
+				this.statePushTimer = null;
+				void this.emitStateNow();
+			}, waitMs);
+			this.statePushTimer.unref();
+		}
+	}
+	async emitStateNow() {
+		if (!this.onState || this.closed || this.pushingState) return;
+		this.pushingState = true;
+		this.statePushQueued = false;
+		this.lastStatePushAt = Date.now();
+		try {
+			const state = await this.buildDownloadsState();
+			if (!this.closed) this.onState(state);
+		} catch {
+		} finally {
+			this.pushingState = false;
+			if (this.statePushQueued && !this.closed) {
+				this.statePushQueued = false;
+				this.scheduleStatePush();
+			}
+		}
+	}
+	close() {
+		this.closed = true;
+		if (this.statePushTimer) {
+			clearTimeout(this.statePushTimer);
+			this.statePushTimer = null;
+		}
+		for (const item of this.urlDownloads.values()) item.controller?.abort();
+		for (const controller of this.itemControllers.values()) controller.abort();
 	}
 	async session() {
 		if (!this.sessionApi) {
@@ -323,6 +567,8 @@ export class LibraryBridge {
 		if (['done', 'failed', 'cancelled'].includes(event.stage)) {
 			this.liveItems.delete(id);
 			this.itemControllers.delete(id);
+			this.markDirty();
+			this.scheduleStatePush({immediate: true});
 			return;
 		}
 		const now = Date.now();
@@ -356,6 +602,7 @@ export class LibraryBridge {
 			_lastBytes: downloadedBytes,
 			_lastAt: prev && now - prev._lastAt < 200 ? prev._lastAt : now,
 		});
+		this.scheduleStatePush();
 	}
 	publicLiveItem(item) {
 		const {_lastBytes, _lastAt, controller, ...rest} = item;
@@ -416,6 +663,8 @@ export class LibraryBridge {
 				this.liveItems.delete(id);
 				this.itemControllers.delete(id);
 				this.cancelledItems.delete(id);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
 			},
 			withSiteCookies: (url, action) => session.withCookies(url, action),
 			resolveAttachment: pending?.size
@@ -463,6 +712,8 @@ export class LibraryBridge {
 						if (k.startsWith(task.id + '::')) this.liveItems.delete(k);
 					for (const k of this.itemControllers.keys())
 						if (k.startsWith(task.id + '::')) this.itemControllers.delete(k);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
 				});
 			this.active.set(task.id, work);
 		}
@@ -513,6 +764,7 @@ export class LibraryBridge {
 		};
 		this.urlDownloads.set(id, state);
 		this.urlFailures.delete(key);
+		this.scheduleStatePush({immediate: true});
 		const outputDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
 		const run = async () => {
 			try {
@@ -522,6 +774,7 @@ export class LibraryBridge {
 					...(referer ? {referer} : {}),
 				};
 				await getOne('get', href, {
+					...this.engineOptions,
 					outputDir,
 					root: libraryRoot(this.options),
 					directFiles: true,
@@ -551,6 +804,7 @@ export class LibraryBridge {
 						else if (stage === 'validating') state.stage = 'verifying';
 						else if (stage === 'resolving') state.stage = 'resolving';
 						else state.stage = 'downloading';
+						this.scheduleStatePush();
 					},
 				});
 				this.urlFailures.delete(key);
@@ -576,6 +830,8 @@ export class LibraryBridge {
 				}
 			} finally {
 				this.urlDownloads.delete(id);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
 			}
 		};
 		void run();
@@ -672,6 +928,8 @@ export class LibraryBridge {
 				if (this.urlDownloads.has(itemId)) {
 					this.urlDownloads.get(itemId).controller.abort();
 					this.urlDownloads.delete(itemId);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
 					return {cancelled: true};
 				}
 				if (!taskId || !key) fail();
@@ -680,9 +938,14 @@ export class LibraryBridge {
 				const running = this.itemControllers.get(fullId);
 				if (running) {
 					running.abort();
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
 					return {cancelled: true};
 				}
-				return cancelQueuedLibraryItem(taskId, key, this.options);
+				const cancelled = await cancelQueuedLibraryItem(taskId, key, this.options);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return cancelled;
 			}
 			case 'libraryDismissFailed': {
 				const keys = Array.isArray(params.keys) ? params.keys : null;
@@ -691,53 +954,13 @@ export class LibraryBridge {
 				} else {
 					this.urlFailures.clear();
 				}
-				return dismissFailedLibraryItems(keys, this.options);
+				const res = await dismissFailedLibraryItems(keys, this.options);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return res;
 			}
-			case 'libraryDownloads': {
-				const downloadsDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
-				const liveById = new Map();
-				for (const item of this.urlDownloads.values()) {
-					liveById.set(item.id, this.publicLiveItem(item));
-				}
-				for (const item of this.liveItems.values()) {
-					liveById.set(item.id, this.publicLiveItem(item));
-				}
-				const queued = await listQueuedLibraryItems(this.options);
-				const active = [...liveById.values()];
-				const activeKeys = new Set(active.map((a) => a.key));
-				for (const row of queued) {
-					if (liveById.has(row.id) || this.cancelledItems.has(row.id)) continue;
-					active.push(row);
-					activeKeys.add(row.key);
-				}
-				const dbFailed = await listFailedLibraryItems(this.options);
-				const failed = [
-					...this.urlFailures.values(),
-					...dbFailed.filter((f) => !activeKeys.has(f.key)),
-				];
-				const works = (await searchLibrary({}, this.options)).filter(
-					(w) => !isEmptyPartialShell(w),
-				);
-				const kinds = {};
-				const platforms = {};
-				for (const w of works) {
-					const k = desktopKind(w);
-					kinds[k] = (kinds[k] ?? 0) + 1;
-					platforms[w.platform] = (platforms[w.platform] ?? 0) + 1;
-				}
-				return {
-					downloadsDir,
-					active: boundedRows(active, 200 * 1024),
-					failed: boundedRows(failed, 200 * 1024),
-					stats: {
-						total: works.length,
-						activeCount: active.length,
-						failedCount: failed.length,
-						kinds,
-						platforms,
-					},
-				};
-			}
+			case 'libraryDownloads':
+				return this.buildDownloadsState();
 			case 'libraryTasks':
 				return boundedRows(
 					(await listLibraryTasks(this.options))
@@ -764,91 +987,137 @@ export class LibraryBridge {
 				};
 			}
 			case 'librarySearch': {
-				const results = (
-					await searchLibrary(
-						{...params.filters, limit: Math.min(100, Number(params.filters?.limit) || 50)},
-						this.options,
-					)
-				).filter((w) => !isEmptyPartialShell(w));
+				const rawFilters =
+					params.filters && typeof params.filters === 'object' ? params.filters : {};
+				const {limit: filterLimit, sort: filterSort, kind, ...dbFilters} = rawFilters;
+				const results = (await searchLibrary(dbFilters, this.options)).filter(
+					(w) => !isEmptyPartialShell(w),
+				);
 				const root = libraryRoot(this.options);
-				const kind = params.filters?.kind;
-				return boundedRows(
-					results
-						.filter((work) => {
-							const k = desktopKind(work);
-							return !kind || k === kind || (kind === 'video' && k === 'audio');
-						})
-						.slice(params.offset || 0)
-						.slice(0, Math.min(100, Number(params.filters?.limit) || 100))
-						.map((work) => {
-							const {
-								platform,
-								id,
-								key,
-								title,
-								customTitle,
-								author,
-								filepath,
-								status,
-								sourceUrl,
-								folders,
-								topics,
-								kind,
-								bodyFormat,
-								attachments,
-								missing,
-							} = work;
-							const cover =
-								attachments.find((a) => a.path && a.kind === 'image') ??
-								attachments.find((a) => a.path && a.kind === 'video');
-							const files = workFiles(root, work);
-							return {
-								platform,
-								id,
-								key,
-								title: customTitle || title,
-								author,
-								filepath,
-								primaryFile: primaryFileFor(root, work),
-								savedDir: work.savedDir ?? null,
-								status,
-								sourceUrl,
-								kind: desktopKind({kind, platform, bodyFormat, attachments}),
-								cover: cover ? path.join(root, cover.path) : null,
-								files,
-								mediaCount: files.length,
-								coverKind: cover?.kind ?? null,
-								missing: missing ?? [],
-								folders: boundedRows(folders, 32768),
-								topics: boundedRows(topics, 8192),
-							};
-						}),
+				const matched = results.filter((work) => {
+					const k = desktopKind(work);
+					if (!kind) return true;
+					if (kind === 'video') return k === 'video' || k === 'audio';
+					if (kind === 'post') return k === 'post' || k === 'article';
+					return k === kind;
+				});
+				const wantEnvelope =
+					params.paginated === true ||
+					params.offset !== undefined ||
+					params.limit !== undefined ||
+					params.sort !== undefined ||
+					filterLimit !== undefined ||
+					filterSort !== undefined;
+				const sort = String(params.sort ?? filterSort ?? 'newest').toLowerCase();
+				if (sort === 'oldest') {
+					matched.reverse();
+				} else if (sort === 'title') {
+					matched.sort((a, b) =>
+						String(a.customTitle || a.title || '').localeCompare(
+							String(b.customTitle || b.title || ''),
+							'zh-CN',
+							{numeric: true, sensitivity: 'base'},
+						),
+					);
+				} else if (sort === 'platform') {
+					matched.sort(
+						(a, b) =>
+							String(a.platform || '').localeCompare(String(b.platform || '')) ||
+							String(a.customTitle || a.title || '').localeCompare(
+								String(b.customTitle || b.title || ''),
+								'zh-CN',
+								{numeric: true, sensitivity: 'base'},
+							),
+					);
+				}
+				if (!wantEnvelope && kind === 'post') {
+					matched.sort(
+						(a, b) => Number(desktopKind(a) !== 'post') - Number(desktopKind(b) !== 'post'),
+					);
+				}
+				const rawOffset = Number(params.offset);
+				const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+				const rawLimit = Number(params.limit ?? filterLimit);
+				const limit =
+					Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 100;
+				const total = matched.length;
+				const page = boundedRows(
+					matched.slice(offset, offset + limit).map((work) => {
+						const {
+							platform,
+							id,
+							key,
+							title,
+							customTitle,
+							author,
+							filepath,
+							status,
+							sourceUrl,
+							folders,
+							topics,
+							kind: workKind,
+							bodyFormat,
+							attachments,
+							missing,
+						} = work;
+						const cover =
+							attachments.find((a) => a.path && a.kind === 'image') ??
+							attachments.find((a) => a.path && a.kind === 'video');
+						const files = workFiles(root, work);
+						return {
+							platform,
+							id,
+							key,
+							title: customTitle || title,
+							author,
+							filepath,
+							primaryFile: primaryFileFor(root, work),
+							savedDir: work.savedDir ?? null,
+							status,
+							sourceUrl,
+							kind: desktopKind({kind: workKind, platform, bodyFormat, attachments}),
+							cover: cover ? path.join(root, cover.path) : null,
+							files,
+							mediaCount: files.length,
+							coverKind: cover?.kind ?? null,
+							missing: missing ?? [],
+							folders: boundedRows(folders, 32768),
+							topics: boundedRows(topics, 8192),
+						};
+					}),
 					460 * 1024,
 				);
+				const hasMore = offset + page.length < total;
+				if (wantEnvelope) return {items: page, hasMore, total};
+				Object.defineProperties(page, {
+					items: {value: page},
+					hasMore: {value: hasMore},
+					total: {value: total},
+				});
+				return page;
 			}
 			case 'libraryStats': {
-				const stats = {
+				const dbSummary = await this.readDbSummary();
+				return {
 					root: libraryRoot(this.options),
-					total: 0,
-					kinds: {},
-					platforms: {},
-					folders: {},
+					total: dbSummary.total,
+					kinds: {...dbSummary.kinds},
+					platforms: {...dbSummary.platforms},
+					folders: {...dbSummary.folders},
 				};
-				const add = (map, name) => (map[name] = (map[name] ?? 0) + 1);
-				for (const work of await searchLibrary({}, this.options)) {
-					if (isEmptyPartialShell(work)) continue;
-					stats.total++;
-					add(stats.kinds, desktopKind(work));
-					add(stats.platforms, work.platform);
-					for (const name of new Set(work.folders.map((f) => f.name).filter(Boolean)))
-						add(stats.folders, name);
-				}
-				return stats;
 			}
-			case 'libraryRemove':
-				return removeLibraryWorks(params.keys, this.options);
-			case 'libraryRename':
-				return renameLibraryWork(params.key, params.title, this.options);
+			case 'libraryRemove': {
+				const res = await removeLibraryWorks(params.keys, this.options);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return res;
+			}
+			case 'libraryRename': {
+				const res = await renameLibraryWork(params.key, params.title, this.options);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return res;
+			}
 			case 'libraryRetry':
 			case 'libraryResume': {
 				if (params.id === 'url' && method === 'libraryRetry') {
@@ -873,7 +1142,14 @@ export class LibraryBridge {
 					this.options,
 					method === 'libraryRetry' ? {selected: params.selected} : undefined,
 				);
-				return this.queue({...task, status: 'queued'}, method === 'libraryRetry', params.selected);
+				this.markDirty();
+				const queuedTask = this.queue(
+					{...task, status: 'queued'},
+					method === 'libraryRetry',
+					params.selected,
+				);
+				this.scheduleStatePush({immediate: true});
+				return queuedTask;
 			}
 			case 'libraryStart': {
 				this.preparing++;
@@ -929,7 +1205,10 @@ export class LibraryBridge {
 					for (const [key, visit] of visits) this.visits.set(task.id + '\n' + key, visit);
 					// The extension reads pages after the task exists; the worker waits for them.
 					if (params.feed === true) this.feeders.set(task.id, Date.now());
-					return this.queue(task, false, undefined, transfers.pending);
+					this.markDirty();
+					const started = this.queue(task, false, undefined, transfers.pending);
+					this.scheduleStatePush({immediate: true});
+					return started;
 				} finally {
 					this.preparing--;
 				}

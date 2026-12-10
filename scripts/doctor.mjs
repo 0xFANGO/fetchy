@@ -33,10 +33,11 @@ const checks = [
 		name: 'Node.js',
 		required: true,
 		async find() {
-			const major = Number(process.versions.node.split('.')[0]);
-			return major >= 22
+			const [major, minor] = process.versions.node.split('.').map(Number);
+			const supported = major > 22 || (major === 22 && minor >= 13);
+			return supported
 				? {where: process.execPath, detail: `v${process.versions.node}`}
-				: {error: `v${process.versions.node} found, 22+ required`};
+				: {error: `v${process.versions.node} found, 22.13.0+ required`};
 		},
 		hint: hint('node', 'https://nodejs.org/en/download'),
 	},
