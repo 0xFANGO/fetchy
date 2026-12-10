@@ -1,11 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="bg" x2="0" y2="1">
-      <stop offset="0" stop-color="#2a302c"/>
-      <stop offset="1" stop-color="#181b19"/>
-    </linearGradient>
-  </defs>
-  <rect width="128" height="128" rx="30" fill="url(#bg)"/>
-  <path d="M42 28h44a6 6 0 0 1 6 6v66l-28-17-28 17V34a6 6 0 0 1 6-6z" fill="#ef6646"/>
-  <path d="M57 44l20 12.5-20 12.5z" fill="#fffaf4" stroke="#fffaf4" stroke-width="6" stroke-linejoin="round"/>
+	<defs>
+		<linearGradient id="fetchy-ext-bg" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0%" stop-color="#2F3631"/>
+			<stop offset="50%" stop-color="#202421"/>
+			<stop offset="100%" stop-color="#131614"/>
+		</linearGradient>
+		<radialGradient id="fetchy-ext-sheen" cx="50%" cy="14%" r="68%">
+			<stop offset="0%" stop-color="#fff8ec" stop-opacity="0.09"/>
+			<stop offset="100%" stop-color="#fff8ec" stop-opacity="0"/>
+		</radialGradient>
+		<linearGradient id="fetchy-ext-ribbon" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0%" stop-color="#F6805E"/>
+			<stop offset="38%" stop-color="#E4573A"/>
+			<stop offset="100%" stop-color="#BE371E"/>
+		</linearGradient>
+		<linearGradient id="fetchy-ext-ivory" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0%" stop-color="#FFFDF9"/>
+			<stop offset="100%" stop-color="#F0E6D8"/>
+		</linearGradient>
+		<filter id="fetchy-ext-shadow" x="-20%" y="-15%" width="140%" height="145%">
+			<feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000000" flood-opacity="0.42"/>
+		</filter>
+		<filter id="fetchy-ext-play-shadow" x="-25%" y="-25%" width="150%" height="150%">
+			<feDropShadow dx="0" dy="0.71" stdDeviation="0.71" flood-color="#691608" flood-opacity="0.34"/>
+		</filter>
+	</defs>
+	<rect x="5.12" y="5.12" width="117.76" height="117.76" rx="26.5" fill="url(#fetchy-ext-bg)"/>
+	<rect x="5.12" y="5.12" width="117.76" height="117.76" rx="26.5" fill="url(#fetchy-ext-sheen)"/>
+	<rect x="5.23" y="5.23" width="117.55" height="117.55" rx="26.39" fill="none" stroke="#fffaf2" stroke-opacity="0.14" stroke-width="0.21"/>
+	<path d="M38.85 26.56A3.14 3.14 0 0 1 41.99 23.41L86.01 23.41A3.14 3.14 0 0 1 89.15 26.56L89.15 95.11A1.71 1.71 0 0 1 86.49 96.55L64.94 82.34A1.71 1.71 0 0 0 63.06 82.34L41.51 96.55A1.71 1.71 0 0 1 38.85 95.11Z" fill="url(#fetchy-ext-ribbon)" filter="url(#fetchy-ext-shadow)"/>
+	<path d="M55.14 44.57A2.57 2.57 0 0 1 58.99 42.34L72.96 50.33A2.57 2.57 0 0 1 72.96 54.8L58.99 62.8A2.57 2.57 0 0 1 55.14 60.56Z" fill="url(#fetchy-ext-ivory)" filter="url(#fetchy-ext-play-shadow)"/>
 </svg>
