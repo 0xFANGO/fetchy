@@ -6,7 +6,7 @@
 
 Save videos, audio and readable posts to a local library from the CLI, browser extension or macOS app.
 
-[中文文档](README.zh-CN.md)
+**[Download Site (macOS DMG & Extension)](https://0xfango.github.io/fetchy/)** · [GitHub Releases](https://github.com/0xFANGO/fetchy/releases/latest) · [中文文档](README.zh-CN.md)
 
 ## Demo
 
@@ -37,7 +37,7 @@ The registry also includes single-link adapters for Facebook, TikTok, Bluesky, R
 
 ## Desktop and local library
 
-Build a double-clickable Fetchy.app with `npm run desktop:build` on macOS 14 or later. It is one window with three areas: the library as a cover grid or list where you can select, rename, reveal in Finder or delete works, a built-in browser with the same side column as the extension, and accounts. Sign in to a site once under accounts; the extension, the CLI and the app then use that sign-in for downloads. The library requires Node 22.13 or later. [Desktop setup](docs/desktop.md) · [Archive format and commands](docs/library.md)
+Download the macOS Apple Silicon `.dmg` from the [Download Site](https://0xfango.github.io/fetchy/) or build a double-clickable `Fetchy.app` from source with `npm run desktop:build` on macOS 14 or later. It is a single unified window with **Downloads & Library** (cover grid/list, Smart Clipboard detection, Quick Look with `Space`, drag-and-drop to Finder or editors, rename, Trash), a **Built-in Browser** (shared WebKit session store with the same collapsible capture panel as the extension), **Accounts**, **Settings** (`⌘,`), a Menu Bar companion, and `fetchy://` URL support. Sign in to a site once under Accounts; the extension, the CLI and the app then reuse host-scoped cookies for downloads. The library requires Node 22.13 or later. [Desktop setup](docs/desktop.md) · [Archive format and commands](docs/library.md)
 
 ```sh
 fetchy '<URL or share text>'         # save to the library (same as fetchy get)
@@ -84,11 +84,11 @@ npm install
 npm run deps:install
 npm run doctor
 
-# download a video into ./downloads
-node bin/fetchy.mjs download 'https://www.bilibili.com/video/BV19Pnb6REhD/'
+# save a video into the local library and copy it to ./downloads
+node bin/fetchy.mjs get 'https://www.bilibili.com/video/BV19Pnb6REhD/' -o ./downloads
 ```
 
-The CLI prints a JSON result with the absolute file path, size and validation details. Progress goes to stderr. `Ctrl+C` cancels cleanly and leaves no half-written file behind.
+Interactive terminals show live progress and a concise summary (add `--json` or pipe stdout for raw JSON with the absolute file path, task ID and validation details). After linking the binary (`npm link`), run `fetchy get ...` or `fetchy '<url>'` directly. `Ctrl+C` cancels cleanly and leaves no half-written file behind.
 
 ## Browser extension
 

@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Fetchy — Save Videos, Audio &amp; Posts to a Local Library on macOS</title>
+		<meta
+			name="description"
+			content="Save videos, audio, and readable posts to a local macOS library with Fetchy.app, the Chrome side panel, or the CLI. Local-only, AGPL-3.0 open source."
+		/>
+		<meta name="theme-color" content="#FAF8F4" />
+		<link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+		<meta property="og:title" content="Fetchy — Local Media &amp; Post Library for macOS" />
+		<meta
+			property="og:description"
+			content="One native macOS app, Chrome side panel, and CLI sharing one local engine. No account, no cloud, ffprobe-checked output."
+		/>
+		<meta property="og:type" content="website" />
+		<meta property="og:url" content="https://0xfango.github.io/fetchy/" />
+		<link rel="stylesheet" href="styles/tokens.css" />
+		<link rel="stylesheet" href="styles/main.css" />
+	</head>
+	<body>
+		<header class="site-header">
+			<div class="container header-inner">
+				<a class="brand-link" href="#top" aria-label="Fetchy home">
+					<img class="brand-icon" src="assets/icon.svg" alt="" width="28" height="28" />
+					<span>Fetchy</span>
+				</a>
+
+				<nav class="nav-links" aria-label="Primary">
+					<a href="#overview" data-i18n="navOverview">Overview</a>
+					<a href="#platforms" data-i18n="navPlatforms">Platforms</a>
+					<a href="#install" data-i18n="navInstall">Install</a>
+				</nav>
+
+				<div class="header-actions">
+					<div class="lang-switch" role="group" aria-label="Language">
+						<button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
+						<button type="button" class="lang-btn" data-lang="zh" aria-pressed="false">中文</button>
+					</div>
+					<a
+						class="header-gh"
+						href="https://github.com/0xFANGO/fetchy"
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+							<path
+								d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+							/>
+						</svg>
+						<span data-i18n="navGithub">GitHub</span>
+					</a>
+				</div>
+			</div>
+		</header>
+
+		<main id="top">
+			<section class="hero">
+				<div class="container">
+					<div class="hero-top">
+						<a
+							class="release-pill"
+							href="https://github.com/0xFANGO/fetchy/releases/latest"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							<span class="release-dot" aria-hidden="true"></span>
+							<span id="release-pill-text">Checking latest release…</span>
+						</a>
+
+						<h1 data-i18n="heroTitle">Keep videos, audio and posts in a local macOS library.</h1>
+						<p class="hero-subtitle" data-i18n="heroSubtitle">
+							One native macOS app, a Chrome side panel, and a CLI sharing the same local engine. No
+							Fetchy account, no cloud sync, ffprobe-checked output.
+						</p>
+
+						<div class="cta-group">
+							<a
+								id="cta-mac"
+								class="btn btn-primary"
+								href="https://github.com/0xFANGO/fetchy/releases/latest"
+							>
+								<span id="cta-mac-label" data-i18n="ctaMacDownload">Download for macOS</span>
+								<span id="cta-mac-meta" class="btn-meta" hidden></span>
+							</a>
+
+							<a
+								id="cta-ext"
+								class="btn btn-secondary"
+								href="https://github.com/0xFANGO/fetchy/releases/latest"
+							>
+								<span id="cta-ext-label" data-i18n="ctaExtDownload">Chrome Extension</span>
+								<span id="cta-ext-meta" class="btn-meta" hidden></span>
+							</a>
+						</div>
+
+						<div class="hero-meta-strip">
+							<span data-i18n="metaArch">macOS 14+ Apple Silicon</span>
+							<span class="meta-sep" aria-hidden="true">·</span>
+							<span data-i18n="metaPrivacy">Local-only · No account</span>
+							<span class="meta-sep" aria-hidden="true">·</span>
+							<span data-i18n="metaLicense">AGPL-3.0 open source</span>
+						</div>
+
+						<div id="release-notice" class="release-notice" role="status" hidden></div>
+
+						<div class="release-extras">
+							<button type="button" id="sha-chip" class="sha-chip mono" hidden>
+								<span id="sha-chip-text">Copy SHA-256</span>
+							</button>
+						</div>
+
+						<details id="release-notes-box" class="release-notes-box" hidden>
+							<summary>
+								<span aria-hidden="true">▸</span>
+								<span data-i18n="releaseNotesToggle">Release notes</span>
+							</summary>
+							<div id="release-notes-body" class="release-notes-body"></div>
+						</details>
+					</div>
+
+					<!-- Interactive 1-Window macOS App Showcase -->
+					<div class="showcase-wrap" aria-label="Interactive Fetchy macOS window preview">
+						<div class="mac-window">
+							<div class="mac-toolbar">
+								<div class="mac-lights" aria-hidden="true">
+									<span class="mac-light mac-light-close"></span>
+									<span class="mac-light mac-light-min"></span>
+									<span class="mac-light mac-light-max"></span>
+								</div>
+
+								<div class="mac-segmented" role="tablist" aria-label="Fetchy workspaces">
+									<button
+										type="button"
+										role="tab"
+										class="mac-seg-btn"
+										data-pane="downloads"
+										aria-selected="true"
+										data-i18n="segDownloads"
+									>
+										Downloads
+									</button>
+									<button
+										type="button"
+										role="tab"
+										class="mac-seg-btn"
+										data-pane="browser"
+										aria-selected="false"
+										data-i18n="segBrowser"
+									>
+										Browser
+									</button>
+									<button
+										type="button"
+										role="tab"
+										class="mac-seg-btn"
+										data-pane="accounts"
+										aria-selected="false"
+										data-i18n="segAccounts"
+									>
+										Accounts
+									</button>
+								</div>
+
+								<div class="mac-toolbar-right">
+									<span class="active-pill">
+										<span class="pulse-dot" aria-hidden="true"></span>
+										<span id="toolbar-active-text">1 active</span>
+									</span>
+									<span class="mac-shortcut-badge" title="Settings">⌘,</span>
+								</div>
+							</div>
+
+							<div class="mac-body">
+								<!-- Pane 1: Downloads & Library -->
+								<div class="showcase-pane" data-pane="downloads" role="tabpanel">
+									<div class="clipboard-banner">
+										<div class="clipboard-text">
+											<strong data-i18n="clipDetected">Bilibili link detected</strong>
+											<span class="clipboard-url mono">bilibili.com/video/BV19Pnb6REhD/</span>
+										</div>
+										<button
+											type="button"
+											id="showcase-clip-btn"
+											class="mini-btn mini-btn-accent"
+											data-i18n="clipAction"
+										>
+											Save 1-Click
+										</button>
+									</div>
+
+									<div class="dl-active-row">
+										<div class="dl-active-top">
+											<span class="dl-active-title" data-i18n="activeTitle">
+												Bilibili · Architecture Walkthrough 4K (BV19Pnb6REhD)
+											</span>
+											<span id="dl-active-stats" class="dl-active-stats mono">
+												68% · 14.2 MB/s · H.264 / AAC
+											</span>
+										</div>
+										<div class="progress-track">
+											<div id="dl-progress-fill" class="progress-fill"></div>
+										</div>
+									</div>
+
+									<div class="library-controls">
+										<span class="library-heading" data-i18n="libHeading">
+											Local Library · 4 items
+										</span>
+										<div class="view-toggle" role="group" aria-label="Library view mode">
+											<button
+												type="button"
+												class="mini-btn"
+												data-view="grid"
+												aria-pressed="true"
+												data-i18n="viewGrid"
+											>
+												Grid
+											</button>
+											<button
+												type="button"
+												class="mini-btn"
+												data-view="list"
+												aria-pressed="false"
+												data-i18n="viewList"
+											>
+												List
+											</button>
+										</div>
+									</div>
+
+									<div id="showcase-lib-grid" class="library-items" data-view="grid"></div>
+
+									<div class="quicklook-sheet">
+										<div class="quicklook-meta">
+											<span class="mac-shortcut-badge" data-i18n="qlPress">Quick Look (Space)</span>
+											<span id="showcase-ql-text" class="mono"></span>
+										</div>
+										<span class="drag-pill" data-i18n="qlDrag">Drag to Finder / Editor</span>
+									</div>
+								</div>
+
+								<!-- Pane 2: Built-in Browser -->
+								<div class="showcase-pane" data-pane="browser" role="tabpanel" hidden>
+									<div class="browser-bar">
+										<span class="browser-nav-dots" aria-hidden="true">← → ↻</span>
+										<span id="showcase-browser-url" class="browser-url">
+											https://www.xiaohongshu.com/explore/67c2a9f100000000
+										</span>
+										<span class="signed-badge" data-i18n="browserSigned">
+											Signed in · Shared WebKit
+										</span>
+									</div>
+
+									<div
+										id="showcase-favs"
+										class="favorites-strip"
+										role="group"
+										aria-label="Platform favorites"
+									></div>
+
+									<div class="browser-split">
+										<div class="browser-page-mock">
+											<div class="mock-post-hero">
+												<span id="showcase-mock-tag" class="lib-badge">
+													In-Page Post Reader · 3 original images + caption
+												</span>
+												<div>
+													<p id="showcase-mock-title" class="mock-post-title">
+														Field Notes: Kyoto Stationery &amp; Paper Shops
+													</p>
+													<p class="mock-post-sub" data-i18n="browserMockSub">
+														Readable text and ordered attachments stay intact offline.
+													</p>
+												</div>
+											</div>
+											<div
+												class="quicklook-meta mono"
+												style="font-size: 0.74rem; color: var(--obsidian-muted)"
+											>
+												<span>Safari UA · sharedBrowserStore · target=_blank stays in view</span>
+											</div>
+										</div>
+
+										<div class="capture-panel">
+											<div class="capture-head">
+												<span data-i18n="captureHead">Capture Panel</span>
+												<span
+													class="mono"
+													style="font-size: 0.72rem; color: var(--obsidian-muted)"
+													data-i18n="captureStatus"
+												>
+													3 detected
+												</span>
+											</div>
+											<div id="showcase-capture-list" class="capture-list">
+												<label class="capture-item">
+													<input type="checkbox" checked />
+													<span>Current Post (3 images + text)</span>
+													<span class="capture-item-meta">HTML</span>
+												</label>
+												<label class="capture-item">
+													<input type="checkbox" checked />
+													<span>Clip · Paper Mill Walkthrough</span>
+													<span class="capture-item-meta">MP4</span>
+												</label>
+												<label class="capture-item">
+													<input type="checkbox" checked />
+													<span>Saved Folder · Kyoto Refs</span>
+													<span class="capture-item-meta">14 items</span>
+												</label>
+											</div>
+											<div class="capture-footer">
+												<span class="mono" style="font-size: 0.72rem; color: var(--obsidian-muted)">
+													~/Downloads/Fetchy
+												</span>
+												<button
+													type="button"
+													id="showcase-capture-save"
+													class="mini-btn mini-btn-accent"
+												>
+													Save Selected (3)
+												</button>
+											</div>
+										</div>
+									</div>
+								</div>
+
+								<!-- Pane 3: Accounts & Local Daemon -->
+								<div class="showcase-pane" data-pane="accounts" role="tabpanel" hidden>
+									<div class="accounts-grid">
+										<div class="account-group">
+											<p class="account-group-title" data-i18n="acctSignedGroup">
+												Signed In · Reused by App, Extension &amp; CLI
+											</p>
+											<div class="account-row">
+												<div>
+													<span class="account-site">Bilibili</span>
+													<span class="account-host">bilibili.com</span>
+												</div>
+												<span class="status-pill-dark status-signed" data-i18n="acctSigned"
+													>Signed in</span
+												>
+											</div>
+											<div class="account-row">
+												<div>
+													<span class="account-site">Xiaohongshu</span>
+													<span class="account-host">xiaohongshu.com · rednote.com</span>
+												</div>
+												<span class="status-pill-dark status-signed" data-i18n="acctSigned"
+													>Signed in</span
+												>
+											</div>
+											<div class="account-row">
+												<div>
+													<span class="account-site">X (Twitter)</span>
+													<span class="account-host">x.com</span>
+												</div>
+												<span class="status-pill-dark status-signed" data-i18n="acctSigned"
+													>Signed in</span
+												>
+											</div>
+											<div class="account-row">
+												<div>
+													<span class="account-site">YouTube</span>
+													<span class="account-host">youtube.com</span>
+												</div>
+												<span class="status-pill-dark status-signed" data-i18n="acctSigned"
+													>Signed in</span
+												>
+											</div>
+										</div>
+
+										<div class="account-group">
+											<p class="account-group-title" data-i18n="acctAvailGroup">
+												Available Platforms
+											</p>
+											<div class="account-row">
+												<div>
+													<span class="account-site">Douyin</span>
+													<span class="account-host">douyin.com</span>
+												</div>
+												<span class="status-pill-dark status-ready" data-i18n="acctNotSigned"
+													>Sign in</span
+												>
+											</div>
+											<div class="account-row">
+												<div>
+													<span class="account-site">Instagram</span>
+													<span class="account-host">instagram.com</span>
+												</div>
+												<span class="status-pill-dark status-ready" data-i18n="acctNotSigned"
+													>Sign in</span
+												>
+											</div>
+											<div class="account-row">
+												<div>
+													<span class="account-site">Threads</span>
+													<span class="account-host">threads.com</span>
+												</div>
+												<span class="status-pill-dark status-ready" data-i18n="acctNotSigned"
+													>Sign in</span
+												>
+											</div>
+											<div class="account-row">
+												<div>
+													<span class="account-site">Zhihu</span>
+													<span class="account-host">zhihu.com</span>
+												</div>
+												<span class="status-pill-dark status-ready" data-i18n="acctNotSigned"
+													>Sign in</span
+												>
+											</div>
+										</div>
+									</div>
+
+									<div class="daemon-bar">
+										<strong data-i18n="daemonLine">
+											Shared WebKit Store · Host-scoped cookie export · Local SQLite · Zero cloud
+										</strong>
+										<span data-i18n="daemonNote"
+											>Cookies for unrelated sites are never exported.</span
+										>
+									</div>
+								</div>
+							</div>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<!-- Pillars -->
+			<section id="overview" class="section">
+				<div class="container">
+					<div class="section-head">
+						<div>
+							<p class="section-eyebrow" data-i18n="pillarsEyebrow">Built for keeping</p>
+							<h2 class="section-title" data-i18n="pillarsTitle">Three rules Fetchy sticks to</h2>
+						</div>
+					</div>
+					<div class="pillars-grid">
+						<article class="pillar-card">
+							<div class="pillar-num">01</div>
+							<h3 data-i18n="pillar1Title">Local-first, zero cloud</h3>
+							<p data-i18n="pillar1Desc">
+								No Fetchy account and no telemetry. Media files live on your disk under content-hash
+								storage so duplicate saves never waste space.
+							</p>
+						</article>
+						<article class="pillar-card">
+							<div class="pillar-num">02</div>
+							<h3 data-i18n="pillar2Title">Checked before it says saved</h3>
+							<p data-i18n="pillar2Desc">
+								Every MP4 is verified with ffprobe. yt-dlp outputs H.264/AAC; in-page captures
+								preserve source video, ordered images, and readable Markdown/HTML.
+							</p>
+						</article>
+						<article class="pillar-card">
+							<div class="pillar-num">03</div>
+							<h3 data-i18n="pillar3Title">One engine, four surfaces</h3>
+							<p data-i18n="pillar3Desc">
+								The macOS app, Chrome side panel, CLI, and Node API share one daemon and error
+								contract. Close the browser and transfers keep running.
+							</p>
+						</article>
+					</div>
+				</div>
+			</section>
+
+			<!-- Honest Filterable Platform Matrix -->
+			<section id="platforms" class="section">
+				<div class="container">
+					<div class="section-head">
+						<div>
+							<p class="section-eyebrow" data-i18n="platformsEyebrow">Honest support matrix</p>
+							<h2 class="section-title" data-i18n="platformsTitle">What Fetchy actually saves</h2>
+							<p class="section-desc" data-i18n="platformsDesc">
+								Every status below reflects real validation records in docs/platforms.md. No
+								inflated claims.
+							</p>
+						</div>
+					</div>
+
+					<div class="filter-bar" role="group" aria-label="Filter platforms">
+						<button
+							type="button"
+							class="filter-btn"
+							data-filter="core"
+							aria-pressed="true"
+							data-i18n="filterCore"
+						>
+							Core 6
+						</button>
+						<button
+							type="button"
+							class="filter-btn"
+							data-filter="video"
+							aria-pressed="false"
+							data-i18n="filterVideo"
+						>
+							Video (18)
+						</button>
+						<button
+							type="button"
+							class="filter-btn"
+							data-filter="audio"
+							aria-pressed="false"
+							data-i18n="filterAudio"
+						>
+							Audio (4)
+						</button>
+						<button
+							type="button"
+							class="filter-btn"
+							data-filter="posts"
+							aria-pressed="false"
+							data-i18n="filterPosts"
+						>
+							Posts &amp; Collections
+						</button>
+						<button
+							type="button"
+							class="filter-btn"
+							data-filter="all"
+							aria-pressed="false"
+							data-i18n="filterAll"
+						>
+							All 32
+						</button>
+					</div>
+
+					<div class="platform-card-shell">
+						<div class="platform-table-wrap">
+							<table class="platform-table">
+								<thead>
+									<tr>
+										<th scope="col" data-i18n="thPlatform">Platform</th>
+										<th scope="col" data-i18n="thOutputs">Media / Outputs</th>
+										<th scope="col" data-i18n="thCollections">Posts &amp; Collections</th>
+										<th scope="col" data-i18n="thStatus">Validation</th>
+									</tr>
+								</thead>
+								<tbody id="platform-tbody"></tbody>
+							</table>
+						</div>
+						<div class="platform-footnote">
+							<span data-i18n="platformFootText">
+								Single-link tests, browser fixtures, and access limits are logged openly.
+							</span>
+							<span>
+								<a
+									class="inline-link"
+									href="https://github.com/0xFANGO/fetchy/blob/main/docs/platforms.md"
+									target="_blank"
+									rel="noopener noreferrer"
+									data-i18n="platformFootLink1"
+								>
+									Full platform table
+								</a>
+								·
+								<a
+									class="inline-link"
+									href="https://github.com/0xFANGO/fetchy/blob/main/docs/platform-validation.md"
+									target="_blank"
+									rel="noopener noreferrer"
+									data-i18n="platformFootLink2"
+								>
+									Validation records
+								</a>
+							</span>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<!-- Tabbed Install & First-Launch Guide -->
+			<section id="install" class="section">
+				<div class="container">
+					<div class="section-head">
+						<div>
+							<p class="section-eyebrow" data-i18n="installEyebrow">Setup &amp; first launch</p>
+							<h2 class="section-title" data-i18n="installTitle">Install in two minutes</h2>
+							<p class="section-desc" data-i18n="installDesc">
+								Pick the workflow you want. All three run locally on your machine.
+							</p>
+						</div>
+					</div>
+
+					<div class="install-tabs" role="tablist" aria-label="Installation methods">
+						<button
+							type="button"
+							role="tab"
+							class="install-tab"
+							data-install="mac"
+							aria-selected="true"
+							data-i18n="tabMac"
+						>
+							macOS App
+						</button>
+						<button
+							type="button"
+							role="tab"
+							class="install-tab"
+							data-install="ext"
+							aria-selected="false"
+							data-i18n="tabExt"
+						>
+							Browser Extension
+						</button>
+						<button
+							type="button"
+							role="tab"
+							class="install-tab"
+							data-install="cli"
+							aria-selected="false"
+							data-i18n="tabCli"
+						>
+							CLI &amp; Node API
+						</button>
+					</div>
+
+					<!-- Tab 1: macOS App -->
+					<div class="install-panel" data-install="mac" role="tabpanel">
+						<div class="install-grid">
+							<article class="step-card">
+								<h3 data-i18n="macStepTitle">1. Install Fetchy.app &amp; runtime tools</h3>
+								<ol class="step-list">
+									<li data-i18n="macStep1">
+										Download the Apple Silicon DMG above and drag Fetchy.app into Applications.
+									</li>
+									<li>
+										<span data-i18n="macStep2">
+											Install local media dependencies with Homebrew (Node 22.13+, Python 3.10+,
+											yt-dlp, FFmpeg):
+										</span>
+										<div class="code-block">
+											<pre><code id="cmd-brew">brew install node python yt-dlp ffmpeg</code></pre>
+											<button
+												type="button"
+												class="copy-btn"
+												data-copy-target="cmd-brew"
+												data-i18n="copyLabel"
+											>
+												Copy
+											</button>
+										</div>
+									</li>
+									<li data-i18n="macStep3">
+										Need an Intel Mac build or latest main? Build from source with npm run
+										desktop:build.
+									</li>
+								</ol>
+							</article>
+
+							<article class="gatekeeper-card">
+								<span class="gatekeeper-badge" data-i18n="gkBadge"
+									>macOS Gatekeeper · Honest Note</span
+								>
+								<h3 data-i18n="gkTitle">2. First launch (ad-hoc signed)</h3>
+								<p data-i18n="gkBody">
+									Fetchy is open source and ad-hoc signed without paid Apple notarization. On first
+									launch macOS may warn that the developer cannot be verified.
+								</p>
+								<ol class="step-list">
+									<li data-i18n="gkOption1">
+										Open Fetchy once, then go to System Settings → Privacy &amp; Security and click
+										Open Anyway.
+									</li>
+									<li>
+										<span data-i18n="gkOption2">
+											Or verify the SHA-256 checksum and clear the quarantine flag in Terminal:
+										</span>
+										<div class="code-block">
+											<pre><code id="gk-verify-cmd">shasum -a 256 Fetchy-0.4.0-arm64.dmg
+xattr -dr com.apple.quarantine /Applications/Fetchy.app</code></pre>
+											<button
+												type="button"
+												class="copy-btn"
+												data-copy-target="gk-verify-cmd"
+												data-i18n="copyLabel"
+											>
+												Copy
+											</button>
+										</div>
+									</li>
+								</ol>
+								<p class="gatekeeper-note" data-i18n="gkIntel">
+									Intel Mac (x86_64): prebuilt releases target Apple Silicon (arm64). Clone the repo
+									and run npm run deps:install &amp;&amp; npm run desktop:build.
+								</p>
+							</article>
+						</div>
+					</div>
+
+					<!-- Tab 2: Browser Extension -->
+					<div class="install-panel" data-install="ext" role="tabpanel" hidden>
+						<div class="install-grid">
+							<article class="step-card">
+								<h3 data-i18n="extStep1Title">1. Load the Manifest V3 extension</h3>
+								<ol class="step-list">
+									<li data-i18n="extStep1a">
+										Download fetchy-extension-&lt;version&gt;.zip and unzip it to a folder you keep.
+									</li>
+									<li data-i18n="extStep1b">
+										Open chrome://extensions/, enable Developer mode, click Load unpacked, and pick
+										the unzipped extension folder.
+									</li>
+									<li data-i18n="extStep1c">
+										Pin Fetchy to your toolbar and click it on any post or collection to open the
+										side panel.
+									</li>
+								</ol>
+							</article>
+
+							<article class="step-card">
+								<h3 data-i18n="extStep2Title">2. Register the local native host (macOS)</h3>
+								<p data-i18n="extStep2Desc">
+									Run the bundled installer inside Fetchy.app so Chrome (or Ego Lite with --browser
+									ego) can hand downloads to the local daemon:
+								</p>
+								<div class="code-block">
+									<pre><code id="cmd-native">node /Applications/Fetchy.app/Contents/Resources/app/native/install.mjs --browser chrome</code></pre>
+									<button
+										type="button"
+										class="copy-btn"
+										data-copy-target="cmd-native"
+										data-i18n="copyLabel"
+									>
+										Copy
+									</button>
+								</div>
+							</article>
+						</div>
+					</div>
+
+					<!-- Tab 3: CLI & Node API -->
+					<div class="install-panel" data-install="cli" role="tabpanel" hidden>
+						<div class="install-grid">
+							<article class="step-card">
+								<h3 data-i18n="cliTitle">CLI commands</h3>
+								<p data-i18n="cliDesc">
+									Save directly to your local library, inherit local browser cookies, or sync
+									collections. Runs on macOS, Linux, and Windows.
+								</p>
+								<div class="code-block">
+									<pre><code id="cmd-cli">fetchy 'https://www.bilibili.com/video/BV19Pnb6REhD/'
+fetchy get '&lt;url&gt;' -o ./downloads --audio
+fetchy auth import all --from chrome
+fetchy sync '&lt;folder-url&gt;'
+npm run doctor</code></pre>
+									<button
+										type="button"
+										class="copy-btn"
+										data-copy-target="cmd-cli"
+										data-i18n="copyLabel"
+									>
+										Copy
+									</button>
+								</div>
+							</article>
+
+							<article class="step-card">
+								<h3 data-i18n="apiTitle">Node ESM API</h3>
+								<p data-i18n="apiDesc">
+									Embed the same resolveVideo / downloadVideo contract with typed error codes and
+									AbortSignal cancellation.
+								</p>
+								<div class="code-block">
+									<pre><code id="cmd-api">import {resolveVideo, downloadVideo} from './src/index.mjs';
+
+const info = await resolveVideo(url);
+const saved = await downloadVideo(url, {
+	outputDir: './downloads',
+	maxHeight: 1080,
+});</code></pre>
+									<button
+										type="button"
+										class="copy-btn"
+										data-copy-target="cmd-api"
+										data-i18n="copyLabel"
+									>
+										Copy
+									</button>
+								</div>
+							</article>
+						</div>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<footer class="site-footer">
+			<div class="container">
+				<div class="footer-grid">
+					<div class="footer-brand">
+						<a class="brand-link" href="#top">
+							<img class="brand-icon" src="assets/icon.svg" alt="" width="24" height="24" />
+							<span>Fetchy</span>
+						</a>
+						<p data-i18n="footerPrivacy">
+							Local-only by design: no Fetchy account, no cloud server, no analytics. Licensed under
+							AGPL-3.0-only.
+						</p>
+					</div>
+
+					<div class="footer-links">
+						<a href="https://github.com/0xFANGO/fetchy" target="_blank" rel="noopener noreferrer">
+							GitHub
+						</a>
+						<a
+							href="https://github.com/0xFANGO/fetchy/releases"
+							target="_blank"
+							rel="noopener noreferrer"
+							data-i18n="footerReleases"
+						>
+							Releases
+						</a>
+						<a
+							href="https://github.com/0xFANGO/fetchy/blob/main/CHANGELOG.md"
+							target="_blank"
+							rel="noopener noreferrer"
+							data-i18n="footerChangelog"
+						>
+							Changelog
+						</a>
+						<a
+							href="https://github.com/0xFANGO/fetchy/blob/main/SECURITY.md"
+							target="_blank"
+							rel="noopener noreferrer"
+							data-i18n="footerSecurity"
+						>
+							Security
+						</a>
+						<a
+							href="https://github.com/0xFANGO/fetchy/blob/main/docs/desktop.md"
+							target="_blank"
+							rel="noopener noreferrer"
+							data-i18n="footerDocs"
+						>
+							Desktop Docs
+						</a>
+					</div>
+				</div>
+
+				<div class="footer-legal">
+					<span data-i18n="footerDisclaimer">
+						For saving content you have the right to keep, for personal use. Respect platform terms
+						and creator rights.
+					</span>
+					<span class="mono">AGPL-3.0-only</span>
+				</div>
+			</div>
+		</footer>
+
+		<script type="module">
+			import {initI18n} from './scripts/i18n.js';
+			import {initRelease} from './scripts/release.js';
+			import {initShowcase} from './scripts/showcase.js';
+
+			initI18n();
+			initShowcase();
+			initRelease();
+		</script>
+	</body>
+</html>
