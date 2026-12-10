@@ -1,11 +1,42 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="bg" x2="0" y2="1">
-      <stop offset="0" stop-color="#2a302c"/>
-      <stop offset="1" stop-color="#181b19"/>
-    </linearGradient>
-  </defs>
-  <rect width="128" height="128" rx="30" fill="url(#bg)"/>
-  <path d="M42 28h44a6 6 0 0 1 6 6v66l-28-17-28 17V34a6 6 0 0 1 6-6z" fill="#ef6646"/>
-  <path d="M57 44l20 12.5-20 12.5z" fill="#fffaf4" stroke="#fffaf4" stroke-width="6" stroke-linejoin="round"/>
+	<defs>
+		<linearGradient id="fetchy-ext-tile" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0%" stop-color="#ffffff"/>
+			<stop offset="56%" stop-color="#fcf7f1"/>
+			<stop offset="100%" stop-color="#f3eae1"/>
+		</linearGradient>
+		<linearGradient id="fetchy-ext-sky" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#7ad0ff"/>
+			<stop offset="52%" stop-color="#3c98ff"/>
+			<stop offset="100%" stop-color="#286ef2"/>
+		</linearGradient>
+		<linearGradient id="fetchy-ext-mango" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ffe26a"/>
+			<stop offset="52%" stop-color="#ffae34"/>
+			<stop offset="100%" stop-color="#ff8424"/>
+		</linearGradient>
+		<linearGradient id="fetchy-ext-coral" x1="0.2" y1="0" x2="0.8" y2="1">
+			<stop offset="0%" stop-color="#ff865c"/>
+			<stop offset="48%" stop-color="#ff5248"/>
+			<stop offset="100%" stop-color="#e82c5c"/>
+		</linearGradient>
+		<filter id="fetchy-ext-hero-shadow" x="-22%" y="-18%" width="144%" height="148%">
+			<feDropShadow dx="0" dy="2.57" stdDeviation="2.57" flood-color="#e83648" flood-opacity="0.34"/>
+		</filter>
+	</defs>
+	<rect x="5.12" y="5.12" width="117.76" height="117.76" rx="26.5" fill="url(#fetchy-ext-tile)" stroke="#241a16" stroke-opacity="0.09" stroke-width="0.29"/>
+	<g transform="translate(44.28 58.86) rotate(-14.5)">
+		<rect x="-22.87" y="-26.87" width="45.73" height="53.74" rx="9.43" fill="url(#fetchy-ext-sky)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="0.5"/>
+	</g>
+	<g transform="translate(84.01 59.71) rotate(14.5)">
+		<rect x="-22.87" y="-26.87" width="45.73" height="53.74" rx="9.43" fill="url(#fetchy-ext-mango)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="0.5"/>
+	</g>
+	<g transform="translate(64 69.14) rotate(2.2)">
+		<rect x="-30.15" y="-31.44" width="60.31" height="62.88" rx="12.58" fill="url(#fetchy-ext-coral)" stroke="#ffffff" stroke-opacity="0.58" stroke-width="0.5" filter="url(#fetchy-ext-hero-shadow)"/>
+		<g transform="scale(0.14)">
+			<path d="M-75 -75.33A28 28 0 0 1 -33.37 -99.79L55.13 -50.46A28 28 0 0 1 55.13 -1.54L-33.37 47.79A28 28 0 0 1 -75 23.33Z" fill="#ffffff"/>
+			<path d="M -94 122 Q 0 156 94 122" fill="none" stroke="#ffffff" stroke-opacity="0.94" stroke-width="25" stroke-linecap="round"/>
+		</g>
+	</g>
+	<path d="M 98.3 22.56 Q 99.44 26.27 103.16 27.41 Q 99.44 28.56 98.3 32.27 Q 97.16 28.56 93.44 27.41 Q 97.16 26.27 98.3 22.56 Z" fill="#ffffff" fill-opacity="0.96"/>
 </svg>

@@ -2,7 +2,7 @@
 	"name": "fetchy",
 	"version": "0.3.1",
 	"private": true,
-	"description": "Fetchy saves single videos from YouTube, Bilibili, Xiaohongshu and Douyin to a local folder, from a browser extension, the CLI or Node.",
+	"description": "Save social videos, audio, posts, and collections to a local library with a native macOS app, Chrome side panel, CLI, or Node API.",
 	"keywords": [
 		"bilibili",
 		"browser-extension",
@@ -14,7 +14,7 @@
 		"youtube",
 		"yt-dlp"
 	],
-	"homepage": "https://github.com/0xFANGO/fetchy#readme",
+	"homepage": "https://0xfango.github.io/fetchy/",
 	"bugs": {
 		"url": "https://github.com/0xFANGO/fetchy/issues"
 	},
@@ -30,6 +30,7 @@
 		"src",
 		"bin",
 		"native",
+		"desktop",
 		"extension",
 		"scripts",
 		"requirements.txt",
@@ -48,6 +49,9 @@
 		"check": "npm run fmt:check && npm run lint",
 		"doctor": "node scripts/doctor.mjs",
 		"deps:install": "node scripts/install-deps.mjs",
+		"desktop:build": "node scripts/build-desktop.mjs",
+		"desktop:dmg": "node scripts/build-dmg.mjs",
+		"brand:build": "node scripts/build-brand.mjs",
 		"extension:build": "node scripts/build-extension.mjs",
 		"extension:pack": "node scripts/pack-extension.mjs",
 		"version": "node scripts/sync-version.mjs && oxfmt extension/manifest.json && git add extension/manifest.json",
@@ -60,6 +64,6 @@
 		"oxlint": "^1.89.0"
 	},
 	"engines": {
-		"node": ">=22"
+		"node": ">=22.13.0"
 	}
 }

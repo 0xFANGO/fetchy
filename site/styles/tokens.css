@@ -1,0 +1,71 @@
+:root {
+	/* Warm editorial paper & ink (70/20/10 discipline) */
+	--bg-ground: #faf8f4;
+	--bg-surface: #fffefa;
+	--bg-wash: #f0eee6;
+	--bg-wash-strong: #e8e5db;
+
+	--ink-primary: #1c211e;
+	--ink-heading: #242923;
+	--ink-secondary: #434942;
+	--ink-muted: #626860;
+
+	--border-hairline: #e6e4dc;
+	--border-strong: #d5d2c7;
+
+	/* <=10% accent & semantic tokens */
+	--accent: #e4573a;
+	--accent-hover: #c94227;
+	--accent-soft: #fdf0ed;
+	--accent-border: #f3c8be;
+
+	--pine: #2f7a5b;
+	--pine-soft: #eaf4ef;
+	--pine-border: #c5e1d4;
+
+	--amber: #9a5b13;
+	--amber-soft: #fdf4e7;
+	--amber-border: #edd3ad;
+
+	--slate: #525954;
+	--slate-soft: #eff0ec;
+	--slate-border: #d8dad4;
+
+	/* Dark obsidian macOS hardware showcase frame */
+	--obsidian: #161917;
+	--obsidian-surface: #1e221f;
+	--obsidian-elevated: #252a26;
+	--obsidian-hairline: rgba(255, 250, 244, 0.1);
+	--obsidian-hairline-strong: rgba(255, 250, 244, 0.16);
+	--obsidian-ink: #f7f4ee;
+	--obsidian-muted: #a6aba3;
+
+	/* Typography (zero blocking webfonts, crisp immediate first paint) */
+	--font-sans:
+		'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC',
+		sans-serif;
+	--font-mono:
+		'JetBrains Mono', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace;
+
+	/* Corner grammar */
+	--radius-xl: 18px;
+	--radius-lg: 14px;
+	--radius-md: 10px;
+	--radius-sm: 7px;
+	--radius-pill: 999px;
+
+	/* Layout & spacing */
+	--container-max: 1120px;
+	--section-gap: clamp(3.5rem, 6vw, 5.5rem);
+
+	/* Subtle physical shadows */
+	--shadow-card: 0 1px 2px rgba(28, 33, 30, 0.04), 0 8px 24px rgba(28, 33, 30, 0.03);
+	--shadow-window:
+		0 24px 60px rgba(22, 25, 23, 0.2), 0 4px 14px rgba(22, 25, 23, 0.12),
+		inset 0 1px 0 rgba(255, 250, 244, 0.1);
+
+	/* Motion */
+	--ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+	--dur-fast: 140ms;
+	--dur-mid: 220ms;
+}

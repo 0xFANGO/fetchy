@@ -44,19 +44,33 @@ function resolveRel(fromRel, spec) {
 }
 
 describe('architecture boundaries', () => {
-	it('keeps src/urls.mjs and src/page-extract.mjs import-free', () => {
-		for (const file of ['src/urls.mjs', 'src/page-extract.mjs']) {
+	it('keeps src/page-extract.mjs import-free and src/urls.mjs + src/sites/* browser-safe', () => {
+		const pageExtract = stripComments(readFileSync(resolve(ROOT, 'src/page-extract.mjs'), 'utf8'));
+		assert.deepEqual(
+			getImports('src/page-extract.mjs'),
+			[],
+			'src/page-extract.mjs must have zero imports (serialized/injected into video pages)',
+		);
+		assert.doesNotMatch(
+			pageExtract,
+			/\bimport\s*\(/,
+			'src/page-extract.mjs must not use dynamic import()',
+		);
+
+		for (const file of ['src/urls.mjs', ...listMjs('src/sites')]) {
 			const clean = stripComments(readFileSync(resolve(ROOT, file), 'utf8'));
-			assert.deepEqual(
-				getImports(file),
-				[],
-				`${file} must have zero imports (page-extract is serialized/injected into video pages; urls is shared by the MV3 extension)`,
-			);
 			assert.doesNotMatch(clean, /\bimport\s*\(/, `${file} must not use dynamic import()`);
+			for (const spec of getImports(file)) {
+				const target = resolveRel(file, spec);
+				assert.ok(
+					target.startsWith('src/sites/'),
+					`${file} must stay browser-safe and only import src/sites/* (found ${spec} -> ${target})`,
+				);
+			}
 		}
 	});
 
-	it('enforces one-way dependency direction across bin/, extension/, native/, and src/', () => {
+	it('enforces one-way dependency direction across src/, extension/, bin/, and native/', () => {
 		for (const file of listMjs('src')) {
 			for (const spec of getImports(file)) {
 				if (spec.startsWith('node:')) continue;
@@ -68,25 +82,30 @@ describe('architecture boundaries', () => {
 			}
 		}
 
+		const allowedBinExternal = new Set([
+			'native/settings.mjs',
+			'native/library-bridge.mjs',
+			'scripts/doctor.mjs',
+		]);
 		for (const file of listMjs('bin')) {
 			for (const spec of getImports(file)) {
 				if (spec.startsWith('node:')) continue;
 				const target = resolveRel(file, spec);
 				assert.ok(
-					target === 'src/index.mjs' || target.startsWith('bin/'),
-					`${file} must import public API via src/index.mjs only (found ${spec} -> ${target})`,
+					target.startsWith('src/') || target.startsWith('bin/') || allowedBinExternal.has(target),
+					`${file} may only import src/*, bin/*, or shared native/doctor helpers (found ${spec} -> ${target})`,
 				);
 			}
 		}
 
-		const allowedNativeSrc = new Set(['src/index.mjs', 'src/process.mjs', 'src/dependencies.mjs']);
+		const allowedNativeBin = new Set(['bin/accounts.mjs', 'bin/get.mjs']);
 		for (const file of listMjs('native')) {
 			for (const spec of getImports(file)) {
 				if (spec.startsWith('node:')) continue;
 				const target = resolveRel(file, spec);
 				assert.ok(
-					target.startsWith('native/') || allowedNativeSrc.has(target),
-					`${file} may only import native/* or {src/index.mjs, src/process.mjs, src/dependencies.mjs} (found ${spec} -> ${target})`,
+					target.startsWith('native/') || target.startsWith('src/') || allowedNativeBin.has(target),
+					`${file} may only import native/*, src/*, or {bin/accounts.mjs, bin/get.mjs} (found ${spec} -> ${target})`,
 				);
 			}
 		}
@@ -94,11 +113,12 @@ describe('architecture boundaries', () => {
 		const allowedExtSrc = new Set(['src/urls.mjs', 'src/page-extract.mjs']);
 		for (const file of listMjs('extension')) {
 			for (const spec of getImports(file)) {
-				if (spec.startsWith('node:')) continue;
 				const target = resolveRel(file, spec);
 				assert.ok(
-					target.startsWith('extension/') || allowedExtSrc.has(target),
-					`${file} may only import extension/* or {src/urls.mjs, src/page-extract.mjs} (found ${spec} -> ${target})`,
+					target.startsWith('extension/') ||
+						target.startsWith('src/sites/') ||
+						allowedExtSrc.has(target),
+					`${file} may only import extension/*, src/sites/*, or {src/urls.mjs, src/page-extract.mjs} (found ${spec} -> ${target})`,
 				);
 			}
 		}
@@ -107,10 +127,10 @@ describe('architecture boundaries', () => {
 	it('restricts child_process usage and bans shell execution', () => {
 		const allowedCallers = new Set([
 			'src/process.mjs',
-			'native/host.mjs',
+			'native/client.mjs',
 			'scripts/pack-extension.mjs',
 		]);
-		const allFiles = ['src', 'bin', 'native', 'extension', 'scripts'].flatMap(listMjs);
+		const allFiles = ['src', 'bin', 'native', 'extension', 'scripts', 'desktop'].flatMap(listMjs);
 		for (const file of allFiles) {
 			const text = stripComments(readFileSync(resolve(ROOT, file), 'utf8'));
 			const imports = getImports(file);

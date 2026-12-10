@@ -1,9 +1,17 @@
+import {usesPageMedia} from '../src/sites/index.mjs';
 import {EventEmitter} from 'node:events';
 import {realpath, stat} from 'node:fs/promises';
 import path from 'node:path';
 import {downloadVideo, resolveVideo} from '../src/index.mjs';
 import {runProcess} from '../src/process.mjs';
-import {ytDlpCommand} from '../src/dependencies.mjs';
+import {createRequire} from 'node:module';
+import {findExecutable, ytDlpCommand} from '../src/dependencies.mjs';
+
+let packageVersion = '0.3.1';
+try {
+	const pkg = createRequire(import.meta.url)('../package.json');
+	if (typeof pkg?.version === 'string' && pkg.version) packageVersion = pkg.version;
+} catch {}
 import {bridgeError, publicError} from './errors.mjs';
 import {
 	dataDirectory,
@@ -90,7 +98,14 @@ export class NativeController extends EventEmitter {
 		this.defaultDirectory = options.defaultDirectory ?? defaultOutputDirectory();
 		this.core = options.core ?? {resolveVideo, downloadVideo};
 		this.execute = options.runProcess ?? runProcess;
+		this.version =
+			typeof options.version === 'string' && options.version ? options.version : packageVersion;
 		this.engineOptions = options.engineOptions ?? {};
+		// The desktop sign-in for a site, lent to yt-dlp for that site's download only.
+		this.withSiteCookies =
+			options.withSiteCookies ??
+			(async (input, action) =>
+				(await import('../bin/accounts.mjs')).withSiteCookies(input, action));
 		this.settings = {outputDir: this.defaultDirectory};
 		this.task = null;
 		// Signed media URLs extracted by the extension live here only; they are
@@ -100,6 +115,8 @@ export class NativeController extends EventEmitter {
 		this.pendingDirectory = null;
 		this.choosingDirectory = false;
 		this.resolvers = new Map();
+		this.library = null;
+		this.webSaves = 0;
 		this.resolved = new Map();
 		this.recentTaskIds = [];
 		this.persistence = Promise.resolve();
@@ -158,6 +175,10 @@ export class NativeController extends EventEmitter {
 	broadcast() {
 		this.emit('state', this.snapshot());
 	}
+	broadcastLibrary(libraryState) {
+		this.emit('libraryState', libraryState);
+		this.emit('state', {...this.snapshot(), libraryState});
+	}
 	async changed() {
 		await this.persist();
 		this.broadcast();
@@ -170,36 +191,93 @@ export class NativeController extends EventEmitter {
 		};
 		const checks = await Promise.all(
 			Object.entries(commands).map(async ([name, [command, args]]) => {
+				const resolvedPath = findExecutable(command);
 				try {
 					const result = await this.execute(command, args, {
 						timeoutMs: 4000,
 						maxOutputBytes: 65536,
 					});
-					return [name, {available: result.code === 0}];
+					const ok = result.code === 0;
+					const version = ok
+						? (result.stdout ?? '').split('\n')[0].trim().split(/\s+/).slice(0, 3).join(' ') || null
+						: null;
+					return [
+						name,
+						{
+							available: ok,
+							ok,
+							path: resolvedPath ?? (ok ? command : null),
+							version,
+						},
+					];
 				} catch {
-					return [name, {available: false}];
+					return [name, {available: false, ok: false, path: resolvedPath, version: null}];
 				}
 			}),
 		);
+		const tools = Object.fromEntries(checks);
+		const [major, minor] = process.versions.node.split('.').map(Number);
+		const nodeOk = major > 22 || (major === 22 && minor >= 13);
 		return {
 			node: {
-				available: Number(process.versions.node.split('.')[0]) >= 22,
-				version: process.versions.node,
+				available: nodeOk,
+				ok: nodeOk,
+				path: process.execPath,
+				version: process.version,
+				required: '>=22.13.0',
 			},
-			...Object.fromEntries(checks),
+			ytdlp: tools.ytDlp,
+			...tools,
 		};
 	}
 	async request(method, params = {}) {
 		if (!params || typeof params !== 'object' || Array.isArray(params))
 			throw bridgeError('invalid_request');
+		if (typeof method === 'string' && method.startsWith('library')) {
+			const {LibraryBridge} = await import('./library-bridge.mjs');
+			this.library ??= new LibraryBridge(this.directory, {
+				engineOptions: this.engineOptions,
+				readOutputDir: () => this.settings.outputDir || this.defaultDirectory,
+				getOutputDir: () =>
+					validateDirectory(this.settings.outputDir, {
+						createDefault: true,
+						defaultDirectory: this.defaultDirectory,
+					}),
+				onState: (libraryState) => this.broadcastLibrary(libraryState),
+			});
+			return this.library.request(method, params);
+		}
 		switch (method) {
 			case 'hello':
 				return {
-					version: '0.1.0',
+					version: this.version,
 					protocolVersion: 1,
-					dependencies: await this.dependencies(),
+					// Probing yt-dlp and FFmpeg takes seconds; clients ask separately.
+					capabilities: {archive: true, dependencies: true, libraryState: true},
 					state: this.snapshot(),
 				};
+			case 'dependencies':
+				return this.dependencies();
+			case 'webSave': {
+				const {getOne} = await import('../bin/get.mjs');
+				const url = checkedInput(params.url);
+				const outputDir = await validateDirectory(this.settings.outputDir, {
+					createDefault: true,
+					defaultDirectory: this.defaultDirectory,
+				});
+				this.webSaves++;
+				try {
+					const result = await getOne('get', url, {
+						...this.engineOptions,
+						outputDir,
+						root: process.env.FETCHY_LIBRARY_DIR || path.join(this.directory, 'library'),
+						publicOnly: true,
+					});
+					return {filepath: result.filepath, id: result.id, taskId: result.taskId};
+				} finally {
+					this.webSaves--;
+				}
+			}
 			case 'getState':
 				return this.snapshot();
 			case 'getSettings':
@@ -241,12 +319,18 @@ export class NativeController extends EventEmitter {
 		const controller = new AbortController();
 		this.resolvers.set(requestId, controller);
 		try {
-			const metadata = publicMetadata(
-				await this.core.resolveVideo(input, {
+			// Identifying a video may need the sign-in too; page media brings the browser's own.
+			const run = (cookiesFile) =>
+				this.core.resolveVideo(input, {
 					...this.engineOptions,
+					...(cookiesFile ? {cookiesFile} : {}),
 					pageMedia,
 					signal: controller.signal,
-				}),
+				});
+			const metadata = publicMetadata(
+				await (pageMedia || this.engineOptions.cookiesFile
+					? run()
+					: this.withSiteCookies(input, run)),
 			);
 			if (controller.signal.aborted) throw bridgeError('cancelled');
 			this.resolved.set(input, metadata);
@@ -298,8 +382,7 @@ export class NativeController extends EventEmitter {
 		this.downloadPromise = this.download(
 			task,
 			controller,
-			refreshOnValidationFailure === true &&
-				['xiaohongshu', 'douyin'].includes(pageMedia?.media?.platform),
+			refreshOnValidationFailure === true && usesPageMedia(pageMedia?.media?.platform),
 		);
 		return this.snapshot();
 	}
@@ -343,9 +426,10 @@ export class NativeController extends EventEmitter {
 	}
 	async download(task, controller, refreshOnValidationFailure = false) {
 		try {
-			const attempt = () =>
+			const run = (cookiesFile) =>
 				this.core.downloadVideo(task.input, {
 					...this.engineOptions,
+					...(cookiesFile ? {cookiesFile} : {}),
 					pageMedia: this.taskPageMedia ?? undefined,
 					outputDir: task.outputDir,
 					signal: controller.signal,
@@ -370,6 +454,11 @@ export class NativeController extends EventEmitter {
 						this.broadcast();
 					},
 				});
+			// Page media is read in the browser's own session; only yt-dlp downloads take cookies.
+			const attempt = () =>
+				this.taskPageMedia || this.engineOptions.cookiesFile
+					? run()
+					: this.withSiteCookies(task.input, run);
 			let result;
 			try {
 				result = await attempt();
@@ -498,9 +587,11 @@ export class NativeController extends EventEmitter {
 		}
 		return {...this.snapshot(), selectionConfirmed};
 	}
-	async saveSettings({outputDir}) {
-		// Only a picker-selected directory or the existing/default directory is accepted.
+	async saveSettings({outputDir, source}) {
+		// Extension callers may only save a picker-selected, existing, or default directory.
+		// Trusted local desktop callers (NSOpenPanel via bridge/socket) pass source: 'desktop'.
 		if (
+			source !== 'desktop' &&
 			![this.pendingDirectory, this.settings.outputDir, this.defaultDirectory].includes(outputDir)
 		)
 			throw bridgeError('directory_invalid');
@@ -533,6 +624,7 @@ export class NativeController extends EventEmitter {
 		for (const controller of this.resolvers.values()) controller.abort();
 		this.controller?.abort();
 		this.pickerController?.abort();
+		this.library?.close?.();
 		await Promise.allSettled([this.downloadPromise, this.pickerPromise]);
 		await this.persistence;
 	}

@@ -8,6 +8,21 @@ import {startServer} from './server.mjs';
 import {shouldStopIdle} from './lifecycle.mjs';
 import {acquireDaemonLock} from './daemon-lock.mjs';
 
+function mergeEnvPath(preferred, fallback) {
+	const entries = [];
+	const seen = new Set();
+	for (const chunk of [preferred, fallback]) {
+		if (typeof chunk !== 'string') continue;
+		for (const item of chunk.split(path.delimiter)) {
+			const trimmed = item.trim();
+			if (!trimmed || seen.has(trimmed)) continue;
+			seen.add(trimmed);
+			entries.push(trimmed);
+		}
+	}
+	return entries.join(path.delimiter);
+}
+
 process.umask(0o077);
 const directory = dataDirectory();
 const lockDirectory = path.join(directory, 'daemon.lock');
@@ -29,9 +44,13 @@ try {
 	lock = await acquireDaemonLock(lockDirectory, fileURLToPath(import.meta.url));
 	if (!lock) process.exit(0);
 	const runtime = await readJson(path.join(directory, 'runtime.json'), {});
-	if (typeof runtime.path === 'string') process.env.PATH = runtime.path;
+	if (typeof runtime.path === 'string' && runtime.path) {
+		process.env.PATH = mergeEnvPath(runtime.path, process.env.PATH);
+	}
+	const pkg = await readJson(fileURLToPath(new URL('../package.json', import.meta.url)), {});
 	controller = await new NativeController({
 		directory,
+		version: typeof pkg?.version === 'string' ? pkg.version : undefined,
 		engineOptions: runtime.engineOptions ?? {},
 	}).initialize();
 	await rm(socketPath, {force: true});

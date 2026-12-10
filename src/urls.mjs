@@ -1,34 +1,41 @@
-/** Browser-independent platform routing. Platform IDs are always strings. */
-const SHORT_HOSTS = new Set(['b23.tv', 'xhslink.com', 'www.xhslink.com', 'v.douyin.com']);
-const DOUYIN_SHARE_HOSTS = new Set(['www.iesdouyin.com', 'iesdouyin.com']);
-const HOSTS = new Set([
-	...SHORT_HOSTS,
-	...DOUYIN_SHARE_HOSTS,
-	'youtube.com',
-	'www.youtube.com',
-	'm.youtube.com',
-	'music.youtube.com',
-	'youtu.be',
-	'www.bilibili.com',
-	'bilibili.com',
-	'm.bilibili.com',
-	'www.douyin.com',
-	'douyin.com',
-	'www.xiaohongshu.com',
-	'xiaohongshu.com',
-]);
+import {siteForHost, unsupportedPlatformMessage} from './sites/index.mjs';
+
+const SHORT_LINK_UA =
+	'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 
 function fail(code, message) {
 	throw Object.assign(new Error(message), {code});
 }
 
-function readUrl(input) {
+/** Extract the single URL from a direct link, Markdown link or mobile share prose. */
+export function extractSingleUrl(input) {
 	if (typeof input !== 'string' || input.length > 16384)
 		fail('invalid_url', '请提供一个视频链接或分享文案。');
-	const links = input.trim().match(/https?:\/\/[^\s<>"\u3000]+/g) || [];
+	const trimmed = input.trim();
+	// Direct URL without whitespace: parse as-is so valid URLs with CJK paths or query values stay intact.
+	if (/^https?:\/\//i.test(trimmed) && !/[\s<>"\u3000]/.test(trimmed)) {
+		try {
+			return new URL(trimmed.replace(/\\&/g, '&'));
+		} catch {}
+	}
+	const links = trimmed.match(/https?:\/\/[^\s<>"\u3000]+/g) || [];
 	// Accept ordinary share prose and Markdown links without eating URL query values.
+	const SHORT_ASCII_HOSTS = new Set(['v.douyin.com', 'xhslink.com', 'b23.tv', 'youtu.be']);
 	const unique = [
-		...new Set(links.map((s) => s.replace(/[)\]，。！；、]+$/g, '').replace(/\\&/g, '&'))),
+		...new Set(
+			links.map((s) => {
+				let clean = s
+					.replace(/[)\]，。！；、]+(?:[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*)?$/u, '')
+					.replace(/\\&/g, '&');
+				try {
+					const u = new URL(clean);
+					if (!u.search && SHORT_ASCII_HOSTS.has(u.hostname.toLowerCase())) {
+						clean = clean.replace(/[\u3001-\u303F\uFF00-\uFFEF\u4E00-\u9FFF].*$/u, '');
+					}
+				} catch {}
+				return clean;
+			}),
+		),
 	];
 	if (unique.length !== 1) fail('invalid_url', '每次请提供一个视频链接。');
 	let url;
@@ -37,88 +44,39 @@ function readUrl(input) {
 	} catch {
 		fail('invalid_url', '链接格式不正确。');
 	}
-	if (url.protocol !== 'https:' || url.username || url.password || url.port)
-		fail('invalid_url', '仅接受不含凭据和自定义端口的 HTTPS 链接。');
-	if (!HOSTS.has(url.hostname))
-		fail('unsupported_platform', '当前仅支持 YouTube、小红书、抖音和 B 站视频链接。');
 	return url;
 }
 
-function startTime(value) {
-	if (!value) return null;
-	if (/^\d+(?:\.\d+)?s?$/.test(value)) return Number(value.replace(/s$/, ''));
-	const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(value);
-	return m && m[0] ? Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0) : null;
-}
-
-export function normalizeUrl(input) {
-	const u = readUrl(input),
-		host = u.hostname;
-	if (SHORT_HOSTS.has(host))
+function targetForUrl(url) {
+	if (url.protocol !== 'https:' || url.username || url.password || url.port)
+		fail('invalid_url', '仅接受不含凭据和自定义端口的 HTTPS 链接。');
+	const site = siteForHost(url.hostname);
+	if (!site) fail('unsupported_platform', unsupportedPlatformMessage);
+	if (site.shortHosts?.includes(url.hostname)) {
 		return {
-			platform: host.includes('douyin')
-				? 'douyin'
-				: host.includes('xhs')
-					? 'xiaohongshu'
-					: 'bilibili',
+			platform: site.id,
 			id: null,
-			url: u.href,
+			url: url.href,
 			needsRedirect: true,
 			startTimeSeconds: null,
 		};
-	if (host.includes('youtube') || host === 'youtu.be') {
-		const id =
-			host === 'youtu.be'
-				? u.pathname.split('/')[1]
-				: u.pathname === '/watch'
-					? u.searchParams.get('v')
-					: /^\/(?:shorts|embed|live)\/([^/]+)/.exec(u.pathname)?.[1];
-		if (!/^[\w-]{11}$/.test(id || ''))
-			fail('invalid_url', '需要具体 YouTube 视频链接，暂不支持频道或播放列表。');
-		return {
-			platform: 'youtube',
-			id,
-			url: `https://www.youtube.com/watch?v=${id}`,
-			startTimeSeconds: startTime(
-				u.searchParams.get('t') ||
-					u.searchParams.get('start') ||
-					new URLSearchParams(u.hash.slice(1)).get('t'),
-			),
-		};
 	}
-	if (host.includes('bilibili')) {
-		const id = /^\/video\/(BV[\w]{10}|av\d+)\/?$/.exec(u.pathname)?.[1];
-		if (!id) fail('invalid_url', '需要具体 B 站 BV/av 视频链接。');
-		const rawPage = u.searchParams.get('p'),
-			page = rawPage === null ? 1 : Number(rawPage);
-		if (!Number.isSafeInteger(page) || page < 1) fail('invalid_url', 'B 站分 P 参数必须为正整数。');
-		return {
-			platform: 'bilibili',
-			id,
-			page,
-			url: `https://www.bilibili.com/video/${id}/${page === 1 ? '' : `?p=${page}`}`,
-			startTimeSeconds: startTime(u.searchParams.get('t')),
-		};
+	return {platform: site.id, startTimeSeconds: null, ...site.parse(url)};
+}
+
+export function normalizeUrl(input) {
+	return targetForUrl(extractSingleUrl(input));
+}
+
+export function matchingTarget(input, target) {
+	try {
+		const resolved = targetForUrl(new URL(input));
+		return resolved.id && resolved.id === target.id && resolved.platform === target.platform
+			? resolved
+			: null;
+	} catch {
+		return null;
 	}
-	if (host.includes('douyin')) {
-		const id = DOUYIN_SHARE_HOSTS.has(host)
-			? /^\/share\/video\/(\d+)\/?$/.exec(u.pathname)?.[1]
-			: /^\/video\/(\d+)\/?$/.exec(u.pathname)?.[1] || u.searchParams.get('modal_id');
-		if (!/^\d{10,25}$/.test(id || ''))
-			fail('invalid_url', '需要具体抖音视频链接或含 modal_id 的页面。');
-		return {
-			platform: 'douyin',
-			id,
-			url: `https://www.douyin.com/video/${id}`,
-			startTimeSeconds: null,
-		};
-	}
-	const id = /^\/(?:explore|discovery\/item)\/([a-f\d]{24})\/?$/i.exec(u.pathname)?.[1];
-	if (!id) fail('invalid_url', '需要具体小红书笔记链接。');
-	const canonical = new URL(`https://www.xiaohongshu.com/explore/${id}`);
-	for (const key of ['xsec_token', 'xsec_source'])
-		if (u.searchParams.has(key)) canonical.searchParams.set(key, u.searchParams.get(key));
-	return {platform: 'xiaohongshu', id, url: canonical.href, startTimeSeconds: null};
 }
 
 export async function resolveTarget(input, {signal, fetchImpl = fetch} = {}) {
@@ -130,6 +88,7 @@ export async function resolveTarget(input, {signal, fetchImpl = fetch} = {}) {
 		try {
 			response = await fetchImpl(target.url, {
 				redirect: 'manual',
+				headers: {'user-agent': SHORT_LINK_UA},
 				signal: AbortSignal.any([AbortSignal.timeout(15000), ...(signal ? [signal] : [])]),
 			});
 		} catch {
