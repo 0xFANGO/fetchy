@@ -1,3 +1,5 @@
+import {X_ARTICLE_PATH_RE, X_HOSTS} from './x.mjs';
+
 // Browser-only services can redirect between these first-party hosts before rendering a post.
 const threads = {
 	platform: 'threads',
@@ -12,6 +14,11 @@ const kuaishou = {
 const browserOnly = [threads, kuaishou];
 const posts = [
 	...browserOnly,
+	{
+		platform: 'x',
+		hosts: X_HOSTS,
+		path: X_ARTICLE_PATH_RE,
+	},
 	{
 		platform: 'instagram',
 		hosts: ['instagram.com', 'www.instagram.com'],
@@ -33,5 +40,9 @@ export function browserPostTarget(url) {
 	if (url.protocol !== 'https:' || url.username || url.password || url.port) return;
 	const site = posts.find((s) => s.hosts.includes(url.hostname));
 	const match = site?.path.exec(url.pathname);
-	if (match) return {platform: site.platform, id: match[1], url: url.href, pageOnly: true};
+	if (match) {
+		const canonicalUrl =
+			site.platform === 'x' ? `https://x.com${url.pathname.replace(/\/$/, '')}` : url.href;
+		return {platform: site.platform, id: match[1], url: canonicalUrl, pageOnly: true};
+	}
 }

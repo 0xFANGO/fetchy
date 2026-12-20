@@ -407,15 +407,23 @@ async function exportPost(record, root, destination) {
 	}
 }
 
+export function capturePostPage(url, options) {
+	return captureWithSession(url, options);
+}
+
 async function postFor(target, input, settings, error, action) {
 	if (settings.audio) throw error;
 	if (settings.maxHeight !== undefined && error.code === 'no_formats') throw error;
 	if (!target.pageOnly && !POST_CAPABLE_PLATFORMS.has(target.platform)) throw error;
 	const checkSession = settings._hasSession ?? hasSession;
+	const capturePost = settings._captureWithSession ?? captureWithSession;
+	const readPost = settings._fetchPostPage ?? fetchPostPage;
 	const regional = target.platform === 'xiaohongshu' && isRednoteHost(new URL(target.url).hostname);
-	if (!regional && action === 'info' && error.code !== 'no_formats') throw error;
+	const isX = target.platform === 'x';
+	if (!regional && action === 'info' && !isX && error.code !== 'no_formats') throw error;
 	if (!regional && !target.pageOnly && !POST_FALLBACK_CODES.includes(error.code)) throw error;
 	let entry;
+	let captureError = null;
 	if (regional) {
 		if (
 			settings.publicOnly ||
@@ -425,7 +433,7 @@ async function postFor(target, input, settings, error, action) {
 			throw error;
 		// yt-dlp's Xiaohongshu extractor only handles the domestic website.
 		try {
-			entry = await fetchPostPage(
+			entry = await readPost(
 				{...target, sourceUrl: target.url},
 				{
 					cookieHeader: (u) => siteCookieHeader(u, {fromBrowser: settings.fromBrowser}),
@@ -444,19 +452,19 @@ async function postFor(target, input, settings, error, action) {
 		((await checkSession(input)) || target.pageOnly)
 	) {
 		try {
-			const page = await captureWithSession(input, settings);
+			const page = await capturePost(input, settings);
 			if (page?.type === 'post') entry = page.entry;
-		} catch (captureError) {
+		} catch (err) {
+			captureError = err;
+			if (err?.code === 'identity_mismatch') throw err;
 			if (
+				!isX &&
 				target.pageOnly &&
-				['auth_required', 'login_required', 'verification_required', 'identity_mismatch'].includes(
-					captureError?.code,
-				)
+				['auth_required', 'login_required', 'verification_required'].includes(err?.code)
 			) {
-				throw captureError;
+				throw err;
 			}
-			if (captureError?.code === 'identity_mismatch') throw captureError;
-			throw error;
+			if (!isX) throw error;
 		}
 	} else if (target.platform === 'web' && error.code === 'no_formats') {
 		try {
@@ -471,7 +479,39 @@ async function postFor(target, input, settings, error, action) {
 			throw error;
 		}
 	}
-	if (!entry || (!entry.body && !entry.attachments?.length)) throw error;
+	if (isX && (!entry || (!entry.body && !entry.attachments?.length))) {
+		try {
+			entry = await readPost(
+				{...target, sourceUrl: target.url},
+				{
+					cookieHeader:
+						settings.publicOnly || settings.cookiesFile
+							? undefined
+							: (u) => siteCookieHeader(u, {fromBrowser: settings.fromBrowser}),
+					signal: settings.signal,
+					localOrigin: settings.localOrigin,
+					timeoutMs: settings.timeoutMs,
+				},
+			);
+		} catch (pageError) {
+			if (pageError?.code === 'identity_mismatch') throw pageError;
+			if (
+				target.pageOnly &&
+				['auth_required', 'login_required', 'verification_required'].includes(captureError?.code)
+			) {
+				throw captureError;
+			}
+		}
+	}
+	if (!entry || (!entry.body && !entry.attachments?.length)) {
+		if (
+			target.pageOnly &&
+			['auth_required', 'login_required', 'verification_required'].includes(captureError?.code)
+		) {
+			throw captureError;
+		}
+		throw error;
+	}
 	if (target.platform !== 'web' && (entry.platform !== target.platform || entry.id !== target.id))
 		throw new EngineError('identity_mismatch', '页面与所请求的作品不符。');
 	return entry;

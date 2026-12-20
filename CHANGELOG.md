@@ -4,6 +4,16 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+### Changed
+
+- Upgraded the bundled macOS runtime, in-app RuntimeManager installer, CI primary matrix, and documentation to Node.js 26 LTS (`v26.15.1`) while preserving `>=22.13.0` compatibility.
+
+### Fixed
+
+- Added full support for saving X Articles and long Note Tweets (including standalone article routes, Markdown body and original images, and CLI/library fallback for non-video posts) and detecting unplayed X video posts while excluding quoted-tweet videos.
+- Fixed intermittent silent Xiaohongshu video downloads by ranking audio-bearing muxed streams first, verifying audio tracks (`channels > 0`) with `ffprobe`, falling back to the next candidate stream automatically, and surfacing explicit missing-audio warnings when no candidate carries audio.
+- Fixed YouTube `/feed/playlists` title and item-count extraction (filtering out action link labels) and upgraded the macOS browser sidebar folder picker to card rows matching the collection item list.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added

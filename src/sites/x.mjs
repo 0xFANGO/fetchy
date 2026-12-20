@@ -1,9 +1,20 @@
 import {invalidUrl} from './shared.mjs';
 
+export const X_HOSTS = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'];
+export const X_ARTICLE_PATH_RE =
+	/^\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/articles?\/([1-9]\d{0,19})\/?$/;
+
+export function parseXArticle(u) {
+	if (!u || !X_HOSTS.includes(u.hostname)) return null;
+	const id = X_ARTICLE_PATH_RE.exec(u.pathname)?.[1];
+	if (!id) return null;
+	return {id, url: `https://x.com${u.pathname.replace(/\/$/, '')}`};
+}
+
 export default {
 	id: 'x',
 	label: 'X',
-	hosts: ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'],
+	hosts: X_HOSTS,
 	extractor: 'Twitter',
 	thumbnailHosts: ['pbs.twimg.com'],
 	publicThumbnail(url) {
