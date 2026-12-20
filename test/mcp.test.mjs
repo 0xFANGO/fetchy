@@ -1,0 +1,812 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {PassThrough} from 'node:stream';
+import test from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {runCollectionsCommand} from '../bin/collections.mjs';
+import {importLibrary} from '../src/library/index.mjs';
+import {
+	createMcpServer,
+	JSON_RPC_ERRORS,
+	startMcpServer,
+	TOOL_DEFINITIONS,
+} from '../src/mcp/index.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI_ENTRY = path.join(REPO_ROOT, 'bin/fetchy.mjs');
+const MCP_ENTRY = path.join(REPO_ROOT, 'bin/mcp.mjs');
+
+function makeMockStore() {
+	const items = new Map([
+		[
+			'bilibili:BV1xx411c7mD',
+			{
+				key: 'bilibili:BV1xx411c7mD',
+				platform: 'bilibili',
+				itemId: 'BV1xx411c7mD',
+				kind: 'video',
+				title: 'Shader Toy Deep Dive',
+				author: 'GraphicsLab',
+				summary: 'Raymarching fundamentals in WebGL',
+				coverUrl: 'https://example.com/cover1.jpg',
+				coverPath: null,
+				sourceUrl: 'https://www.bilibili.com/video/BV1xx411c7mD',
+				collectedAt: '2026-04-01T10:00:00.000Z',
+				firstSeenAt: '2026-04-01T10:00:00.000Z',
+				updatedAt: '2026-04-02T10:00:00.000Z',
+				userNotes: 'Rewatch chapter 2',
+				userTags: ['graphics', 'shader'],
+				folders: [{key: 'bilibili:1001', name: 'Graphics'}],
+				archived: true,
+				archivedFilepath: '/tmp/library/works/bilibili-BV1xx411c7mD/index.html',
+				archivedPrimaryFile: '/tmp/library/media/abc.mp4',
+				archivedSavedDir: null,
+				archivedFiles: ['/tmp/library/media/abc.mp4'],
+				isTextOnly: false,
+				archivedBody: 'Full offline transcript and notes on SDF raymarching.',
+				archivedTitle: 'Shader Toy Deep Dive',
+				archivedAuthor: 'GraphicsLab',
+				archivedAttachments: [{kind: 'video', path: 'media/abc.mp4'}],
+				rawMeta: {bvid: 'BV1xx411c7mD'},
+			},
+		],
+		[
+			'x:9876543210',
+			{
+				key: 'x:9876543210',
+				platform: 'x',
+				itemId: '9876543210',
+				kind: 'post',
+				title: 'SQLite WAL tuning thread',
+				author: '@dbeng',
+				summary: 'Practical SQLite performance defaults',
+				coverUrl: null,
+				coverPath: null,
+				sourceUrl: 'https://x.com/dbeng/status/9876543210',
+				collectedAt: '2026-04-05T12:00:00.000Z',
+				firstSeenAt: '2026-04-05T12:00:00.000Z',
+				updatedAt: '2026-04-05T12:00:00.000Z',
+				userNotes: '',
+				userTags: ['sqlite'],
+				folders: [{key: 'x:bookmarks', name: 'Bookmarks'}],
+				archived: false,
+				archivedFilepath: null,
+				archivedPrimaryFile: null,
+				archivedSavedDir: null,
+				archivedFiles: [],
+				isTextOnly: true,
+				archivedBody: '',
+				archivedTitle: null,
+				archivedAuthor: null,
+				archivedAttachments: [],
+				rawMeta: {},
+			},
+		],
+	]);
+
+	const calls = {
+		listCollectionFolders: [],
+		queryCollectionItems: [],
+		getCollectionItem: [],
+		updateCollectionItemNotes: [],
+		getSyncStatus: [],
+		syncBilibiliCollections: [],
+	};
+
+	return {
+		calls,
+		async listCollectionFolders(options = {}) {
+			calls.listCollectionFolders.push(options);
+			return {
+				platforms: [
+					{
+						platform: 'bilibili',
+						label: 'B站',
+						status: 'ok',
+						reason: null,
+						message: null,
+						lastSyncAt: '2026-04-05T12:00:00.000Z',
+						lastSuccessAt: '2026-04-05T12:00:00.000Z',
+						cooldownUntil: null,
+						inCooldown: false,
+						circuitBroken: false,
+						totalItems: 1,
+						folders: [
+							{
+								key: 'bilibili:1001',
+								platform: 'bilibili',
+								folderId: '1001',
+								name: 'Graphics',
+								url: 'https://space.bilibili.com/1/favlist?fid=1001',
+								total: 1,
+								itemCount: 1,
+								anchorId: 'BV1xx411c7mD',
+								backfillCursor: null,
+								backfillComplete: true,
+								lastSyncedAt: '2026-04-05T12:00:00.000Z',
+							},
+						],
+					},
+					{
+						platform: 'x',
+						label: 'X',
+						status: 'ok',
+						reason: null,
+						message: null,
+						lastSyncAt: '2026-04-05T12:05:00.000Z',
+						lastSuccessAt: '2026-04-05T12:05:00.000Z',
+						cooldownUntil: null,
+						inCooldown: false,
+						circuitBroken: false,
+						totalItems: 1,
+						folders: [
+							{
+								key: 'x:bookmarks',
+								platform: 'x',
+								folderId: 'bookmarks',
+								name: 'Bookmarks',
+								url: 'https://x.com/i/bookmarks',
+								total: 1,
+								itemCount: 1,
+								anchorId: '9876543210',
+								backfillCursor: null,
+								backfillComplete: true,
+								lastSyncedAt: '2026-04-05T12:05:00.000Z',
+							},
+						],
+					},
+				],
+				totalItems: 2,
+				recentCount: 1,
+			};
+		},
+
+		async queryCollectionItems(filters = {}, options = {}) {
+			calls.queryCollectionItems.push({filters, options});
+			const q = String(filters.query ?? '').toLowerCase();
+			let list = [...items.values()].map(
+				({archivedBody, archivedTitle, archivedAuthor, archivedAttachments, rawMeta, ...row}) =>
+					row,
+			);
+			if (filters.platform) list = list.filter((x) => x.platform === filters.platform);
+			if (filters.folder) {
+				list = list.filter((x) =>
+					x.folders.some((f) => f.name === filters.folder || f.key === filters.folder),
+				);
+			}
+			if (filters.folderKey) {
+				list = list.filter((x) => x.folders.some((f) => f.key === filters.folderKey));
+			}
+			if (filters.kind) list = list.filter((x) => x.kind === filters.kind);
+			if (filters.tag) list = list.filter((x) => x.userTags.includes(filters.tag));
+			if (filters.archivedOnly) list = list.filter((x) => x.archived);
+			if (q) {
+				list = list.filter((x) =>
+					[x.title, x.author, x.summary, x.userNotes, ...x.userTags].some((v) =>
+						String(v).toLowerCase().includes(q),
+					),
+				);
+			}
+			const offset = filters.offset ?? 0;
+			const limit = filters.limit ?? 20;
+			return {
+				total: list.length,
+				offset,
+				limit,
+				items: list.slice(offset, offset + limit),
+			};
+		},
+
+		async getCollectionItem(key, options = {}) {
+			calls.getCollectionItem.push({key, options});
+			return items.get(key) ?? null;
+		},
+
+		async updateCollectionItemNotes(key, patch, options = {}) {
+			calls.updateCollectionItemNotes.push({key, patch, options});
+			const item = items.get(key);
+			if (!item) throw Object.assign(new Error('Not found'), {code: 'not_found'});
+			if (patch.userNotes !== undefined) item.userNotes = patch.userNotes;
+			if (patch.userTags !== undefined) item.userTags = patch.userTags;
+			return item;
+		},
+
+		async getSyncStatus(options = {}) {
+			calls.getSyncStatus.push(options);
+			return {
+				platforms: [
+					{
+						platform: 'bilibili',
+						label: 'B站',
+						status: 'ok',
+						lastSuccessAt: '2026-04-05T12:00:00.000Z',
+						inCooldown: false,
+						circuitBroken: false,
+					},
+				],
+			};
+		},
+
+		async syncBilibiliCollections(options = {}) {
+			calls.syncBilibiliCollections.push(options);
+			return {
+				platform: 'bilibili',
+				status: 'ok',
+				force: Boolean(options.force),
+				syncedItems: 1,
+			};
+		},
+	};
+}
+
+function runSubprocess(script, args, {env = process.env, stdinLines = null} = {}) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, [script, ...args], {
+			cwd: REPO_ROOT,
+			env: {NODE_NO_WARNINGS: '1', ...env},
+			stdio: [stdinLines === null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+		});
+		const stdout = [];
+		const stderr = [];
+		const timer = setTimeout(() => {
+			child.kill('SIGKILL');
+			reject(new Error('Subprocess timed out'));
+		}, 15_000);
+		child.stdout.on('data', (chunk) => stdout.push(chunk));
+		child.stderr.on('data', (chunk) => stderr.push(chunk));
+		child.on('error', (err) => {
+			clearTimeout(timer);
+			reject(err);
+		});
+		child.on('close', (code) => {
+			clearTimeout(timer);
+			resolve({
+				code,
+				stdout: Buffer.concat(stdout).toString('utf8'),
+				stderr: Buffer.concat(stderr).toString('utf8'),
+			});
+		});
+		if (stdinLines !== null) {
+			for (const line of stdinLines) {
+				child.stdin.write(typeof line === 'string' ? line + '\n' : JSON.stringify(line) + '\n');
+			}
+			child.stdin.end();
+		}
+	});
+}
+
+test('MCP JSON-RPC 2.0 handshake, ping, notifications silence, and read-only tools/list', async () => {
+	const input = new PassThrough();
+	const output = new PassThrough();
+	const chunks = [];
+	output.on('data', (c) => chunks.push(c));
+
+	const store = makeMockStore();
+	const done = startMcpServer({store, version: '0.5.0-test', input, output});
+
+	input.write(
+		JSON.stringify({
+			jsonrpc: '2.0',
+			id: 1,
+			method: 'initialize',
+			params: {protocolVersion: '2025-03-26', capabilities: {}, clientInfo: {name: 'test'}},
+		}) + '\n',
+	);
+	input.write(JSON.stringify({jsonrpc: '2.0', method: 'notifications/initialized'}) + '\n');
+	input.write(
+		JSON.stringify({jsonrpc: '2.0', method: 'notifications/cancelled', params: {requestId: 99}}) +
+			'\n',
+	);
+	input.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: 'ping'}) + '\n');
+	input.write(JSON.stringify({jsonrpc: '2.0', id: 3, method: 'tools/list'}) + '\n');
+	input.write(
+		JSON.stringify({
+			jsonrpc: '2.0',
+			id: 4,
+			method: 'initialize',
+			params: {protocolVersion: '2024-11-05'},
+		}) + '\n',
+	);
+	input.end();
+
+	const server = await done;
+	assert.equal(server.initialized, true);
+
+	const lines = Buffer.concat(chunks)
+		.toString('utf8')
+		.trim()
+		.split('\n')
+		.map((l) => JSON.parse(l));
+
+	// Exactly 4 responses — notifications produced zero output!
+	assert.equal(lines.length, 4);
+	assert.deepEqual(lines[0], {
+		jsonrpc: '2.0',
+		id: 1,
+		result: {
+			protocolVersion: '2025-03-26',
+			capabilities: {tools: {}},
+			serverInfo: {name: 'fetchy', version: '0.5.0-test'},
+		},
+	});
+	assert.deepEqual(lines[1], {jsonrpc: '2.0', id: 2, result: {}});
+
+	const listedTools = lines[2].result.tools;
+	assert.deepEqual(
+		listedTools.map((t) => t.name),
+		['list_collections', 'search_collections', 'get_collection_item', 'search_library'],
+	);
+	for (const tool of listedTools) {
+		assert.equal(tool.inputSchema.type, 'object');
+		assert.deepEqual(tool.annotations, {
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: false,
+		});
+	}
+	assert.equal(lines[3].result.protocolVersion, '2024-11-05');
+});
+
+test('MCP tools/call executes all 4 read-only tools including real SQLite search_library', async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-mcp-lib-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+
+	// Seed a real SQLite library work for search_library
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'x',
+					id: '555001',
+					sourceUrl: 'https://x.com/example/status/555001',
+					title: 'Zero Dependency MCP Guide',
+					author: 'Jane Doe',
+					body: 'Implementing JSON-RPC 2.0 over stdio using node:readline without external packages.',
+					bodyComplete: true,
+					topics: ['mcp', 'nodejs'],
+					folders: [{platform: 'x', id: 'f1', name: 'Engineering'}],
+					attachments: [],
+				},
+			],
+		},
+		{root: dir},
+	);
+
+	const store = makeMockStore();
+	const server = createMcpServer({root: dir, store});
+
+	// 1. list_collections (all + filtered)
+	const listAll = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 10,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {}},
+	});
+	assert.equal(listAll.result.structuredContent.totalItems, 2);
+	assert.equal(listAll.result.structuredContent.platforms.length, 2);
+	assert.deepEqual(JSON.parse(listAll.result.content[0].text), listAll.result.structuredContent);
+
+	const listFiltered = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 11,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {platform: 'bilibili'}},
+	});
+	assert.equal(listFiltered.result.structuredContent.platforms.length, 1);
+	assert.equal(listFiltered.result.structuredContent.platforms[0].platform, 'bilibili');
+	assert.equal(listFiltered.result.structuredContent.totalItems, 1);
+
+	// 2. search_collections (structured JSON + concise human-readable summary)
+	const searchRes = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 12,
+		method: 'tools/call',
+		params: {
+			name: 'search_collections',
+			arguments: {
+				query: 'shader',
+				platform: 'bilibili',
+				folder: 'Graphics',
+				folderKey: 'bilibili:1001',
+				kind: 'video',
+				scope: 'all',
+				tag: 'graphics',
+				archivedOnly: true,
+				limit: 10,
+				offset: 0,
+			},
+		},
+	});
+	const searchData = searchRes.result.structuredContent;
+	assert.equal(searchData.total, 1);
+	assert.equal(searchData.items[0].key, 'bilibili:BV1xx411c7mD');
+	assert.match(searchData.summary, /Showing 1 of 1/);
+	assert.match(searchData.summary, /Shader Toy Deep Dive/);
+	assert.deepEqual(JSON.parse(searchRes.result.content[0].text), searchData);
+
+	// 3. get_collection_item (found + not_found domain error)
+	const detailRes = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 13,
+		method: 'tools/call',
+		params: {name: 'get_collection_item', arguments: {key: 'bilibili:BV1xx411c7mD'}},
+	});
+	assert.equal(detailRes.result.isError, undefined);
+	assert.equal(detailRes.result.structuredContent.userNotes, 'Rewatch chapter 2');
+	assert.match(detailRes.result.structuredContent.archivedBody, /raymarching/);
+
+	const missingRes = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 14,
+		method: 'tools/call',
+		params: {name: 'get_collection_item', arguments: {key: 'bilibili:BVmissing'}},
+	});
+	assert.equal(missingRes.result.isError, true);
+	assert.equal(JSON.parse(missingRes.result.content[0].text).error.code, 'not_found');
+
+	// 4. search_library (hits real SQLite library at `dir`)
+	const libRes = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 15,
+		method: 'tools/call',
+		params: {
+			name: 'search_library',
+			arguments: {query: 'JSON-RPC', platform: 'x', folder: 'Engineering', topic: 'mcp', limit: 5},
+		},
+	});
+	const libData = libRes.result.structuredContent;
+	assert.equal(libData.total, 1);
+	assert.equal(libData.items.length, 1);
+	assert.equal(libData.items[0].key, 'x:555001');
+	assert.equal(libData.items[0].title, 'Zero Dependency MCP Guide');
+	assert.match(libData.items[0].bodyExcerpt, /node:readline/);
+	assert.ok(libData.items[0].filepath.startsWith(dir));
+});
+
+test('MCP enforces JSON-RPC error codes (-32700, -32600, -32601, -32602, -32603)', async () => {
+	const store = {
+		...makeMockStore(),
+		async listCollectionFolders() {
+			throw new TypeError('unexpected boom');
+		},
+	};
+	const server = createMcpServer({store});
+
+	// -32700 Parse error
+	const parseErr = await server.handleLine('{not valid json');
+	assert.equal(parseErr.error.code, JSON_RPC_ERRORS.PARSE_ERROR);
+	assert.equal(parseErr.id, null);
+
+	// Blank lines are ignored silently
+	assert.equal(await server.handleLine('   \t  '), null);
+
+	// -32600 Invalid Request
+	const invalidReq = await server.handleMessage({jsonrpc: '1.0', id: 1, method: 'ping'});
+	assert.equal(invalidReq.error.code, JSON_RPC_ERRORS.INVALID_REQUEST);
+
+	// -32601 Method not found
+	const notFoundMethod = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 2,
+		method: 'resources/list',
+	});
+	assert.equal(notFoundMethod.error.code, JSON_RPC_ERRORS.METHOD_NOT_FOUND);
+
+	// -32602 Unknown tool
+	const unknownTool = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 3,
+		method: 'tools/call',
+		params: {name: 'delete_everything', arguments: {}},
+	});
+	assert.equal(unknownTool.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+	assert.match(unknownTool.error.message, /Unknown tool/);
+
+	// -32602 Invalid tool arguments (missing required key, invalid type, extra property)
+	const missingKey = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 4,
+		method: 'tools/call',
+		params: {name: 'get_collection_item', arguments: {}},
+	});
+	assert.equal(missingKey.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+
+	const badLimit = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 5,
+		method: 'tools/call',
+		params: {name: 'search_collections', arguments: {limit: 999}},
+	});
+	assert.equal(badLimit.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+
+	const extraProp = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 6,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {write: true}},
+	});
+	assert.equal(extraProp.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+
+	// -32603 Internal error (never leaks raw error message)
+	const internalErr = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 7,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {}},
+	});
+	assert.equal(internalErr.error.code, JSON_RPC_ERRORS.INTERNAL_ERROR);
+	assert.doesNotMatch(internalErr.error.message, /boom/);
+});
+
+test('bin/mcp.mjs and fetchy mcp preserve strict stdout JSON-RPC purity in child process', async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-mcp-proc-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'bilibili',
+					id: 'BV1aa411c7mD',
+					sourceUrl: 'https://www.bilibili.com/video/BV1aa411c7mD',
+					title: 'Stdio Purity Check',
+					body: 'Verified over child process pipes.',
+					bodyComplete: true,
+					attachments: [],
+				},
+			],
+		},
+		{root: dir},
+	);
+
+	const messages = [
+		{jsonrpc: '2.0', id: 1, method: 'initialize', params: {protocolVersion: '2025-03-26'}},
+		{jsonrpc: '2.0', method: 'notifications/initialized'},
+		{jsonrpc: '2.0', id: 2, method: 'ping'},
+		{jsonrpc: '2.0', id: 3, method: 'tools/list'},
+		{
+			jsonrpc: '2.0',
+			id: 4,
+			method: 'tools/call',
+			params: {name: 'search_library', arguments: {query: 'Purity'}},
+		},
+	];
+
+	for (const [script, args] of [
+		[MCP_ENTRY, ['--root', dir]],
+		[CLI_ENTRY, ['mcp', '--root', dir]],
+	]) {
+		const res = await runSubprocess(script, args, {stdinLines: messages});
+		assert.equal(res.code, 0, res.stderr);
+		const rawLines = res.stdout.trim().split('\n');
+		assert.equal(rawLines.length, 4, `unexpected stdout lines: ${res.stdout}`);
+		const parsed = rawLines.map((line) => JSON.parse(line));
+		assert.equal(parsed[0].result.serverInfo.name, 'fetchy');
+		assert.deepEqual(parsed[1].result, {});
+		assert.equal(parsed[2].result.tools.length, TOOL_DEFINITIONS.length);
+		assert.equal(parsed[3].result.structuredContent.items[0].key, 'bilibili:BV1aa411c7mD');
+	}
+});
+
+test('MCP collections round-trip against real SQLite store when collections.mjs is present', async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-mcp-col-real-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+
+	const collectionsPath = path.join(REPO_ROOT, 'src/library/collections.mjs');
+	const server = createMcpServer({root: dir});
+	const res = await server.handleMessage({
+		jsonrpc: '2.0',
+		id: 1,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {}},
+	});
+
+	if (existsSync(collectionsPath)) {
+		assert.equal(res.result.isError, undefined);
+		assert.ok(Array.isArray(res.result.structuredContent.platforms));
+	} else {
+		assert.equal(res.result.isError, true);
+		assert.equal(JSON.parse(res.result.content[0].text).error.code, 'unavailable');
+	}
+});
+
+test('fetchy collections CLI subcommands and fetchy mcp/collections --help dispatch cleanly', async () => {
+	// Help checks through bin/fetchy.mjs
+	for (const sub of ['mcp', 'collections']) {
+		for (const flag of ['--help', '-h']) {
+			const res = await runSubprocess(CLI_ENTRY, [sub, flag]);
+			assert.equal(res.code, 0, `${sub} ${flag} failed: ${res.stderr}`);
+			assert.match(res.stdout, /用法:/);
+		}
+	}
+
+	const topHelp = await runSubprocess(CLI_ENTRY, ['--help']);
+	assert.equal(topHelp.code, 0);
+	assert.match(topHelp.stdout, /fetchy collections/);
+	assert.match(topHelp.stdout, /fetchy mcp/);
+
+	// Functional subcommands with injected store
+	const store = makeMockStore();
+	const capture = async (args) => {
+		const lines = [];
+		const result = await runCollectionsCommand(args, {
+			store,
+			write: (line) => lines.push(line),
+		});
+		return {result, text: lines.join('\n')};
+	};
+
+	const listOut = await capture(['list', '--platform', 'bilibili', '--json']);
+	assert.equal(JSON.parse(listOut.text).platforms.length, 1);
+	assert.equal(JSON.parse(listOut.text).platforms[0].platform, 'bilibili');
+
+	const searchOut = await capture([
+		'search',
+		'shader',
+		'--platform',
+		'bilibili',
+		'--folder',
+		'Graphics',
+		'--kind',
+		'video',
+		'--tag',
+		'shader',
+		'--recent',
+		'--archived',
+		'--limit',
+		'5',
+		'--json',
+	]);
+	assert.equal(JSON.parse(searchOut.text).total, 1);
+	assert.equal(store.calls.queryCollectionItems.at(-1).filters.scope, 'recent');
+	assert.equal(store.calls.queryCollectionItems.at(-1).filters.archivedOnly, true);
+	assert.equal(store.calls.queryCollectionItems.at(-1).filters.limit, 5);
+
+	const showOut = await capture(['show', 'bilibili:BV1xx411c7mD', '--json']);
+	assert.equal(JSON.parse(showOut.text).key, 'bilibili:BV1xx411c7mD');
+
+	await assert.rejects(() => capture(['show', 'bilibili:missing', '--json']), {code: 'not_found'});
+
+	const notesOut = await capture([
+		'notes',
+		'bilibili:BV1xx411c7mD',
+		'--note',
+		'Updated note',
+		'--tags',
+		'webgl, shader, webgl',
+		'--json',
+	]);
+	const updated = JSON.parse(notesOut.text);
+	assert.equal(updated.userNotes, 'Updated note');
+	assert.deepEqual(updated.userTags, ['webgl', 'shader']);
+
+	await assert.rejects(() => capture(['notes', 'bilibili:BV1xx411c7mD']), {
+		code: 'invalid_arguments',
+	});
+
+	const statusOut = await capture(['status', '--json']);
+	assert.equal(JSON.parse(statusOut.text).platforms[0].status, 'ok');
+
+	const syncOut = await capture(['sync', 'bilibili', '--force', '--json']);
+	assert.equal(JSON.parse(syncOut.text).force, true);
+	assert.equal(JSON.parse(syncOut.text).syncedItems, 1);
+
+	await assert.rejects(() => capture(['sync', 'unknownsite']), {code: 'unsupported_platform'});
+});
+
+test('Agent Skill, Claude plugin manifests, package.json files, and zero-dependency invariants', async () => {
+	const pkg = JSON.parse(await readFile(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+
+	// Zero runtime dependencies & package files include skills and .claude-plugin
+	assert.deepEqual(Object.keys(pkg.dependencies ?? {}), []);
+	assert.ok(pkg.files.includes('skills'));
+	assert.ok(pkg.files.includes('.claude-plugin'));
+
+	// Root .mcp.json MUST NOT exist (inline mcpServers in plugin.json only)
+	assert.equal(existsSync(path.join(REPO_ROOT, '.mcp.json')), false);
+
+	// .claude-plugin/plugin.json
+	const plugin = JSON.parse(
+		await readFile(path.join(REPO_ROOT, '.claude-plugin/plugin.json'), 'utf8'),
+	);
+	assert.equal(plugin.name, 'fetchy');
+	assert.equal(plugin.version, pkg.version);
+	assert.equal(plugin.license, 'AGPL-3.0-only');
+	assert.equal(plugin.skills, './skills/fetchy');
+	assert.deepEqual(plugin.mcpServers, {
+		fetchy: {
+			command: 'fetchy',
+			args: ['mcp'],
+		},
+	});
+
+	// .claude-plugin/marketplace.json
+	const marketplace = JSON.parse(
+		await readFile(path.join(REPO_ROOT, '.claude-plugin/marketplace.json'), 'utf8'),
+	);
+	assert.equal(marketplace.name, 'fetchy');
+	assert.ok(marketplace.owner?.name);
+	assert.ok(Array.isArray(marketplace.plugins) && marketplace.plugins.length >= 1);
+	const entry = marketplace.plugins.find((p) => p.name === 'fetchy');
+	assert.ok(entry);
+	assert.equal(entry.source, './');
+	assert.equal(entry.version, pkg.version);
+
+	// skills/fetchy/SKILL.md YAML frontmatter + references/cli-reference.md
+	const skillMd = await readFile(path.join(REPO_ROOT, 'skills/fetchy/SKILL.md'), 'utf8');
+	const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(skillMd);
+	assert.ok(fmMatch, 'SKILL.md must start with YAML frontmatter');
+	const fm = fmMatch[1];
+	assert.match(fm, /^name:\s*fetchy\s*$/m);
+	assert.match(fm, /^description:\s*.{20,}$/m);
+	assert.match(skillMd, /fetchy mcp/);
+	assert.match(skillMd, /fetchy collections/);
+	assert.match(skillMd, /references\/cli-reference\.md/);
+
+	const refMd = await readFile(
+		path.join(REPO_ROOT, 'skills/fetchy/references/cli-reference.md'),
+		'utf8',
+	);
+	assert.ok(refMd.trim().length > 500);
+	for (const cmd of [
+		'fetchy get',
+		'fetchy info',
+		'fetchy batch',
+		'fetchy auth',
+		'fetchy accounts',
+		'fetchy collections',
+		'fetchy library',
+		'fetchy mcp',
+		'fetchy doctor',
+	]) {
+		assert.ok(refMd.includes(cmd), `cli-reference.md must document ${cmd}`);
+	}
+	assert.match(refMd, /EngineError/);
+
+	// Open-source hygiene: no personal filesystem paths or private internal prefixes in public dirs
+	async function collectFiles(dir) {
+		const out = [];
+		for (const item of await readdir(dir, {withFileTypes: true})) {
+			const full = path.join(dir, item.name);
+			if (item.isDirectory()) out.push(...(await collectFiles(full)));
+			else out.push(full);
+		}
+		return out;
+	}
+	const publicFiles = [
+		...(await collectFiles(path.join(REPO_ROOT, 'skills'))),
+		...(await collectFiles(path.join(REPO_ROOT, '.claude-plugin'))),
+		...(await collectFiles(path.join(REPO_ROOT, 'src/mcp'))),
+	];
+	for (const file of publicFiles) {
+		const content = await readFile(file, 'utf8');
+		assert.doesNotMatch(
+			content,
+			/\/Users\/|\/home\/|file:\/\/|router\/feat\/|router\/fix\//i,
+			`Unexpected local or private path in ${path.relative(REPO_ROOT, file)}`,
+		);
+		const urls = content.match(/https?:\/\/[^\s)"'`>]+/g) ?? [];
+		for (const url of urls) {
+			const host = new URL(url.replace(/[.,;:]+$/, '')).hostname.toLowerCase();
+			assert.ok(
+				[
+					'github.com',
+					'0xfango.github.io',
+					'www.bilibili.com',
+					'space.bilibili.com',
+					'x.com',
+					'www.youtube.com',
+					'example.com',
+				].includes(host) || host.endsWith('.bilibili.com'),
+				`Unexpected external host "${host}" in ${path.relative(REPO_ROOT, file)}`,
+			);
+		}
+	}
+});
