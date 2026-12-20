@@ -611,22 +611,190 @@ export function captureArchivePage(allowLoopback = false) {
 				document,
 			);
 		}
-		if (url.pathname === '/feed/playlists') {
-			const dirs = all(document, 'main a[href*="playlist?"],ytd-browse a[href*="playlist?"]')
-				.map((a) => {
-					const u = clean(a.href),
-						id = u?.origin === url.origin && u.searchParams.get('list');
-					return id
-						? {
-								platform: 'youtube',
-								id,
-								name: a.title || txt(a) || id,
-								url: url.origin + '/playlist?list=' + encodeURIComponent(id),
+		if (url.pathname === '/feed/playlists' || url.pathname === '/feed/playlists/') {
+			const cleanText = (s) =>
+				String(s || '')
+					.replace(/\s+/g, ' ')
+					.trim();
+			const isYtPlaylistAction = (s) => {
+				const t = cleanText(s);
+				if (!t) return true;
+				if (
+					/^(?:view\s+full\s+playlist|view\s+playlist|full\s+playlist|play\s+all|watch\s+all|查看完整播放列表|查看完整播放清單|查看完整列表|完整播放列表|全部播放|播放全部|再生リストの全体を見る|すべて再生|전체\s*재생목록\s*보기|모두\s*재생)$/i.test(
+						t,
+					)
+				)
+					return true;
+				return /^[\d,.\s]+\s*(?:videos?\b|个视频|部影片|本の動画|개(?:\s*동영상)?)$/i.test(t);
+			};
+			const parseYtVideoCount = (text, allowBareNumber = false) => {
+				const t = cleanText(text);
+				if (!t) return null;
+				const labeled =
+					t.match(/([\d,]+)\s*(?:videos?\b|个视频|部影片|本の動画|개(?:\s*동영상)?)/i) ||
+					t.match(/(?:동영상|视频|videos?)\s*([\d,]+)/i);
+				if (labeled) {
+					const n = Number(labeled[1].replaceAll(',', ''));
+					return Number.isSafeInteger(n) && n >= 0 ? n : null;
+				}
+				if (allowBareNumber && /^\d[\d,]*$/.test(t)) {
+					const n = Number(t.replaceAll(',', ''));
+					return Number.isSafeInteger(n) && n >= 0 ? n : null;
+				}
+				return null;
+			};
+			const cardSelector =
+				'yt-lockup-view-model,ytd-grid-playlist-renderer,ytd-playlist-renderer,ytd-compact-playlist-renderer';
+			const titleSelectors = [
+				'a.yt-lockup-metadata-view-model-wiz__title',
+				'a.yt-lockup-metadata-view-model__title',
+				'.yt-lockup-metadata-view-model-wiz__title',
+				'.yt-lockup-metadata-view-model__title',
+				'h3 a#video-title',
+				'a#video-title',
+				'span#video-title',
+				'#video-title',
+				'[id="video-title"]',
+				'h3 a',
+				'h3 span.yt-core-attributed-string',
+				'h3',
+				'yt-lockup-metadata-view-model span.yt-core-attributed-string[role="text"]',
+			];
+			const badgeSelectors = [
+				'yt-thumbnail-overlay-badge-view-model',
+				'yt-thumbnail-badge-view-model',
+				'badge-shape',
+				'.badge-shape-wiz__text',
+				'.yt-badge-shape__text',
+				'ytd-thumbnail-overlay-side-panel-renderer yt-formatted-string',
+				'ytd-thumbnail-overlay-side-panel-renderer',
+				'ytd-thumbnail-overlay-bottom-panel-renderer yt-formatted-string',
+				'ytd-thumbnail-overlay-bottom-panel-renderer',
+				'#overlays yt-formatted-string',
+			];
+			const metaSelectors = [
+				'yt-content-metadata-view-model',
+				'.yt-lockup-metadata-view-model-wiz__metadata',
+				'.yt-lockup-metadata-view-model__metadata',
+				'#metadata-line',
+			];
+			const ytPlaylistTitle = (card, anchor) => {
+				if (card) {
+					for (const sel of titleSelectors) {
+						for (const el of all(card, sel)) {
+							for (const candidate of [
+								cleanText(el.getAttribute?.('title') || el.title),
+								cleanText(txt(el)),
+							]) {
+								if (candidate && !isYtPlaylistAction(candidate))
+									return {name: candidate, priority: 2};
 							}
-						: null;
-				})
-				.filter(Boolean);
-			return {type: 'folders', folders: dedup(dirs), complete: false};
+						}
+					}
+				}
+				if (anchor) {
+					const isThumb = Boolean(query(anchor, 'img') || anchor.id === 'thumbnail');
+					for (const candidate of [
+						cleanText(anchor.getAttribute?.('title') || anchor.title),
+						isThumb ? '' : cleanText(txt(anchor)),
+					]) {
+						if (candidate && !isYtPlaylistAction(candidate) && !/^\d[\d,]*$/.test(candidate))
+							return {name: candidate, priority: 1};
+					}
+				}
+				return {name: '', priority: 0};
+			};
+			const ytPlaylistCount = (card) => {
+				if (!card) return null;
+				for (const sel of badgeSelectors) {
+					for (const el of all(card, sel)) {
+						const count = parseYtVideoCount(txt(el), true);
+						if (count !== null) return count;
+					}
+				}
+				for (const sel of metaSelectors) {
+					for (const el of all(card, sel)) {
+						const count = parseYtVideoCount(txt(el), false);
+						if (count !== null) return count;
+					}
+				}
+				for (const el of all(card, 'span,div,p')) {
+					if (el.closest?.('h3,#video-title,[id="video-title"]')) continue;
+					const text = cleanText(txt(el));
+					if (!text || text.length > 40) continue;
+					const count = parseYtVideoCount(text, false);
+					if (count !== null) return count;
+				}
+				return null;
+			};
+			const ytPlaylistCover = (card) => {
+				if (!card) return '';
+				for (const img of all(card, 'img')) {
+					const raw =
+						img.currentSrc ||
+						img.getAttribute?.('src') ||
+						img.src ||
+						img.getAttribute?.('data-src') ||
+						'';
+					const safe = imgUrl(raw, [
+						'ytimg.com',
+						'ggpht.com',
+						'googleusercontent.com',
+						'youtube.com',
+					]);
+					if (safe) return safe;
+				}
+				return '';
+			};
+			const isVisibleNode = (el) =>
+				!el?.closest?.('[hidden],ytd-guide-renderer,tp-yt-app-drawer,#guide');
+			const byId = new Map();
+			const recordPlaylist = (anchor, card) => {
+				if (!anchor || !isVisibleNode(anchor)) return;
+				const u = clean(anchor.getAttribute?.('href') || anchor.href);
+				const id = u?.origin === url.origin ? u.searchParams.get('list') : null;
+				if (!id || !/^[\w-]{2,128}$/.test(id)) return;
+				const scope = card && isVisibleNode(card) ? card : null;
+				const {name, priority} = ytPlaylistTitle(scope, anchor);
+				const total = ytPlaylistCount(scope);
+				const cover = ytPlaylistCover(scope);
+				const prev = byId.get(id);
+				if (!prev) {
+					byId.set(id, {
+						platform: 'youtube',
+						id,
+						name,
+						priority,
+						url: url.origin + '/playlist?list=' + encodeURIComponent(id),
+						total,
+						cover,
+					});
+				} else {
+					if (name && (priority > prev.priority || (!prev.name && priority === prev.priority))) {
+						prev.name = name;
+						prev.priority = priority;
+					}
+					if (prev.total === null && total !== null) prev.total = total;
+					if (!prev.cover && cover) prev.cover = cover;
+				}
+			};
+			const roots = all(document, 'main,ytd-browse,ytm-browse').filter(isVisibleNode);
+			for (const root of roots) {
+				for (const card of all(root, cardSelector)) {
+					if (!isVisibleNode(card)) continue;
+					for (const a of all(card, 'a[href*="list="]')) recordPlaylist(a, card);
+				}
+				for (const a of all(root, 'a[href*="playlist?"]')) {
+					recordPlaylist(a, a.closest?.(cardSelector) || null);
+				}
+			}
+			const dirs = [...byId.values()].map(({priority: _priority, total, cover, ...entry}) => ({
+				...entry,
+				name: entry.name || entry.id,
+				...(total !== null ? {total} : {}),
+				...(cover ? {cover} : {}),
+			}));
+			return {type: 'folders', folders: dirs, complete: false};
 		}
 		const ytId =
 			url.pathname === '/watch'
