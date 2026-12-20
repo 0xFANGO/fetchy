@@ -1,6 +1,37 @@
 import {openWeb, readBounded} from '../public-http.mjs';
 import {problem} from './storage.mjs';
 import {matchingTarget} from '../urls.mjs';
+import {X_ARTICLE_PATH_RE, X_HOSTS} from '../sites/x.mjs';
+
+const X_STATUS_PATH_RE = /^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/([1-9]\d{0,19})\/?$/;
+
+export function matchXTarget(rawUrl, expectedId = null, localOrigin = null) {
+	if (typeof rawUrl !== 'string' || !rawUrl) return null;
+	let u;
+	try {
+		u = new URL(rawUrl);
+	} catch {
+		return null;
+	}
+	const isLocal = Boolean(localOrigin && rawUrl.startsWith(localOrigin + '/'));
+	if (!isLocal) {
+		if (u.protocol !== 'https:' || u.port || u.username || u.password) return null;
+		if (!X_HOSTS.includes(u.hostname)) return null;
+	} else if (u.username || u.password) {
+		return null;
+	}
+	const statusMatch = X_STATUS_PATH_RE.exec(u.pathname);
+	const articleMatch = !statusMatch ? X_ARTICLE_PATH_RE.exec(u.pathname) : null;
+	const id = statusMatch?.[1] || articleMatch?.[1] || null;
+	if (!id) return null;
+	if (expectedId !== null && expectedId !== undefined && id !== String(expectedId)) return null;
+	return {
+		kind: statusMatch ? 'status' : 'article',
+		id,
+		url: isLocal ? u.href : `https://x.com${u.pathname.replace(/\/$/, '')}`,
+		origin: u.origin,
+	};
+}
 
 // Post pages are read as HTML, either by the extension with a same-site request
 // from the user's tab or by the native worker with the desktop sign-in. Parsing
@@ -261,17 +292,6 @@ function xhsStreamAudioScore(item, family) {
 		}
 	}
 
-	const codecList = [item.codecs, item.codec, item.mimeType].find(
-		(v) => typeof v === 'string' && v,
-	);
-	if (codecList) {
-		if (/\b(?:mp4a(?:\.[\da-f.]+)?|aac|opus|mp3|vorbis|flac|ac-?3|ec-?3)\b/i.test(codecList)) {
-			hasExplicitYes = true;
-		} else if (/\b(?:avc1|hvc1|hev1|av01|vp0?9)\b/i.test(codecList) && !codecList.includes(',')) {
-			hasExplicitNo = true;
-		}
-	}
-
 	const streamType = typeof item.streamType === 'string' ? item.streamType : '';
 	const format = typeof item.format === 'string' ? item.format : '';
 	const streamDesc = typeof item.streamDesc === 'string' ? item.streamDesc : '';
@@ -287,6 +307,22 @@ function xhsStreamAudioScore(item, family) {
 	} else if (streamType && /(?:mux|audio[_-]?video|^av$)/i.test(streamType.trim())) {
 		hasExplicitYes = true;
 	}
+
+	const codecList = [item.codecs, item.codec, item.mimeType].find(
+		(v) => typeof v === 'string' && v,
+	);
+	if (codecList) {
+		if (/\b(?:mp4a(?:\.[\da-f.]+)?|aac|opus|mp3|vorbis|flac|ac-?3|ec-?3)\b/i.test(codecList)) {
+			hasExplicitYes = true;
+		} else if (
+			!hasExplicitYes &&
+			/\b(?:avc1|hvc1|hev1|av01|vp0?9)\b/i.test(codecList) &&
+			!codecList.includes(',')
+		) {
+			hasExplicitNo = true;
+		}
+	}
+
 	if (
 		!hasExplicitYes &&
 		((format && /^dash$/i.test(format.trim())) || (streamType && /^dash$/i.test(streamType.trim())))
@@ -388,7 +424,10 @@ function xiaohongshu(id, html, sourceUrl, media) {
 				img.urlDefault || img.url || img.infoList?.find((x) => x.imageScene === 'WB_DFT')?.url;
 			attachments.push(media('image', original, 'xiaohongshu'));
 			if (img.livePhoto || img.livePhotoUrl)
-				attachments.push(media('video', img.livePhotoUrl || img.videoUrl, 'xiaohongshu'));
+				attachments.push({
+					...media('video', img.livePhotoUrl || img.videoUrl, 'xiaohongshu'),
+					expectAudio: false,
+				});
 		}
 	}
 	return entry('xiaohongshu', id, sourceUrl, {
@@ -476,31 +515,74 @@ function openGraph(platform, id, html, sourceUrl, media) {
 	});
 }
 
-function extractElementByTestId(html, testId) {
+function extractAllElementsByTestId(html, testId) {
+	const results = [];
 	const openRe = new RegExp(
 		`<([a-z][a-z0-9]*)\\b[^>]*\\bdata-testid=["']${testId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'][^>]*>`,
-		'i',
+		'gi',
 	);
-	const m = openRe.exec(html);
-	if (!m) return null;
-	const tag = m[1];
-	const start = m.index;
-	const innerStart = start + m[0].length;
-	const tokenRe = new RegExp(`<(\\/)?${tag}\\b[^>]*>`, 'gi');
-	tokenRe.lastIndex = innerStart;
-	let depth = 1;
-	let token;
-	while ((token = tokenRe.exec(html))) {
-		if (token[1]) depth--;
-		else if (!token[0].endsWith('/>')) depth++;
-		if (depth === 0) {
-			return {
-				outer: html.slice(start, token.index + token[0].length),
-				inner: html.slice(innerStart, token.index),
-			};
+	let m;
+	while ((m = openRe.exec(html))) {
+		const tag = m[1];
+		const start = m.index;
+		const innerStart = start + m[0].length;
+		const tokenRe = new RegExp(`<(\\/)?${tag}\\b[^>]*>`, 'gi');
+		tokenRe.lastIndex = innerStart;
+		let depth = 1;
+		let token;
+		let matched = null;
+		while ((token = tokenRe.exec(html))) {
+			if (token[1]) depth--;
+			else if (!token[0].endsWith('/>')) depth++;
+			if (depth === 0) {
+				matched = {
+					outer: html.slice(start, token.index + token[0].length),
+					inner: html.slice(innerStart, token.index),
+					end: token.index + token[0].length,
+				};
+				break;
+			}
+		}
+		if (matched) {
+			results.push({outer: matched.outer, inner: matched.inner});
+			openRe.lastIndex = matched.end;
 		}
 	}
-	return null;
+	return results;
+}
+
+function extractElementByTestId(html, testId) {
+	return extractAllElementsByTestId(html, testId)[0] ?? null;
+}
+
+function stripElementsByTestId(html, testId) {
+	let cleaned = String(html || '');
+	for (const block of extractAllElementsByTestId(cleaned, testId)) {
+		cleaned = cleaned.replace(block.outer, '');
+	}
+	return cleaned;
+}
+
+function canonicalLinkHref(html) {
+	for (const m of String(html || '').matchAll(/<link\b[^>]*>/gi)) {
+		const tag = m[0];
+		const rel = /\brel=["']([^"']+)["']/i.exec(tag)?.[1];
+		if (rel?.toLowerCase().split(/\s+/).includes('canonical')) {
+			const href = /\bhref=["']([^"']+)["']/i.exec(tag)?.[1];
+			if (href) return decode(href);
+		}
+	}
+	return '';
+}
+
+function extractXIdsFromLinks(fragment) {
+	const ids = new Set();
+	for (const m of String(fragment || '').matchAll(
+		/\bhref=["']([^"']*\/(?:status|articles?)\/([1-9]\d{0,19})(?:[/?#][^"']*)?)["']/gi,
+	)) {
+		ids.add(m[2]);
+	}
+	return ids;
 }
 
 function stripTags(fragment) {
@@ -535,8 +617,7 @@ function xHtmlToMarkdown(fragment, media) {
 	);
 	const titleBlock = extractElementByTestId(cleaned, 'twitter-article-title');
 	if (titleBlock) cleaned = cleaned.replace(titleBlock.outer, '');
-	const quoteBlock = extractElementByTestId(cleaned, 'quoteTweet');
-	if (quoteBlock) cleaned = cleaned.replace(quoteBlock.outer, '');
+	cleaned = stripElementsByTestId(cleaned, 'quoteTweet');
 	const attachments = collectHtmlImages(cleaned, 'x', media);
 	const text = cleaned
 		.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_, attrs, inner) => {
@@ -643,15 +724,54 @@ function xJsonLd(id, html, sourceUrl, media) {
 }
 
 function x(id, html, sourceUrl, media) {
-	const readView = extractElementByTestId(html, 'twitterArticleReadView');
+	for (const candidateUrl of [canonicalLinkHref(html), metaContent(html, 'og:url')]) {
+		if (!candidateUrl) continue;
+		const parsedRef = matchXTarget(candidateUrl, null);
+		if (parsedRef && parsedRef.id !== id) {
+			throw problem('identity_mismatch', 'The page canonical URL belongs to a different X post.');
+		}
+	}
+	const tweetBlocks = extractAllElementsByTestId(html, 'tweet');
+	let matchedTweet = null;
+	if (tweetBlocks.length) {
+		let sawForeignId = false;
+		for (const block of tweetBlocks) {
+			const ownHtml = stripElementsByTestId(block.inner, 'quoteTweet');
+			const ids = extractXIdsFromLinks(ownHtml);
+			if (ids.has(id)) {
+				matchedTweet = block;
+				break;
+			}
+			if (ids.size > 0) sawForeignId = true;
+		}
+		if (!matchedTweet && sawForeignId) {
+			const standaloneReadView = extractElementByTestId(html, 'twitterArticleReadView');
+			const insideForeignTweet =
+				standaloneReadView && tweetBlocks.some((b) => b.outer.includes(standaloneReadView.outer));
+			if (!standaloneReadView || insideForeignTweet) {
+				throw problem('identity_mismatch', 'The fetched page only contains a different X post.');
+			}
+		}
+	}
+	const articleScope = matchedTweet
+		? stripElementsByTestId(matchedTweet.inner, 'quoteTweet')
+		: html;
+	const readView = extractElementByTestId(articleScope, 'twitterArticleReadView');
 	const richView =
-		extractElementByTestId(readView?.inner || html, 'twitterArticleRichTextView') ||
-		extractElementByTestId(readView?.inner || html, 'longformRichTextComponent');
+		extractElementByTestId(readView?.inner || articleScope, 'twitterArticleRichTextView') ||
+		extractElementByTestId(readView?.inner || articleScope, 'longformRichTextComponent');
 	if (readView || richView) {
-		const titleEl = extractElementByTestId(readView?.inner || html, 'twitter-article-title');
-		const authorEl = extractElementByTestId(html, 'User-Name');
+		const cleanReadHtml = stripElementsByTestId(
+			readView?.inner || richView?.inner || '',
+			'quoteTweet',
+		);
+		const titleEl = extractElementByTestId(
+			readView?.inner || articleScope,
+			'twitter-article-title',
+		);
+		const authorEl = extractElementByTestId(matchedTweet?.inner || html, 'User-Name');
 		const {body} = xHtmlToMarkdown(richView?.inner || readView?.inner || '', media);
-		const attachments = collectHtmlImages(readView?.inner || richView?.inner || '', 'x', media);
+		const attachments = collectHtmlImages(cleanReadHtml, 'x', media);
 		const title =
 			stripTags(titleEl?.inner) ||
 			metaContent(html, 'og:title') ||
@@ -664,7 +784,7 @@ function x(id, html, sourceUrl, media) {
 			.replace(/\s*·.*$/, '')
 			.trim();
 		const truncated = /data-testid=["'](?:tweet-text-show-more-link|paywall)["']/i.test(
-			readView?.inner || richView?.inner || '',
+			cleanReadHtml,
 		);
 		if (body || attachments.length) {
 			return entry('x', id, sourceUrl, {
@@ -680,7 +800,14 @@ function x(id, html, sourceUrl, media) {
 	}
 	const ld = xJsonLd(id, html, sourceUrl, media);
 	if (ld) return ld;
-	const tweetText = extractElementByTestId(html, 'tweetText');
+	const tweetScope = stripElementsByTestId(matchedTweet ? matchedTweet.inner : html, 'quoteTweet');
+	if (!matchedTweet) {
+		const pageIds = extractXIdsFromLinks(tweetScope);
+		if (pageIds.size > 0 && !pageIds.has(id)) {
+			throw problem('identity_mismatch', 'The fetched page only contains a different X post.');
+		}
+	}
+	const tweetText = extractElementByTestId(tweetScope, 'tweetText');
 	if (tweetText) {
 		const body = decode(
 			tweetText.inner
@@ -690,16 +817,16 @@ function x(id, html, sourceUrl, media) {
 		)
 			.replace(/\n{3,}/g, '\n\n')
 			.trim();
-		const authorEl = extractElementByTestId(html, 'User-Name');
+		const authorEl = extractElementByTestId(tweetScope, 'User-Name');
 		const author = stripTags(authorEl?.inner)
 			.replace(/\s*·.*$/, '')
 			.trim();
-		const truncated = /data-testid=["']tweet-text-show-more-link["']/i.test(html);
-		const attachments = collectHtmlImages(
-			extractElementByTestId(html, 'tweetPhoto')?.inner || '',
-			'x',
-			media,
-		);
+		const truncated = /data-testid=["']tweet-text-show-more-link["']/i.test(tweetScope);
+		const seenImages = new Set();
+		const attachments = [];
+		for (const photoBlock of extractAllElementsByTestId(tweetScope, 'tweetPhoto')) {
+			attachments.push(...collectHtmlImages(photoBlock.inner, 'x', media, seenImages));
+		}
 		if (body || attachments.length) {
 			return entry('x', id, sourceUrl, {
 				title: body.replace(/\s+/g, ' ').slice(0, 120) || metaContent(html, 'og:title') || id,
@@ -727,6 +854,17 @@ export function parsePostPage({platform, id, sourceUrl}, html, pageUrl, {localOr
 		const served = matchingTarget(pageUrl, {platform, id});
 		if (!served) throw postPageError(pageUrl);
 		sourceUrl = new URL('/explore/' + id, served.url).href;
+	} else if (platform === 'x') {
+		const isLocal = Boolean(localOrigin && pageUrl?.startsWith(localOrigin + '/'));
+		const served = matchXTarget(pageUrl, id, localOrigin);
+		if (!served) {
+			const otherX = matchXTarget(pageUrl, null, localOrigin);
+			if (otherX && otherX.id !== id) {
+				throw problem('identity_mismatch', 'The fetched page belongs to a different X post.');
+			}
+			throw postPageError(pageUrl);
+		}
+		if (!isLocal) sourceUrl = served.url;
 	}
 	const reader = {xiaohongshu, zhihu, x}[platform];
 	const media = mediaFor(localOrigin);
@@ -766,6 +904,40 @@ export function normalizeXiaohongshuPostUrl(rawUrl, localOrigin) {
 	}
 }
 
+export function preferRicherXEntry(primary, secondary) {
+	if (!primary) return secondary;
+	if (!secondary) return primary;
+	const primaryComplete = primary.bodyComplete === true;
+	const secondaryComplete = secondary.bodyComplete === true;
+	const primaryBody = String(primary.body || '');
+	const secondaryBody = String(secondary.body || '');
+	const pickSecondaryBody =
+		(secondaryComplete && !primaryComplete) ||
+		(!primaryBody && Boolean(secondaryBody)) ||
+		(secondaryComplete === primaryComplete && secondaryBody.length > primaryBody.length);
+	const base = pickSecondaryBody ? secondary : primary;
+	const other = pickSecondaryBody ? primary : secondary;
+	const baseAttachments = Array.isArray(base.attachments) ? base.attachments : [];
+	const otherAttachments = Array.isArray(other.attachments) ? other.attachments : [];
+	const attachments =
+		otherAttachments.length > baseAttachments.length && !baseAttachments.length
+			? otherAttachments
+			: otherAttachments.length > baseAttachments.length
+				? [
+						...baseAttachments,
+						...otherAttachments.filter(
+							(item) => item?.url && !baseAttachments.some((b) => b?.url === item.url),
+						),
+					]
+				: baseAttachments;
+	return {
+		...base,
+		title: base.title || other.title || '',
+		author: base.author || other.author || '',
+		attachments,
+	};
+}
+
 export async function fetchPostPage(
 	item,
 	{
@@ -777,13 +949,21 @@ export async function fetchPostPage(
 		localOrigin,
 		timeoutMs = 60_000,
 		capturePage,
+		openWebImpl = openWeb,
 	} = {},
 ) {
 	if (item.platform === 'xiaohongshu') {
 		url = normalizeXiaohongshuPostUrl(url, localOrigin);
 	}
+	const isLocal = Boolean(localOrigin && url?.startsWith(localOrigin + '/'));
+	if (item.platform === 'x') {
+		const xTarget = matchXTarget(url, item.id, localOrigin);
+		if (!xTarget) {
+			throw problem('identity_mismatch', 'The post URL does not match this X post.');
+		}
+	}
 	const headers = browserHeaders(userAgent);
-	if (item.platform === 'xiaohongshu' && !(localOrigin && url?.startsWith(localOrigin + '/'))) {
+	if (item.platform === 'xiaohongshu' && !isLocal) {
 		try {
 			headers.referer = new URL('/explore', url).href;
 		} catch {}
@@ -796,6 +976,11 @@ export async function fetchPostPage(
 				return cookieHeader(next.href);
 			return '';
 		};
+	} else if (item.platform === 'x' && cookieHeader) {
+		cookieForUrl = (next) => {
+			if (matchXTarget(next.href, item.id, localOrigin)) return cookieHeader(next.href);
+			return '';
+		};
 	} else {
 		const initialCookie = cookie ?? (await cookieHeader?.(url));
 		if (initialCookie) headers.cookie = initialCookie;
@@ -803,14 +988,19 @@ export async function fetchPostPage(
 	// One stalled site must not hold the serial native queue.
 	const deadline = AbortSignal.timeout(timeoutMs);
 	const limit = signal ? AbortSignal.any([deadline, signal]) : deadline;
-	const isLocal = Boolean(localOrigin && url?.startsWith(localOrigin + '/'));
 	let captureAttempted = false;
 	let captureError = null;
+	let primaryCaptured = null;
 	const tryCaptureX = async () => {
 		if (item.platform !== 'x' || typeof capturePage !== 'function' || captureAttempted) return null;
 		captureAttempted = true;
 		try {
-			const captured = await capturePage(url, {signal: limit, timeoutMs});
+			const captured = await capturePage(url, {
+				signal: limit,
+				timeoutMs,
+				expectedPlatform: 'x',
+				expectedId: item.id,
+			});
 			const capturedEntry = captured?.type === 'post' ? captured.entry : captured;
 			if (!capturedEntry || typeof capturedEntry !== 'object') return null;
 			if (capturedEntry.platform !== 'x' || capturedEntry.id !== item.id) {
@@ -826,11 +1016,11 @@ export async function fetchPostPage(
 		}
 	};
 	if (item.platform === 'x' && !isLocal && typeof capturePage === 'function') {
-		const captured = await tryCaptureX();
-		if (captured) return captured;
+		primaryCaptured = await tryCaptureX();
+		if (primaryCaptured?.bodyComplete) return primaryCaptured;
 	}
 	try {
-		const {response, url: finalUrl} = await openWeb(url, {
+		const {response, url: finalUrl} = await openWebImpl(url, {
 			cookieForUrl,
 			signal: limit,
 			localOrigin,
@@ -841,19 +1031,17 @@ export async function fetchPostPage(
 		try {
 			const html = (await readBounded(response, PAGE_LIMIT)).toString('utf8');
 			const parsed = parsePostPage(item, html, finalUrl.href, {localOrigin});
+			if (primaryCaptured) {
+				return preferRicherXEntry(primaryCaptured, parsed);
+			}
 			if (
 				item.platform === 'x' &&
 				typeof capturePage === 'function' &&
 				(!parsed.bodyComplete || parsed.coverage === 'preview')
 			) {
 				const captured = await tryCaptureX();
-				if (
-					captured &&
-					(captured.bodyComplete ||
-						String(captured.body || '').length > String(parsed.body || '').length ||
-						(captured.attachments?.length ?? 0) > (parsed.attachments?.length ?? 0))
-				) {
-					return captured;
+				if (captured) {
+					return preferRicherXEntry(parsed, captured);
 				}
 			}
 			return parsed;
@@ -862,6 +1050,8 @@ export async function fetchPostPage(
 		}
 	} catch (error) {
 		signal?.throwIfAborted();
+		if (error?.code === 'identity_mismatch') throw error;
+		if (primaryCaptured) return primaryCaptured;
 		if (deadline.aborted) throw problem('timeout', 'The post page did not load in time.');
 		if (item.platform === 'x' && typeof capturePage === 'function' && !captureAttempted) {
 			const captured = await tryCaptureX();

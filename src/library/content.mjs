@@ -330,7 +330,9 @@ export async function downloadAttachment(root, url, kind, options = {}) {
 		kind === 'video' &&
 		(options.requireAudio === true ||
 			options.expectAudio === true ||
-			(candidateUrls.length > 1 && options.requireAudio !== false));
+			(candidateUrls.length > 1 &&
+				options.requireAudio !== false &&
+				options.expectAudio !== false));
 
 	let lastError = null;
 	let missingAudioError = null;

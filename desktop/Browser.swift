@@ -1960,7 +1960,7 @@ private struct StartPageCard: View {
   }
 }
 
-struct LinkRow: Identifiable {
+struct LinkRow: Identifiable, Equatable {
   let label: String
   let url: String
   let count: Int?
@@ -2203,15 +2203,16 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
           || (entry["bodyFormat"] as? String == "markdown"))
       let bodyText = (entry["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       // Keep media sniffing active for X video posts so unplayed/MSE streams stay detectable.
+      postIsVideo = isVideoPost
+      postIsArticle = isArticle
       if platform == "x" && isVideoPost {
         if mediaTask == nil { startMediaSniff(mine) }
       } else {
         mediaTask?.cancel()
         mediaTask = nil
         media = []
+        selectedMedia = []
       }
-      postIsVideo = isVideoPost
-      postIsArticle = isArticle
       let formatTag: String
       if isVideoPost {
         formatTag = videos > 1 ? "\(videos) 个视频 · MP4" : "视频 · MP4"
@@ -2276,6 +2277,7 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       mediaTask?.cancel()
       mediaTask = nil
       media = []
+      selectedMedia = []
       kind = "folders"
       items = []
       selected = []
@@ -2287,23 +2289,39 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       complete = false
       total = nil
       stalled = 0
-      folders = (snap["folders"] as? [[String: Any]] ?? []).compactMap { row in
-        guard let url = row["url"] as? String else { return nil }
-        let rawLabel = (row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let count =
-          (row["total"] as? NSNumber)?.intValue
-          ?? (row["count"] as? NSNumber)?.intValue
-        return LinkRow(
-          label: rawLabel.isEmpty ? url : rawLabel,
-          url: url,
-          count: count,
-          platform: row["platform"] as? String ?? "")
-      }
+      folders = parseFolderRows(snap)
       browser?.syncSidePanelVisibility(for: "folders")
     default:
       kind = "none"
       browser?.syncSidePanelVisibility(for: "none")
-      startMediaSniff(mine)
+      if !isXOrigin(origin) {
+        startMediaSniff(mine)
+      } else {
+        mediaTask?.cancel()
+        mediaTask = nil
+        media = []
+        selectedMedia = []
+      }
+    }
+  }
+
+  private func isXOrigin(_ rawOrigin: String?) -> Bool {
+    guard let rawOrigin, let host = URL(string: rawOrigin)?.host?.lowercased() else { return false }
+    return ["x.com", "www.x.com", "twitter.com", "www.twitter.com"].contains(host)
+  }
+
+  private func parseFolderRows(_ snap: [String: Any]) -> [LinkRow] {
+    (snap["folders"] as? [[String: Any]] ?? []).compactMap { row in
+      guard let url = row["url"] as? String else { return nil }
+      let rawLabel = (row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let count =
+        (row["total"] as? NSNumber)?.intValue
+        ?? (row["count"] as? NSNumber)?.intValue
+      return LinkRow(
+        label: rawLabel.isEmpty ? url : rawLabel,
+        url: url,
+        count: count,
+        platform: row["platform"] as? String ?? "")
     }
   }
 
@@ -2359,7 +2377,9 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       applySnapshot(snap, mine: mine)
     } else {
       browser.syncSidePanelVisibility(for: "none")
-      startMediaSniff(mine)
+      if !isXOrigin(origin) {
+        startMediaSniff(mine)
+      }
     }
     // Bilibili pages come from its API, not from the page; a sync would rewind them.
     if provider != "bilibili" { startSync(mine) }
@@ -2370,6 +2390,11 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
     mediaTask = Task { [weak self] in
       while !Task.isCancelled {
         guard let self, mine == self.generation, let browser = self.browser else { return }
+        if self.isXOrigin(self.origin) && !(self.kind == "post" && self.postIsVideo) {
+          self.media = []
+          self.selectedMedia = []
+          return
+        }
         if !browser.isPaneActive || !NSApp.isActive || browser.showingStartPage {
           try? await Task.sleep(nanoseconds: 1_500_000_000)
           continue
@@ -2377,6 +2402,11 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
         if let found = try? await browser.runTool("media") as? [String: Any],
           mine == self.generation
         {
+          if self.isXOrigin(self.origin) && !(self.kind == "post" && self.postIsVideo) {
+            self.media = []
+            self.selectedMedia = []
+            return
+          }
           let rows = found["items"] as? [[String: Any]] ?? []
           var seen = Set<String>()
           var next: [SniffedMedia] = []
@@ -2488,8 +2518,12 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
             // In-page tab switch (e.g. XHS profile tabs or channel switch): smoothly adopt new collection.
             self.applySnapshot(page, mine: mine)
           }
-        } else if snapType == "folders" && self.kind != "folders" {
-          self.applySnapshot(page, mine: mine)
+        } else if snapType == "folders" {
+          let nextFolders = self.parseFolderRows(page)
+          let nextProvider = page["provider"] as? String
+          if self.kind != "folders" || nextFolders != self.folders || nextProvider != self.provider {
+            self.applySnapshot(page, mine: mine)
+          }
         } else if snapType == "post" {
           let nextEntry = page["entry"] as? [String: Any]
           let nextKey = nextEntry.flatMap { self.key($0) }

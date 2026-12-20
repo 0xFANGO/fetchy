@@ -7,9 +7,10 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import vm from 'node:vm';
+import {Readable} from 'node:stream';
 import {captureArchivePage} from '../extension/capture-page.mjs';
 import {getOne} from '../bin/get.mjs';
-import {samePost} from '../bin/desktop.mjs';
+import {captureWithSession, samePost} from '../bin/desktop.mjs';
 import {LibraryBridge} from '../native/library-bridge.mjs';
 import {searchLibrary} from '../src/library/index.mjs';
 import {fetchPostPage, parsePostPage} from '../src/library/post-pages.mjs';
@@ -812,4 +813,475 @@ test('bin/get.mjs falls back cleanly for pasted X Articles and non-video Note Tw
 	});
 	assert.equal(articleResult2.status, 'added');
 	assert.match(await readFile(articleResult2.filepath, 'utf8'), /Recovered via post-page parser/);
+});
+
+test('Finding 1: unvalidated X URLs are rejected before cookie lookup or desktop WebKit capture', async (t) => {
+	const id = '1890123456789012360';
+	const badUrls = [
+		`https://evil.example/alice/status/${id}`,
+		`http://127.0.0.1:8080/alice/status/${id}`,
+		'https://x.com/settings/account',
+		'https://x.com/alice/status/999999',
+	];
+	for (const badUrl of badUrls) {
+		let cookieCalls = 0;
+		let captureCalls = 0;
+		let openCalls = 0;
+		await assert.rejects(
+			fetchPostPage(
+				{platform: 'x', id, sourceUrl: badUrl},
+				{
+					url: badUrl,
+					cookieHeader: async () => {
+						cookieCalls++;
+						return 'auth=secret';
+					},
+					capturePage: async () => {
+						captureCalls++;
+						return null;
+					},
+					openWebImpl: async () => {
+						openCalls++;
+						throw new Error('must not fetch');
+					},
+				},
+			),
+			{code: 'identity_mismatch'},
+			badUrl,
+		);
+		assert.equal(cookieCalls, 0, `cookie lookup must not run for ${badUrl}`);
+		assert.equal(captureCalls, 0, `capturePage must not run for ${badUrl}`);
+		assert.equal(openCalls, 0, `openWeb must not run for ${badUrl}`);
+	}
+
+	// captureWithSession validates expectedPlatform/expectedId and X routes before spawning desktop app.
+	await assert.rejects(
+		captureWithSession(`https://evil.example/alice/status/${id}`, {
+			expectedPlatform: 'x',
+			expectedId: id,
+		}),
+		{code: 'identity_mismatch'},
+	);
+	await assert.rejects(
+		captureWithSession(`http://127.0.0.1:8080/alice/status/${id}`, {
+			expectedPlatform: 'x',
+			expectedId: id,
+		}),
+		{code: 'identity_mismatch'},
+	);
+	await assert.rejects(captureWithSession('https://x.com/settings/account'), {code: 'invalid_url'});
+
+	// LibraryBridge manifest declaring platform: "x" with an unrelated URL never touches cookies or capturePage.
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-x-untrusted-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+	let bridgeCookies = 0;
+	let bridgeCaptures = 0;
+	const bridge = new LibraryBridge(dir, {
+		session: {
+			cookieHeader: async () => {
+				bridgeCookies++;
+				return 'auth=secret';
+			},
+			withCookies: (_url, action) => action(),
+			capturePage: async () => {
+				bridgeCaptures++;
+				return null;
+			},
+		},
+	});
+	const task = await bridge.request('libraryStart', {
+		manifest: {
+			version: 1,
+			items: [
+				{
+					platform: 'x',
+					id,
+					sourceUrl: `https://evil.example/alice/status/${id}`,
+					title: 'Spoofed X item',
+				},
+			],
+		},
+	});
+	await bridge.tail;
+	const done = await bridge.request('libraryTask', {id: task.id});
+	assert.equal(done.items[0].status, 'failed');
+	assert.equal(done.items[0].reason, 'identity_mismatch');
+	assert.equal(bridgeCookies, 0);
+	assert.equal(bridgeCaptures, 0);
+});
+
+test('Finding 2: parsePostPage rejects mismatched X redirect URLs, canonicals, and foreign tweet blocks', () => {
+	const id = '1890123456789012361';
+	const otherId = '1890123456789012999';
+	const tweetHtml = (tweetId, body) => `<html><body>
+		<article data-testid="tweet">
+			<div data-testid="User-Name">Author</div>
+			<a href="/author/status/${tweetId}"><time>1h</time></a>
+			<div data-testid="tweetText">${body}</div>
+		</article>
+	</body></html>`;
+
+	// Redirect to another status ID must throw identity_mismatch.
+	assert.throws(
+		() =>
+			parsePostPage(
+				{platform: 'x', id, sourceUrl: `https://x.com/alice/status/${id}`},
+				tweetHtml(otherId, 'Wrong tweet body'),
+				`https://x.com/bob/status/${otherId}`,
+			),
+		{code: 'identity_mismatch'},
+	);
+
+	// Redirect to X login wall must throw login_required.
+	assert.throws(
+		() =>
+			parsePostPage(
+				{platform: 'x', id, sourceUrl: `https://x.com/alice/status/${id}`},
+				'<html><body>Log in</body></html>',
+				'https://x.com/i/flow/login',
+			),
+		{code: 'login_required'},
+	);
+
+	// Matching pageUrl but canonical pointing to another X status must throw identity_mismatch.
+	assert.throws(
+		() =>
+			parsePostPage(
+				{platform: 'x', id, sourceUrl: `https://x.com/alice/status/${id}`},
+				`<html><head><link rel="canonical" href="https://x.com/bob/status/${otherId}"></head><body><div data-testid="tweetText">Foreign body</div></body></html>`,
+				`https://x.com/alice/status/${id}`,
+			),
+		{code: 'identity_mismatch'},
+	);
+
+	// Matching pageUrl but DOM only contains a foreign tweet block must throw identity_mismatch.
+	assert.throws(
+		() =>
+			parsePostPage(
+				{platform: 'x', id, sourceUrl: `https://x.com/alice/status/${id}`},
+				tweetHtml(otherId, 'Only foreign tweet present'),
+				`https://x.com/alice/status/${id}`,
+			),
+		{code: 'identity_mismatch'},
+	);
+
+	// Thread HTML containing parent tweet + requested tweet extracts ONLY the requested tweet.
+	const threadHtml = `<html><body>
+		<article data-testid="tweet">
+			<div data-testid="User-Name">ParentAuthor</div>
+			<a href="/parent/status/${otherId}"><time>2h</time></a>
+			<div data-testid="tweetText">Parent tweet should not be archived</div>
+		</article>
+		<article data-testid="tweet">
+			<div data-testid="User-Name">TargetAuthor</div>
+			<a href="/alice/status/${id}"><time>1h</time></a>
+			<div data-testid="tweetText">Requested tweet body</div>
+		</article>
+	</body></html>`;
+	const parsed = parsePostPage(
+		{platform: 'x', id, sourceUrl: `https://x.com/alice/status/${id}`},
+		threadHtml,
+		`https://x.com/alice/status/${id}`,
+	);
+	assert.equal(parsed.id, id);
+	assert.equal(parsed.bodyComplete, true);
+	assert.equal(parsed.author, 'TargetAuthor');
+	assert.equal(parsed.body, 'Requested tweet body');
+});
+
+test('Finding 3: standalone X articles ignore video replies and keep quote exclusions active for MP4/video', () => {
+	const id = '1890123456789012362';
+	const href = `https://x.com/i/article/${id}`;
+	const dom = el('main', {'data-testid': 'primaryColumn'}, [
+		el('div', {'data-testid': 'User-Name'}, ['Alice Writer']),
+		el('div', {'data-testid': 'twitterArticleReadView'}, [
+			el('div', {'data-testid': 'twitter-article-title'}, ['Pure Longform Article']),
+			el('div', {'data-testid': 'twitterArticleRichTextView'}, [
+				el('p', {}, ['Article body text without own video.']),
+				el('div', {'data-testid': 'tweetPhoto'}, [
+					el('img', {src: 'https://pbs.twimg.com/media/ArticleOwnImg?format=jpg&name=small'}),
+				]),
+				// Quoted tweet inside div[role="link"] with direct MP4 video and image must be excluded.
+				el('div', {role: 'link', tabindex: '0'}, [
+					el('div', {'data-testid': 'videoPlayer'}, [
+						el('video', {src: 'https://video.twimg.com/ext_tw_video/1/pu/vid/quoted.mp4'}),
+					]),
+					el('img', {src: 'https://pbs.twimg.com/media/QuotedImg?format=jpg&name=small'}),
+				]),
+			]),
+		]),
+		// Video reply further down in primaryColumn must NOT turn the article into kind: "video".
+		el('article', {'data-testid': 'tweet'}, [
+			el('div', {'data-testid': 'User-Name'}, ['ReplyUser']),
+			el('a', {href: '/reply/status/999999999'}, [el('time', {}, ['5m'])]),
+			el('div', {'data-testid': 'tweetText'}, ['Check out my reply video!']),
+			el('div', {'data-testid': 'videoPlayer'}, [
+				el('video', {src: 'https://video.twimg.com/ext_tw_video/2/pu/vid/reply.mp4'}),
+			]),
+		]),
+	]);
+
+	const snap = runCapture(href, dom);
+	assert.equal(snap.type, 'post');
+	assert.equal(snap.entry.kind, 'article');
+	assert.equal(snap.entry.mediaHint, 'article');
+	assert.equal(snap.entry.bodyComplete, true);
+	assert.deepEqual(
+		Array.from(snap.entry.attachments, (a) => [a.kind, a.url]),
+		[['image', 'https://pbs.twimg.com/media/ArticleOwnImg?format=jpg&name=orig']],
+	);
+
+	// Regular text tweet quoting a direct MP4 inside div[role="link"] must also exclude it.
+	const statusId = '1890123456789012363';
+	const statusHref = `https://x.com/alice/status/${statusId}`;
+	const quoteMp4Dom = el('main', {'data-testid': 'primaryColumn'}, [
+		el('article', {'data-testid': 'tweet'}, [
+			el('div', {'data-testid': 'User-Name'}, ['Alice']),
+			el('a', {href: statusHref}, [el('time', {}, ['1h'])]),
+			el('div', {'data-testid': 'tweetText'}, ['Commenting on an MP4 quote']),
+			el('div', {role: 'link', tabindex: '0'}, [
+				el('video', {src: 'https://video.twimg.com/ext_tw_video/3/pu/vid/quoted.mp4'}),
+			]),
+		]),
+	]);
+	const quoteSnap = runCapture(statusHref, quoteMp4Dom);
+	assert.equal(quoteSnap.type, 'post');
+	assert.notEqual(quoteSnap.entry.kind, 'video');
+	assert.equal(quoteSnap.entry.mediaHint, 'text');
+	assert.deepEqual(Array.from(quoteSnap.entry.attachments), []);
+});
+
+test('Finding 5: incomplete X capture does not suppress fallback across fetchPostPage (non-loopback), bin/get.mjs, and LibraryBridge', async (t) => {
+	const id = '1890123456789012364';
+	const url = `https://x.com/alice/status/${id}`;
+
+	// 1. Non-loopback fetchPostPage: capture-first returns incomplete preview -> falls back to openWebImpl and merges complete result.
+	let captureCalls = 0;
+	let openCalls = 0;
+	const fullHtml = `<html><body>
+		<article data-testid="tweet">
+			<div data-testid="User-Name">Alice</div>
+			<a href="/alice/status/${id}"><time>1h</time></a>
+			<div data-testid="tweetText">Complete non-loopback fallback body with full details.</div>
+		</article>
+	</body></html>`;
+	const fetched = await fetchPostPage(
+		{platform: 'x', id, sourceUrl: url},
+		{
+			url,
+			capturePage: async (u, opts) => {
+				captureCalls++;
+				assert.equal(u, url);
+				assert.equal(opts.expectedPlatform, 'x');
+				assert.equal(opts.expectedId, id);
+				return {
+					type: 'post',
+					entry: {
+						platform: 'x',
+						id,
+						sourceUrl: url,
+						title: 'Short preview',
+						author: 'Alice',
+						body: 'Short preview...',
+						bodyFormat: 'text',
+						bodyComplete: false,
+						attachments: [],
+					},
+				};
+			},
+			openWebImpl: async (u) => {
+				openCalls++;
+				assert.equal(u, url);
+				return {
+					url: new URL(url),
+					response: Readable.from([Buffer.from(fullHtml, 'utf8')]),
+				};
+			},
+		},
+	);
+	assert.equal(captureCalls, 1);
+	assert.equal(openCalls, 1);
+	assert.equal(fetched.bodyComplete, true);
+	assert.equal(fetched.body, 'Complete non-loopback fallback body with full details.');
+
+	// 2. bin/get.mjs: incomplete captureWithSession preview triggers _fetchPostPage fallback.
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-x-fallback-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+	let readPostCalls = 0;
+	const getRes = await getOne('get', `https://x.com/i/article/${id}`, {
+		root: path.join(dir, 'lib-get'),
+		ytDlpPath: '/nonexistent-yt-dlp',
+		_hasSession: async () => true,
+		_captureWithSession: async () => ({
+			type: 'post',
+			entry: {
+				platform: 'x',
+				id,
+				sourceUrl: `https://x.com/i/article/${id}`,
+				title: 'Preview Title',
+				author: 'Alice',
+				body: 'Truncated preview...',
+				bodyFormat: 'markdown',
+				bodyComplete: false,
+				attachments: [],
+			},
+		}),
+		_fetchPostPage: async () => {
+			readPostCalls++;
+			return {
+				platform: 'x',
+				id,
+				sourceUrl: `https://x.com/i/article/${id}`,
+				title: 'Complete Article Title',
+				author: 'Alice',
+				body: 'Full article body recovered from fallback.',
+				bodyFormat: 'markdown',
+				bodyComplete: true,
+				attachments: [],
+			};
+		},
+	});
+	assert.equal(readPostCalls, 1);
+	assert.equal(getRes.status, 'added');
+	assert.match(
+		await readFile(getRes.filepath, 'utf8'),
+		/Full article body recovered from fallback/,
+	);
+
+	// 3. LibraryBridge: incomplete fed preview from extension still falls back to session.capturePage.
+	let bridgeCaptureCalls = 0;
+	const bridge = new LibraryBridge(path.join(dir, 'bridge'), {
+		session: {
+			cookieHeader: async () => '',
+			withCookies: (_u, action) => action(),
+			capturePage: async () => {
+				bridgeCaptureCalls++;
+				return {
+					type: 'post',
+					entry: {
+						platform: 'x',
+						id,
+						sourceUrl: url,
+						title: 'Full Captured Note',
+						author: 'Alice',
+						body: 'Complete body after incomplete extension feed.',
+						bodyFormat: 'text',
+						bodyComplete: true,
+						attachments: [],
+					},
+				};
+			},
+		},
+	});
+	const task = await bridge.request('libraryStart', {
+		manifest: {
+			version: 1,
+			items: [
+				{
+					platform: 'x',
+					id,
+					sourceUrl: url,
+					title: 'Truncated list item',
+					body: 'Truncated...',
+					bodyComplete: false,
+				},
+			],
+		},
+		feed: true,
+	});
+	await bridge.request('libraryPage', {
+		id: task.id,
+		key: `x:${id}`,
+		url,
+		html: '<html><head><meta property="og:description" content="OG preview only"></head><body></body></html>',
+	});
+	await bridge.request('libraryFeed', {id: task.id, active: false});
+	await bridge.tail;
+	assert.equal(bridgeCaptureCalls, 1);
+	const [saved] = await searchLibrary({key: `x:${id}`}, bridge.options);
+	assert.equal(saved.bodyComplete, true);
+	assert.equal(saved.body, 'Complete body after incomplete extension feed.');
+});
+
+test('Finding 11: X HTML parsing extracts all tweetPhoto images and detail enrichment preserves saved attachments', async (t) => {
+	const id = '1890123456789012365';
+	const url = `https://x.com/alice/status/${id}`;
+	const multiPhotoHtml = `<html><body>
+		<article data-testid="tweet">
+			<div data-testid="User-Name">Alice</div>
+			<a href="/alice/status/${id}"><time>1h</time></a>
+			<div data-testid="tweetText">Three photo gallery</div>
+			<div data-testid="tweetPhoto"><img src="https://pbs.twimg.com/media/PhotoOne?format=jpg&name=small" alt="One"></div>
+			<div data-testid="tweetPhoto"><img src="https://pbs.twimg.com/media/PhotoTwo?format=jpg&name=medium" alt="Two"></div>
+			<div data-testid="tweetPhoto"><img src="https://pbs.twimg.com/media/PhotoThree?format=png&name=large" alt="Three"></div>
+		</article>
+	</body></html>`;
+
+	const parsed = parsePostPage({platform: 'x', id, sourceUrl: url}, multiPhotoHtml, url);
+	assert.deepEqual(
+		parsed.attachments.map((a) => a.url),
+		[
+			'https://pbs.twimg.com/media/PhotoOne?format=jpg&name=orig',
+			'https://pbs.twimg.com/media/PhotoTwo?format=jpg&name=orig',
+			'https://pbs.twimg.com/media/PhotoThree?format=png&name=orig',
+		],
+	);
+
+	// Detail enrichment with fewer attachments must preserve already-saved attachments.
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-x-preserve-att-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+	// Two distinct 1x1 GIF payloads so content-addressed paths differ.
+	const gif1 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+	const gif2 = 'R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=';
+	const bridge = new LibraryBridge(dir, {
+		session: {
+			cookieHeader: async () => '',
+			withCookies: (_u, action) => action(),
+			capturePage: async () => ({
+				type: 'post',
+				entry: {
+					platform: 'x',
+					id,
+					sourceUrl: url,
+					title: 'Enriched Post',
+					author: 'Alice',
+					body: 'Complete enriched body text.',
+					bodyFormat: 'text',
+					bodyComplete: true,
+					// Only returns 1 of the 2 already-saved attachments.
+					attachments: [{kind: 'image', mimeType: 'image/gif', data: gif1, alt: 'First'}],
+				},
+			}),
+		},
+	});
+	const task = await bridge.request('libraryStart', {
+		manifest: {
+			version: 1,
+			items: [
+				{
+					platform: 'x',
+					id,
+					sourceUrl: url,
+					title: 'Initial truncated',
+					author: 'Alice',
+					body: 'Truncated...',
+					bodyComplete: false,
+					attachments: [
+						{kind: 'image', mimeType: 'image/gif', data: gif1, alt: 'First'},
+						{kind: 'image', mimeType: 'image/gif', data: gif2, alt: 'Second'},
+					],
+				},
+			],
+		},
+	});
+	await bridge.tail;
+	const done = await bridge.request('libraryTask', {id: task.id});
+	assert.equal(done.items[0].status, 'added');
+	const [saved] = await searchLibrary({key: `x:${id}`}, bridge.options);
+	assert.equal(saved.bodyComplete, true);
+	assert.equal(saved.body, 'Complete enriched body text.');
+	assert.equal(saved.attachments.length, 2);
+	assert.ok(
+		saved.attachments.every((a) => typeof a.path === 'string' && a.path.startsWith('media/')),
+	);
 });

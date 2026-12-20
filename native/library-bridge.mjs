@@ -24,7 +24,9 @@ import {
 	PAGE_LIMIT,
 	browserHeaders,
 	fetchPostPage,
+	matchXTarget,
 	parsePostPage,
+	preferRicherXEntry,
 } from '../src/library/post-pages.mjs';
 import {saveWebFile} from '../src/public-http.mjs';
 import {siteForHost} from '../src/sites/index.mjs';
@@ -110,6 +112,21 @@ function stagingBudget(options = {}) {
 function checkAttachment(a) {
 	if (!a || !['image', 'video', 'audio'].includes(a.kind) || a.path !== undefined) fail();
 	if (a.url !== undefined && (typeof a.url !== 'string' || a.url.length > 16384)) fail();
+	if (
+		a.candidates !== undefined &&
+		(!Array.isArray(a.candidates) ||
+			a.candidates.length > 32 ||
+			!a.candidates.every((u) => typeof u === 'string' && u.length > 0 && u.length <= 16384))
+	)
+		fail();
+	if (
+		a.fallbackUrls !== undefined &&
+		(!Array.isArray(a.fallbackUrls) ||
+			a.fallbackUrls.length > 32 ||
+			!a.fallbackUrls.every((u) => typeof u === 'string' && u.length > 0 && u.length <= 16384))
+	)
+		fail();
+	if (a.expectAudio !== undefined && typeof a.expectAudio !== 'boolean') fail();
 }
 
 export async function stageAttachments(entries, directory, selected, options = {}) {
@@ -164,24 +181,41 @@ export async function stageAttachments(entries, directory, selected, options = {
 }
 
 function captureTransfers(entries) {
-	const urls = new WeakMap(),
+	const transfers = new WeakMap(),
 		pending = new Map();
 	for (const entry of entries) {
 		for (const a of entry.attachments ?? []) {
 			checkAttachment(a);
-			if (a.url !== undefined) {
-				urls.set(a, a.url);
-				delete a.url;
+			const candidates = [];
+			const addUrl = (value) => {
+				if (typeof value === 'string' && value && !candidates.includes(value))
+					candidates.push(value);
+			};
+			addUrl(a.url);
+			if (Array.isArray(a.candidates)) a.candidates.forEach(addUrl);
+			if (Array.isArray(a.fallbackUrls)) a.fallbackUrls.forEach(addUrl);
+			const expectAudio =
+				a.expectAudio === true ? true : a.expectAudio === false ? false : undefined;
+			delete a.url;
+			delete a.candidates;
+			delete a.fallbackUrls;
+			delete a.expectAudio;
+			if (candidates.length) {
+				transfers.set(a, {
+					url: candidates[0],
+					candidates,
+					expectAudio,
+				});
 			}
 		}
 	}
 	return {
 		pending,
 		deferAttachment(a) {
-			const url = urls.get(a);
-			if (!url) return;
+			const transfer = transfers.get(a);
+			if (!transfer) return;
 			const id = pending.size + 1;
-			pending.set(id, url);
+			pending.set(id, transfer);
 			return id;
 		},
 	};
@@ -613,10 +647,19 @@ export class LibraryBridge {
 	async readDetails(taskId, item, signal) {
 		const k = taskId + '\n' + item.key;
 		const started = Date.now();
+		let fedEntry = null;
+		let fedError = null;
 		for (;;) {
 			const fed = this.pages.get(k);
 			if (fed) {
 				this.pages.delete(k);
+				if (item.platform === 'x') {
+					if (fed.error === 'identity_mismatch') throw new EngineError(fed.error, '无法读取原帖。');
+					if (fed.entry?.bodyComplete) return fed.entry;
+					if (fed.entry) fedEntry = fed.entry;
+					if (fed.error) fedError = fed.error;
+					break;
+				}
 				if (fed.error) throw new EngineError(fed.error, '无法读取原帖。');
 				if (fed.entry) return fed.entry;
 				break;
@@ -643,13 +686,21 @@ export class LibraryBridge {
 							return capturePostPage(targetUrl, opts);
 						}
 				: undefined;
-		return fetchPostPage(item, {
-			url,
-			cookieHeader: (href) => session.cookieHeader(href),
-			signal,
-			localOrigin: this.options.localOrigin,
-			capturePage,
-		});
+		try {
+			const fetched = await fetchPostPage(item, {
+				url,
+				cookieHeader: (href) => session.cookieHeader(href),
+				signal,
+				localOrigin: this.options.localOrigin,
+				capturePage,
+			});
+			return fedEntry && item.platform === 'x' ? preferRicherXEntry(fedEntry, fetched) : fetched;
+		} catch (error) {
+			if (error?.code === 'identity_mismatch') throw error;
+			if (fedEntry) return fedEntry;
+			if (fedError) throw new EngineError(fedError, '无法读取原帖。');
+			throw error;
+		}
 	}
 	async run(task, options, pending) {
 		const root = libraryRoot(options);
@@ -680,20 +731,35 @@ export class LibraryBridge {
 			},
 			withSiteCookies: (url, action) => session.withCookies(url, action),
 			resolveAttachment: pending?.size
-				? (id, kind, item, onProgress, itemSignal) => {
-						const url = pending.get(id);
-						if (!url) return;
+				? (id, kind, item, onProgress, itemSignal, onVerified) => {
+						const entry = pending.get(id);
+						if (!entry) return;
+						const transfer =
+							typeof entry === 'string'
+								? {url: entry, candidates: [entry], expectAudio: undefined}
+								: entry;
 						// One file can fill several slots; fetch it once per task.
-						const key = kind + ' ' + url;
+						const key =
+							kind +
+							' ' +
+							(transfer.expectAudio === true
+								? 'audio '
+								: transfer.expectAudio === false
+									? 'silent '
+									: '') +
+							transfer.candidates.join('\n');
 						if (!downloads.has(key))
 							downloads.set(
 								key,
-								downloadAttachment(root, url, kind, {
+								downloadAttachment(root, transfer.url, kind, {
 									signal: itemSignal ?? options.signal,
 									localOrigin: options.localOrigin,
 									maxBytes: options.maxBytes,
 									ffprobePath: options.ffprobePath,
 									referer: new URL(item.sourceUrl).origin + '/',
+									candidates: transfer.candidates,
+									expectAudio: transfer.expectAudio,
+									onVerified,
 									onProgress,
 								}),
 							);
@@ -1192,7 +1258,12 @@ export class LibraryBridge {
 						const accepted =
 							entry.platform === 'xiaohongshu'
 								? matchingTarget(entry.sourceUrl, entry) && matchingTarget(visit, entry)
-								: sameSite(visit, entry.sourceUrl);
+								: entry.platform === 'x'
+									? Boolean(
+											matchXTarget(entry.sourceUrl, entry.id, this.options.localOrigin) &&
+											matchXTarget(visit, entry.id, this.options.localOrigin),
+										)
+									: sameSite(visit, entry.sourceUrl);
 						if (!local && !accepted) continue;
 						try {
 							visits.set(entryIdentity(entry).key, visit);
