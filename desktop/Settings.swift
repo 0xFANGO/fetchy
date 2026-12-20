@@ -145,7 +145,7 @@ struct DependencyStatus: Equatable {
     }
 
     let nodeItem = parseEntry(
-      ["node"], id: "node", name: "Node.js 22.13+", subtitle: "核心下载引擎与本地守护进程运行时",
+      ["node"], id: "node", name: "Node.js 26 LTS（兼容 22.13+）", subtitle: "核心下载引擎与本地守护进程运行时",
       required: true, fallback: localSnapshot?.node)
     let ytdlpItem = parseEntry(
       ["ytdlp", "ytDlp", "yt-dlp"], id: "ytdlp", name: "yt-dlp",

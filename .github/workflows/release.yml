@@ -27,7 +27,7 @@ jobs:
         run: git merge-base --is-ancestor HEAD origin/main
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - run: npm ci
       - run: npm run check
@@ -38,8 +38,8 @@ jobs:
           dl_dir="$RUNNER_TEMP/runtime-downloads"
           mkdir -p "$runtime_dir" "$dl_dir"
 
-          curl -fsSL --retry 3 -o "$dl_dir/node-v22.24.0-darwin-arm64.tar.gz" \
-            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz"
+          curl -fsSL --retry 3 -o "$dl_dir/node-v26.15.1-darwin-arm64.tar.gz" \
+            "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz"
           curl -fsSL --retry 3 -o "$dl_dir/yt-dlp_macos" \
             "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos"
           curl -fsSL --retry 3 -o "$dl_dir/ffmpeg-darwin-arm64.gz" \
@@ -48,19 +48,20 @@ jobs:
             "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64.gz"
 
           printf '%s\n' \
-            "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b  node-v22.24.0-darwin-arm64.tar.gz" \
+            "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515  node-v26.15.1-darwin-arm64.tar.gz" \
             "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417  yt-dlp_macos" \
             "8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa  ffmpeg-darwin-arm64.gz" \
             "d986a8ec7b030899fe66a8a288ed809a3543338705a3ce178cfb85869c5d80be  ffprobe-darwin-arm64.gz" \
             | (cd "$dl_dir" && shasum -a 256 -c -)
 
-          tar -xzf "$dl_dir/node-v22.24.0-darwin-arm64.tar.gz" -C "$dl_dir" node-v22.24.0-darwin-arm64/bin/node
-          mv "$dl_dir/node-v22.24.0-darwin-arm64/bin/node" "$runtime_dir/node"
+          tar -xzf "$dl_dir/node-v26.15.1-darwin-arm64.tar.gz" -C "$dl_dir" node-v26.15.1-darwin-arm64/bin/node
+          mv "$dl_dir/node-v26.15.1-darwin-arm64/bin/node" "$runtime_dir/node"
           mv "$dl_dir/yt-dlp_macos" "$runtime_dir/yt-dlp"
           gunzip -c "$dl_dir/ffmpeg-darwin-arm64.gz" > "$runtime_dir/ffmpeg"
           gunzip -c "$dl_dir/ffprobe-darwin-arm64.gz" > "$runtime_dir/ffprobe"
 
           printf '%s\n' \
+            "7bc30ef77e903a8c55b5a37593066215598f18069d0f054d4b90db5011749470  node" \
             "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584  ffmpeg" \
             "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64  ffprobe" \
             | (cd "$runtime_dir" && shasum -a 256 -c -)

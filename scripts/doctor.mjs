@@ -347,9 +347,16 @@ function buildChecks() {
 			async find() {
 				const [major, minor] = process.versions.node.split('.').map(Number);
 				const supported = major > 22 || (major === 22 && minor >= 13);
-				return supported
-					? {where: process.execPath, detail: `v${process.versions.node}`}
-					: {error: `v${process.versions.node} found, 22.13.0+ required`};
+				if (!supported) {
+					return {
+						error: `v${process.versions.node} found, Node.js 26 LTS recommended (>=22.13.0 required)`,
+					};
+				}
+				const detail =
+					major >= 26
+						? `v${process.versions.node}`
+						: `v${process.versions.node} (compatible; Node.js 26 LTS recommended)`;
+				return {where: process.execPath, detail};
 			},
 			hint: hint('node', 'https://nodejs.org/en/download'),
 		},

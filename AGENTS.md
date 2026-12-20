@@ -1,6 +1,6 @@
 # Fetchy
 
-CLI, Chromium MV3 extension, macOS desktop app, and Node API for saving videos and posts locally. The platform registry lives in `src/sites/index.mjs`. Pure ESM (`.mjs`), Node 22.13+, `node:test`. Setup, commands, commit/changelog format, and release steps live in `package.json` and [CONTRIBUTING.md](CONTRIBUTING.md).
+CLI, Chromium MV3 extension, macOS desktop app, and Node API for saving videos and posts locally. The platform registry lives in `src/sites/index.mjs`. Pure ESM (`.mjs`), Node 26 LTS (`>=22.13.0` compatible), `node:test`. Setup, commands, commit/changelog format, and release steps live in `package.json` and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Security & runtime invariants
 

@@ -43,7 +43,7 @@ Groups sites into **Signed in (`已登录`)** and **Signed out / Connectable (`�
 
 ## Build from source
 
-For Intel Macs (`x86_64`) or local development on macOS 14+ with Xcode Command Line Tools, Node.js 22.13+, Python 3.10+, and FFmpeg installed:
+For Intel Macs (`x86_64`) or local development on macOS 14+ with Xcode Command Line Tools, Node.js 26 LTS (compatible with 22.13+), Python 3.10+, and FFmpeg installed:
 
 ```sh
 npm install

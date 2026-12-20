@@ -1,7 +1,7 @@
 # Fetchy
 
 [![License: AGPL-3.0](docs/assets/badges/license.svg)](LICENSE)
-![Node >= 22](docs/assets/badges/node.svg)
+![Node 26 LTS (>=22.13)](docs/assets/badges/node.svg)
 ![Platform: macOS](docs/assets/badges/platform.svg)
 
 Save videos, audio, posts, and collections to your Mac — with a native macOS app, browser side panel, CLI, and Node API.
@@ -92,7 +92,7 @@ console.log(info.title, saved.filepath, saved.validation);
 
 ## Build from source & development
 
-The CLI and Node core run on macOS, Linux, and Windows; `Fetchy.app` and the extension native-host installer target macOS 14+. Building or running from a source checkout requires **Node.js 22.13+**, **Python 3.10+**, and **FFmpeg + ffprobe**:
+The CLI and Node core run on macOS, Linux, and Windows; `Fetchy.app` and the extension native-host installer target macOS 14+. Building or running from a source checkout requires **Node.js 26 LTS** (compatible with 22.13+), **Python 3.10+**, and **FFmpeg + ffprobe**:
 
 ```sh
 git clone https://github.com/0xFANGO/fetchy.git

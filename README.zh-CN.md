@@ -1,7 +1,7 @@
 # Fetchy
 
 [![License: AGPL-3.0](docs/assets/badges/license.svg)](LICENSE)
-![Node >= 22](docs/assets/badges/node.svg)
+![Node 26 LTS (>=22.13)](docs/assets/badges/node.svg)
 ![Platform: macOS](docs/assets/badges/platform.svg)
 
 把视频、音频和图文直接存到你的 Mac，支持原生 macOS 应用、浏览器扩展、CLI 与 Node API。
@@ -90,7 +90,7 @@ console.log(info.title, saved.filepath, saved.validation);
 
 ## 源码构建与开发
 
-CLI 与 Node 核心支持 macOS、Linux 和 Windows。`Fetchy.app` 与扩展本地连接功能面向 macOS 14+。从源码运行或构建需安装 **Node.js 22.13+**、**Python 3.10+** 与 **FFmpeg + ffprobe**：
+CLI 与 Node 核心支持 macOS、Linux 和 Windows。`Fetchy.app` 与扩展本地连接功能面向 macOS 14+。从源码运行或构建需安装 **Node.js 26 LTS**（兼容 22.13+）、**Python 3.10+** 与 **FFmpeg + ffprobe**：
 
 ```sh
 git clone https://github.com/0xFANGO/fetchy.git

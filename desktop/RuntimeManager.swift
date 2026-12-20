@@ -25,11 +25,11 @@ enum PinnedRuntimeCatalog {
   static let node = PinnedRuntimeArtifact(
     id: "node",
     binaryName: "node",
-    displayName: "Node.js 22.24.0",
-    version: "v22.24.0",
-    url: URL(string: "https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz")!,
-    sha256: "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b",
-    archiveKind: .tarGz(memberPath: "node-v22.24.0-darwin-arm64/bin/node"),
+    displayName: "Node.js 26.15.1",
+    version: "v26.15.1",
+    url: URL(string: "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz")!,
+    sha256: "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515",
+    archiveKind: .tarGz(memberPath: "node-v26.15.1-darwin-arm64/bin/node"),
     versionArgs: ["--version"]
   )
 

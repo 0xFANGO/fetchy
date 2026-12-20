@@ -205,7 +205,7 @@ test(
 		await mkdir(managedBin, {recursive: true});
 
 		// Create executable stubs in bundledBin & managedBin to verify 1 -> 2 priority order
-		const stubScript = '#!/bin/sh\necho "v22.24.0"\n';
+		const stubScript = '#!/bin/sh\necho "v26.15.1"\n';
 		await writeFile(path.join(bundledBin, 'yt-dlp'), '#!/bin/sh\necho "2026.12.06"\n');
 		await chmod(path.join(bundledBin, 'yt-dlp'), 0o755);
 		await writeFile(path.join(managedBin, 'yt-dlp'), '#!/bin/sh\necho "2025.01.01"\n');
@@ -315,7 +315,7 @@ final class NodeRuntimeResolver: @unchecked Sendable {
       throw FetchyFailure(text: "missing node", code: "dependency_missing")
     }
     return NodeRuntimeInfo(
-      path: nodePath, version: "v22.24.0", isSupported: true,
+      path: nodePath, version: "v26.15.1", isSupported: true,
       enrichedPath: dirs.joined(separator: ":"))
   }
 }
