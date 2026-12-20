@@ -4,10 +4,12 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
 ### Added
 
-- Added a native macOS **Collections (`收藏夹`)** workspace with a three-column layout (platform folder tree with health dots, inspiration stream with search/type filters/grid-list toggle/text-only cards/`Space` Quick Look, and an on-demand detail inspector with live-saved personal notes, tags, and on-demand original downloads).
-- Added a decoupled SQLite collections index and low-risk incremental sync engine for Bilibili, Xiaohongshu, and X (first-screen anchor zero-scroll stop, human-paced pagination with hard page caps, manual historical backfill cursors, passive WebKit JSON interception with DOM fallback, and instant zero-retry circuit breaking on 403/429/auth/captcha/empty anomalies).
+- Added a native macOS **Collections** workspace with a three-column layout (platform folder tree with health dots, inspiration stream with search, type filters, grid/list toggle, pure-text cards, `Space` Quick Look, and an on-demand detail inspector with live-saved personal notes, tags, and on-demand original downloads).
+- Added a decoupled SQLite collections index and low-risk incremental sync engine for Bilibili, Xiaohongshu, and X (breadth-first folder sync, first-screen anchor zero-scroll stop, human-paced pagination with hard page caps, manual historical backfill cursors, passive WebKit JSON interception with DOM fallback, and instant zero-retry circuit breaking on 403/429/auth/captcha/empty anomalies).
 - Added a zero-dependency Node 26 stdio read-only MCP server (`fetchy mcp`), `fetchy collections` CLI subcommands, an open-standard Agent Skill (`skills/fetchy/SKILL.md`), and Claude Code plugin/marketplace manifests (`.claude-plugin/`).
 
 ### Changed
@@ -16,7 +18,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ### Fixed
 
-- Added full support for saving X Articles and long Note Tweets (including standalone article routes, Markdown body and original images, and CLI/library fallback for non-video posts) and detecting unplayed X video posts while excluding quoted-tweet videos.
+- Added full support for saving X Articles (including semantic 2026 article DOM without `data-testid` and standalone article routes, Markdown body and original images, and CLI/library fallback for non-video posts) and detecting unplayed X video posts while excluding quoted-tweet videos.
+- Fixed default `FETCHY_DATA_DIR` WebKit store isolation so the background daemon shares the desktop app's signed-in cookies across platforms.
 - Fixed intermittent silent Xiaohongshu video downloads by ranking audio-bearing muxed streams first, verifying audio tracks (`channels > 0`) with `ffprobe`, falling back to the next candidate stream automatically, and surfacing explicit missing-audio warnings when no candidate carries audio.
 - Fixed YouTube `/feed/playlists` title and item-count extraction (filtering out action link labels) and upgraded the macOS browser sidebar folder picker to card rows matching the collection item list.
 
@@ -131,7 +134,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 - CLI and Node API for single-video downloads from YouTube, Bilibili,
   Xiaohongshu and Douyin, with MP4 validation.
 
-[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.5.0...main
+[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.6.0...main
+[0.6.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.6.0
 [0.5.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.5.0
 [0.4.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.4.0
 [0.3.1]: https://github.com/0xFANGO/fetchy/releases/tag/v0.3.1
