@@ -807,12 +807,22 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
       var batchHasMore = true
 
       if !useDomFallback {
-        let waitSec: TimeInterval = scrollStep == 0 ? 9.0 : 8.0
+        let waitSec: TimeInterval = scrollStep == 0 ? 9.0 : 9.0
         let deadline = Date().addingTimeInterval(waitSec)
+        var didNudge = false
         while ingestResult == nil {
           let remaining = deadline.timeIntervalSinceNow
           if remaining <= 0 { break }
-          guard let intercepted = await waitForInterceptedPayload(timeoutSeconds: remaining) else {
+          let sliceTimeout = (scrollStep > 0 && !didNudge) ? min(remaining, 3.8) : remaining
+          guard let intercepted = await waitForInterceptedPayload(timeoutSeconds: sliceTimeout) else {
+            if scrollStep > 0 && !didNudge && deadline.timeIntervalSinceNow > 1.0 {
+              didNudge = true
+              if let risk = trippedRisk {
+                return await tripCircuitBreaker(reason: risk.reason, message: risk.message)
+              }
+              await performGentleScroll(usePageToolsAdvance: false)
+              continue
+            }
             break
           }
           // Guard against exceeding the 512 KiB native socket frame limit.
@@ -996,7 +1006,10 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
       backing: .buffered,
       defer: false)
     win.isReleasedWhenClosed = false
+    win.alphaValue = 0.0
+    win.ignoresMouseEvents = true
     win.contentView = container
+    win.orderBack(nil)
     self.offscreenWindow = win
   }
 
@@ -1301,14 +1314,40 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
       _ = try? await runPageTools(action: "advance", input: ["fromTop": false])
       return
     }
-    let script = """
-      (() => {
-        const delta = Math.round((window.innerHeight || 860) * (0.78 + Math.random() * 0.25));
-        window.scrollBy({ top: delta, behavior: 'smooth' });
-        return true;
-      })()
-      """
-    _ = try? await webView.evaluateJavaScript(script)
+    // Step smoothly down to the true bottom of both the document and any inner infinite-scroll
+    // container so X's tall tweet timeline (~5000px per 20 items) and XHS waterfall grids
+    // actually reach their IntersectionObserver / scroll sentinel and fire the next API page.
+    for step in 0..<3 {
+      let fraction = step == 2 ? 1.0 : (step == 0 ? 0.55 : 0.85)
+      let script = """
+        (() => {
+          const frac = \(fraction);
+          const docEl = document.scrollingElement || document.documentElement || document.body;
+          if (docEl) {
+            const maxY = Math.max(0, (docEl.scrollHeight || 0) - (window.innerHeight || 860));
+            const nextY = frac >= 1.0 ? (docEl.scrollHeight || maxY) : Math.max(window.scrollY || 0, Math.round(maxY * frac));
+            window.scrollTo({ top: nextY, behavior: 'auto' });
+            docEl.scrollTop = nextY;
+          }
+          const containers = Array.from(document.querySelectorAll('main, .feeds-container, .tab-content-item, [data-testid="primaryColumn"]'));
+          for (const el of containers) {
+            if (el && el.scrollHeight > el.clientHeight + 80) {
+              const target = frac >= 1.0 ? el.scrollHeight : Math.round((el.scrollHeight - el.clientHeight) * frac);
+              if (target > el.scrollTop) {
+                el.scrollTop = target;
+                el.dispatchEvent(new Event('scroll', { bubbles: true }));
+              }
+            }
+          }
+          window.dispatchEvent(new Event('scroll'));
+          return true;
+        })()
+        """
+      _ = try? await webView.evaluateJavaScript(script)
+      if step < 2 {
+        try? await Task.sleep(nanoseconds: 320_000_000)
+      }
+    }
   }
 
   private func runPageTools(action: String, input: [String: Any] = [:]) async throws -> Any {
@@ -2106,7 +2145,7 @@ final class CollectionsModel: ObservableObject {
       return .skippedNotLoggedIn
     }
 
-    let maxPages = mode == "backfill" ? 3 : 5
+    let maxPages = mode == "backfill" ? 8 : 8
     let runner = WebKitCollectionSyncRunner(
       platform: platform,
       mode: mode,
@@ -2479,6 +2518,28 @@ struct CollectionsView: View {
     .background(Color.orange.opacity(0.11))
   }
 
+  private var activeBackfillTarget: (platform: String, folder: CollectionFolder)? {
+    switch model.selection {
+    case .folder(let platform, let folderKey):
+      if let group = model.platforms.first(where: { $0.platform == platform }),
+        let folder = group.folders.first(where: { $0.key == folderKey }),
+        folder.canBackfill
+      {
+        return (platform, folder)
+      }
+      return nil
+    case .platform(let platform):
+      if let group = model.platforms.first(where: { $0.platform == platform }),
+        let folder = group.folders.first(where: { $0.canBackfill })
+      {
+        return (platform, folder)
+      }
+      return nil
+    case .all, .recent:
+      return nil
+    }
+  }
+
   private var topToolbar: some View {
     HStack(spacing: 10) {
       // Search field
@@ -2567,6 +2628,26 @@ struct CollectionsView: View {
         RoundedRectangle(cornerRadius: 7, style: .continuous)
           .fill(Color.primary.opacity(0.055))
       )
+
+      // Load more historical pages button when the active folder has a saved backfill cursor
+      if let backfillTarget = activeBackfillTarget {
+        Button {
+          Task {
+            await model.backfillFolder(platform: backfillTarget.platform, folder: backfillTarget.folder)
+          }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "clock.arrow.circlepath")
+              .font(.caption)
+            Text("加载更多历史")
+              .font(.caption.weight(.medium))
+          }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(model.isSyncing)
+        .help("从上次保存的游标继续向后补录历史收藏")
+      }
 
       // Sync All button
       Button {

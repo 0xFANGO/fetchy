@@ -3,7 +3,12 @@ import {problem} from './storage.mjs';
 
 const host = 'api.bilibili.com';
 async function headersFor(file) {
-	const headers = {Accept: 'application/json', Referer: 'https://www.bilibili.com/'};
+	const headers = {
+		Accept: 'application/json',
+		Referer: 'https://www.bilibili.com/',
+		'User-Agent':
+			'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15',
+	};
 	if (!file) return headers;
 	const info = await stat(file);
 	if (!info.isFile() || info.size > 16 * 1024 * 1024)

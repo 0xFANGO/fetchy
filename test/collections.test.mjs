@@ -1462,17 +1462,17 @@ test('syncBilibiliCollections clamps maxPages, enforces maxTotalPages across fol
 	assert.equal(res.ok, true);
 	assert.equal(res.pagesRead, 4);
 	assert.equal(res.reachedTotalPageBudget, true);
-	// Discovery -> delay -> F1 P1 -> delay -> F1 P2 -> delay -> F2 P1 -> delay -> F2 P2 (stops before F3!)
+	// Breadth-first round-robin: Discovery -> F1 P1 -> F2 P1 -> F3 P1 -> F1 P2 (reaches total budget 4)
 	assert.deepEqual(calls, [
 		'discover',
 		'delay',
 		'page:1:1',
 		'delay',
-		'page:1:2',
-		'delay',
 		'page:2:1',
 		'delay',
-		'page:2:2',
+		'page:3:1',
+		'delay',
+		'page:1:2',
 	]);
 	assert.equal(delays.length, 4);
 	assert.ok(delays.every((d) => d >= HUMAN_DELAY_MIN_MS && d <= HUMAN_DELAY_MAX_MS));

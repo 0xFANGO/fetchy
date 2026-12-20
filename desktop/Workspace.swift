@@ -374,7 +374,7 @@ struct LocalCommands {
     case "collections-sync-bilibili":
       let body =
         (payload.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
-      return ("collectionsSyncBilibili", body, 120)
+      return ("collectionsSyncBilibili", body, 240)
     case "collections-ingest":
       guard let payload,
         let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]

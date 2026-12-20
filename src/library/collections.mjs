@@ -1541,6 +1541,37 @@ export async function syncBilibiliCollections(options = {}) {
 			};
 		}
 		targetFolders = discoveredFolders;
+		if (discoveredFolders.length > 0) {
+			const regCtx = await openLibrary(options);
+			try {
+				transaction(regCtx.db, () => {
+					const regStmt = regCtx.db.prepare(
+						`INSERT INTO collection_folders (
+							key, platform, folder_id, name, url, total, item_count,
+							anchor_id, backfill_cursor, backfill_complete, last_synced_at, updated_at
+						) VALUES (?, 'bilibili', ?, ?, ?, ?, 0, NULL, '1', 0, NULL, ?)
+						ON CONFLICT(key) DO UPDATE SET
+							name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE collection_folders.name END,
+							url = COALESCE(excluded.url, collection_folders.url),
+							total = COALESCE(excluded.total, collection_folders.total),
+							updated_at = excluded.updated_at`,
+					);
+					for (const df of discoveredFolders) {
+						const dfid = String(df.id);
+						regStmt.run(
+							`bilibili:${dfid}`,
+							dfid,
+							String(df.name || dfid),
+							`https://www.bilibili.com/list/ml${dfid}`,
+							Number.isSafeInteger(df.total) ? df.total : null,
+							startedAt.iso,
+						);
+					}
+				});
+			} finally {
+				regCtx.db.close();
+			}
+		}
 		if (targetFolderId) {
 			targetFolders = targetFolders.filter((f) => String(f.id) === targetFolderId);
 		}
@@ -1549,10 +1580,9 @@ export async function syncBilibiliCollections(options = {}) {
 	let totalPagesRead = 0;
 	let totalAdded = 0;
 	let totalUpdated = 0;
-	const folderResults = [];
+	const folderStates = [];
 
 	for (const folder of targetFolders) {
-		if (totalPagesRead >= maxTotalPages) break;
 		const fid = String(folder.id);
 		const existingRow = existingFolders.get(fid);
 		let startPage = 1;
@@ -1562,16 +1592,41 @@ export async function syncBilibiliCollections(options = {}) {
 			if (!Number.isSafeInteger(parsed) || parsed < 1) continue;
 			startPage = parsed;
 		}
+		folderStates.push({
+			folder,
+			fid,
+			startPage,
+			pagesRead: 0,
+			added: 0,
+			updated: 0,
+			hitAnchor: false,
+			backfillCursor: existingRow?.backfill_cursor ?? null,
+			backfillComplete: Boolean(existingRow?.backfill_complete),
+			done: false,
+		});
+	}
 
-		let folderPages = 0;
-		let folderAdded = 0;
-		let folderUpdated = 0;
-		let hitAnchor = false;
-		let backfillCursor = existingRow?.backfill_cursor ?? null;
-		let backfillComplete = Boolean(existingRow?.backfill_complete);
+	const buildFolderResults = () =>
+		folderStates
+			.filter((st) => st.pagesRead > 0)
+			.map((st) => ({
+				folderId: st.fid,
+				folderKey: `bilibili:${st.fid}`,
+				name: st.folder.name || st.fid,
+				pagesRead: st.pagesRead,
+				added: st.added,
+				updated: st.updated,
+				hitAnchor: st.hitAnchor,
+				backfillCursor: st.backfillCursor,
+				backfillComplete: st.backfillComplete,
+			}));
 
-		for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
-			if (totalPagesRead >= maxTotalPages) break;
+	// Breadth-first (round-robin) across folders so every folder gets its first page immediately
+	// before deeper pages consume the total per-run budget.
+	for (let pageIndex = 0; pageIndex < maxPages && totalPagesRead < maxTotalPages; pageIndex++) {
+		let progressed = false;
+		for (const st of folderStates) {
+			if (st.done || totalPagesRead >= maxTotalPages) continue;
 			options.signal?.throwIfAborted();
 			if (requestsMade > 0) {
 				const jitter =
@@ -1583,10 +1638,11 @@ export async function syncBilibiliCollections(options = {}) {
 				await delayFn(jitter, options.signal);
 			}
 			requestsMade++;
-			const pageNo = startPage + pageIndex;
+			progressed = true;
+			const pageNo = st.startPage + pageIndex;
 			let page;
 			try {
-				page = await readPage(fid, pageNo, apiOptions);
+				page = await readPage(st.fid, pageNo, apiOptions);
 			} catch (error) {
 				if (options.signal?.aborted) throw error;
 				const reason = classifyBilibiliError(error);
@@ -1595,7 +1651,7 @@ export async function syncBilibiliCollections(options = {}) {
 					{
 						reason,
 						message:
-							error?.message || `Bilibili page read failed for folder ${fid} page ${pageNo}.`,
+							error?.message || `Bilibili page read failed for folder ${st.fid} page ${pageNo}.`,
 						cooldownMs: options.cooldownMs,
 					},
 					options,
@@ -1613,7 +1669,7 @@ export async function syncBilibiliCollections(options = {}) {
 					pagesRead: totalPagesRead,
 					added: totalAdded,
 					updated: totalUpdated,
-					folders: folderResults,
+					folders: buildFolderResults(),
 				};
 			}
 
@@ -1621,10 +1677,10 @@ export async function syncBilibiliCollections(options = {}) {
 				{
 					platform: 'bilibili',
 					folder: {
-						id: fid,
-						name: page.name || folder.name || fid,
-						url: `https://www.bilibili.com/list/ml${fid}`,
-						total: page.total ?? folder.total ?? null,
+						id: st.fid,
+						name: page.name || st.folder.name || st.fid,
+						url: `https://www.bilibili.com/list/ml${st.fid}`,
+						total: page.total ?? st.folder.total ?? null,
 					},
 					items: (page.items ?? []).map((item) => ({
 						id: item.id,
@@ -1648,7 +1704,7 @@ export async function syncBilibiliCollections(options = {}) {
 				options,
 			);
 
-			folderPages++;
+			st.pagesRead++;
 			totalPagesRead++;
 
 			if (ingested.anomaly === 'empty_anomaly' || ingested.circuitBroken) {
@@ -1666,33 +1722,24 @@ export async function syncBilibiliCollections(options = {}) {
 					pagesRead: totalPagesRead,
 					added: totalAdded,
 					updated: totalUpdated,
-					folders: folderResults,
+					folders: buildFolderResults(),
 				};
 			}
 
-			folderAdded += ingested.added;
-			folderUpdated += ingested.updated;
+			st.added += ingested.added;
+			st.updated += ingested.updated;
 			totalAdded += ingested.added;
 			totalUpdated += ingested.updated;
-			hitAnchor = ingested.hitAnchor;
-			backfillCursor = ingested.backfillCursor;
-			backfillComplete = ingested.backfillComplete;
+			st.hitAnchor = ingested.hitAnchor;
+			st.backfillCursor = ingested.backfillCursor;
+			st.backfillComplete = ingested.backfillComplete;
 
-			if (!ingested.shouldContinue) break;
+			if (!ingested.shouldContinue) st.done = true;
 		}
-
-		folderResults.push({
-			folderId: fid,
-			folderKey: `bilibili:${fid}`,
-			name: folder.name || fid,
-			pagesRead: folderPages,
-			added: folderAdded,
-			updated: folderUpdated,
-			hitAnchor,
-			backfillCursor,
-			backfillComplete,
-		});
+		if (!progressed) break;
 	}
+
+	const folderResults = buildFolderResults();
 
 	const finishedAt = nowTimestamp(options);
 	const ctx = await openLibrary(options);
