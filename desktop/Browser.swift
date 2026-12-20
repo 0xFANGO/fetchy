@@ -10,11 +10,15 @@ private let signInDefaults =
   UserDefaults(suiteName: "app.fetchy.desktop.sign-in") ?? .standard
 
 /// Single shared persistent WebKit store for Fetchy's built-in browser so cross-site logins
-/// (e.g. Google OAuth on X / YouTube) share sessions naturally. Isolates by UUID when
-/// `FETCHY_DATA_DIR` is overridden (such as in automated tests).
+/// (e.g. Google OAuth on X / YouTube) share sessions naturally. Isolates by UUID only when
+/// `FETCHY_DATA_DIR` is overridden to a non-default directory (such as in automated tests).
 @MainActor func sharedBrowserStore() -> WKWebsiteDataStore {
+  let defaultDir = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Fetchy")
+    .standardizedFileURL.path
   if let dir = dataDirectoryOverride ?? ProcessInfo.processInfo.environment["FETCHY_DATA_DIR"],
-    !dir.isEmpty
+    !dir.isEmpty,
+    URL(fileURLWithPath: dir).standardizedFileURL.path != defaultDir
   {
     let digest = SHA256.hash(data: Data((dir + "\0shared-browser").utf8))
     let b = Array(digest.prefix(16))

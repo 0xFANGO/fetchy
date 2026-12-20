@@ -122,6 +122,15 @@ export function captureArchivePage(allowLoopback = false) {
 	function xId(href) {
 		return xRoute(href)?.id ?? null;
 	}
+	function xArticleMediaId(href) {
+		const u = clean(href);
+		if (!u || !['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'].includes(u.hostname))
+			return null;
+		return (
+			/^\/(?:[\w]{1,15}|i(?:\/web)?)\/articles?\/(\d+)\/media\/\d+\/?$/.exec(u.pathname)?.[1] ??
+			null
+		);
+	}
 	function xhsId(href) {
 		const u = clean(href);
 		return u && xhsHosts.includes(u.hostname)
@@ -705,6 +714,76 @@ export function captureArchivePage(allowLoopback = false) {
 				root,
 				'[data-testid="article-preview-card"],a[href*="/article/"],a[href*="/articles/"]',
 			).some((el) => !isInQuoteTweet(el));
+		const semanticArticleMarkdown = (root, titleText) => {
+			const blocks = all(root, 'h2,h3,h4,h5,h6,p,blockquote,ul,ol,pre').filter((el) => {
+				if (isInQuoteTweet(el)) return false;
+				if (el.closest('blockquote,ul,ol,pre') && el.closest('blockquote,ul,ol,pre') !== el)
+					return false;
+				return true;
+			});
+			if (!blocks.length) return markdown(root);
+			const out = [];
+			for (const el of blocks) {
+				const tag = el.tagName;
+				const text = markdown(el);
+				if (!text) continue;
+				if (/^H[2-6]$/.test(tag)) {
+					out.push('#'.repeat(Number(tag[1])) + ' ' + text);
+				} else if (tag === 'BLOCKQUOTE') {
+					out.push(
+						text
+							.split('\n')
+							.map((l) => '> ' + l)
+							.join('\n'),
+					);
+				} else if (tag === 'PRE') {
+					out.push('```\n' + text + '\n```');
+				} else {
+					out.push(text);
+				}
+			}
+			const joined = out
+				.join('\n\n')
+				.replace(/\n{3,}/g, '\n\n')
+				.trim();
+			if (joined) return joined;
+			const full = markdown(root);
+			return titleText && full.startsWith('# ' + titleText)
+				? full.slice(titleText.length + 2).trim()
+				: full;
+		};
+		const extractSemanticAuthor = (root, fallbackHandle = '') => {
+			const h1 = query(root, 'h1');
+			const profileLinks = all(root, 'a[href]').filter((link) => {
+				if (isInQuoteTweet(link)) return false;
+				if (h1 && typeof h1.compareDocumentPosition === 'function') {
+					// Keep only header links appearing before the article H1 title.
+					if (!(link.compareDocumentPosition(h1) & 4)) return false;
+				}
+				const u = clean(link.href);
+				return Boolean(
+					u &&
+					['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'].includes(u.hostname) &&
+					/^\/[A-Za-z0-9_]{1,15}\/?$/.test(u.pathname) &&
+					!/^\/(?:home|explore|notifications|messages|i|search|compose|settings|tos|privacy)\/?$/i.test(
+						u.pathname,
+					),
+				);
+			});
+			const texts = [];
+			let handle = fallbackHandle;
+			for (const link of profileLinks) {
+				const t = txt(link).replace(/\s+/g, ' ').trim();
+				if (t && !texts.includes(t)) texts.push(t);
+				const m = /^\/([A-Za-z0-9_]{1,15})\/?$/.exec(clean(link.href)?.pathname || '');
+				if (m && !handle) handle = '@' + m[1];
+			}
+			if (texts.length) {
+				const combined = texts.join(' ');
+				return handle && !combined.includes(handle) ? `${combined} ${handle}`.trim() : combined;
+			}
+			return handle;
+		};
 		const buildXTweet = (
 			tweet,
 			forcedId,
@@ -740,19 +819,32 @@ export function captureArchivePage(allowLoopback = false) {
 					'[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
 					isInQuoteTweet,
 				);
-			const articleRoot = articleView || articleRich || null;
-			const articleBodyRoot = articleRich || articleView || null;
+			const semanticH1 = !articleView && !articleRich ? ownOne(tweet, 'h1', isInQuoteTweet) : null;
+			const isSemanticArticle = Boolean(
+				semanticH1 &&
+				all(tweet, 'h2,h3,p,blockquote,li,pre').filter((el) => !isInQuoteTweet(el)).length >= 1,
+			);
+			const articleRoot = articleView || articleRich || (isSemanticArticle ? tweet : null);
+			const articleBodyRoot = articleRich || articleView || (isSemanticArticle ? tweet : null);
 			const articleCard = !articleRoot && hasOwnArticleCard(tweet);
 			const body = ownOne(tweet, '[data-testid="tweetText"]', isInQuote);
 			const authorEl =
 				ownOne(tweet, '[data-testid="User-Name"]', isInQuote) ||
 				(forcedId && primary ? ownOne(primary, '[data-testid="User-Name"]', isInQuote) : null);
-			const author = cleanAuthor(txt(authorEl));
+			const routeHandle = /^\/([A-Za-z0-9_]{1,15})\/(?:status|articles?)\//.exec(url.pathname)?.[1];
+			const author =
+				cleanAuthor(txt(authorEl)) ||
+				(isSemanticArticle
+					? extractSemanticAuthor(tweet, routeHandle ? '@' + routeHandle : '')
+					: routeHandle
+						? '@' + routeHandle
+						: '');
 			const articleTitleEl =
 				ownOne(articleRoot || tweet, '[data-testid="twitter-article-title"]', isInQuoteTweet) ||
 				(forcedId && primary && articleRoot
 					? ownOne(primary, '[data-testid="twitter-article-title"]', isInQuoteTweet)
 					: null) ||
+				semanticH1 ||
 				query(articleRoot, 'h1');
 			const titleText =
 				txt(articleTitleEl) ||
@@ -762,7 +854,11 @@ export function captureArchivePage(allowLoopback = false) {
 				...rawPost('x', id, canonicalUrl, titleText, author),
 				visitUrl: forcedUrl || a?.href || canonicalUrl,
 			};
-			const articleMarkdown = articleBodyRoot ? markdown(articleBodyRoot) : '';
+			const articleMarkdown = articleBodyRoot
+				? isSemanticArticle
+					? semanticArticleMarkdown(articleBodyRoot, titleText)
+					: markdown(articleBodyRoot)
+				: '';
 			const tweetText = txt(body);
 			entry.body = articleRoot ? articleMarkdown || tweetText : tweetText;
 			entry.bodyFormat = articleRoot ? 'markdown' : 'text';
@@ -811,6 +907,7 @@ export function captureArchivePage(allowLoopback = false) {
 		};
 		const bookmark = /^\/i\/bookmarks(?:\/(\d+))?\/?$/.exec(url.pathname);
 		const primary = query(document, '[data-testid="primaryColumn"]') || query(document, 'main');
+		if (bookmark && !primary) return unsupported('source_not_ready');
 		if (bookmark && primary) {
 			const entries = [];
 			for (const tweet of all(primary, 'article[data-testid="tweet"]')) {
@@ -839,6 +936,7 @@ export function captureArchivePage(allowLoopback = false) {
 			};
 		}
 		const route = xRoute(url.href);
+		if (route && !primary) return unsupported('source_not_ready');
 		if (route && primary) {
 			const {id, kind: routeKind} = route;
 			const tweets = all(primary, 'article[data-testid="tweet"]');
@@ -856,16 +954,31 @@ export function captureArchivePage(allowLoopback = false) {
 					primary,
 					'[data-testid="twitterArticleReadView"],[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
 				);
+			const semanticArticle =
+				!tweet && !standaloneArticle
+					? all(primary, 'article').find((el) => {
+							const hasMatchingLink = all(el, 'a[href]').some(
+								(link) =>
+									!isInQuoteTweet(link) &&
+									(xId(link.href) === id || xArticleMediaId(link.href) === id),
+							);
+							const hasHeading = Boolean(ownOne(el, 'h1', isInQuoteTweet));
+							const hasBlocks =
+								all(el, 'h2,h3,p,blockquote,li,pre').filter((n) => !isInQuoteTweet(n)).length >= 1;
+							return hasHeading && hasBlocks && (hasMatchingLink || routeKind === 'article');
+						}) || null
+					: null;
 			const targetNode =
 				tweet ||
+				standaloneArticle ||
+				semanticArticle ||
 				(routeKind === 'article' &&
-					(standaloneArticle ||
-						tweets.find((el) =>
-							query(
-								el,
-								'[data-testid="twitterArticleReadView"],[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
-							),
-						)));
+					tweets.find((el) =>
+						query(
+							el,
+							'[data-testid="twitterArticleReadView"],[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+						),
+					));
 			if (!targetNode) return unsupported('source_not_ready');
 			const expandBtn = all(targetNode, 'button[data-testid="tweet-text-show-more-link"]').find(
 				(el) => !isInQuoteTweet(el) && el.getAttribute?.('data-fetchy-expanded') !== '1',

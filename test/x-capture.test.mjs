@@ -1285,3 +1285,62 @@ test('Finding 11: X HTML parsing extracts all tweetPhoto images and detail enric
 		saved.attachments.every((a) => typeof a.path === 'string' && a.path.startsWith('media/')),
 	);
 });
+
+test('semantic X Article on /status/<id> without data-testid or <time> captures full Markdown and media', () => {
+	const id = '2133895635560771866';
+	const href = `https://x.com/antiAIvo/status/${id}`;
+	const dom = el('main', {}, [
+		el('article', {}, [
+			el('div', {}, [
+				el('img', {src: 'https://pbs.twimg.com/profile_images/2043/avatar_normal.jpg'}),
+				el('a', {href: '/antiAIvo'}, ['Author Name']),
+				el('a', {href: '/antiAIvo'}, ['@antiAIvo']),
+			]),
+			el('div', {}, [
+				el('a', {href: `/antiAIvo/article/${id}/media/2133567684046647296`}, [
+					el('img', {
+						src: 'https://pbs.twimg.com/media/HZv0gSfacAAvrtT?format=jpg&name=medium',
+						alt: 'Cover',
+					}),
+				]),
+				el('h1', {}, ['Context Engineering From Scratch']),
+				el('p', {}, ['First paragraph explaining context engineering.']),
+				el('h2', {}, ['Section One']),
+				el('blockquote', {}, ['Key insight blockquote.']),
+				el('ul', {}, [el('li', {}, ['Item A']), el('li', {}, ['Item B'])]),
+				el('a', {href: `/antiAIvo/article/${id}/media/2133572861201989632`}, [
+					el('img', {src: 'https://pbs.twimg.com/media/HZv5No5bwAAwzkt.jpg', alt: 'Diagram'}),
+				]),
+			]),
+			el('div', {}, [el('a', {href: `/antiAIvo/status/${id}`}, ['20:02 · Dec 18, 2026'])]),
+		]),
+	]);
+	const snap = runCapture(href, dom);
+	assert.equal(snap.type, 'post');
+	assert.equal(snap.entry.platform, 'x');
+	assert.equal(snap.entry.id, id);
+	assert.equal(snap.entry.kind, 'article');
+	assert.equal(snap.entry.bodyFormat, 'markdown');
+	assert.equal(snap.entry.bodyComplete, true);
+	assert.equal(snap.entry.title, 'Context Engineering From Scratch');
+	assert.match(snap.entry.author, /@antiAIvo/);
+	assert.match(snap.entry.body, /First paragraph explaining context engineering\./);
+	assert.match(snap.entry.body, /## Section One/);
+	assert.match(snap.entry.body, /> Key insight blockquote\./);
+	assert.match(snap.entry.body, /- Item A/);
+	assert.equal(snap.entry.attachments.length, 2);
+	assert.equal(
+		snap.entry.attachments[0].url,
+		'https://pbs.twimg.com/media/HZv0gSfacAAvrtT?format=jpg&name=orig',
+	);
+	assert.equal(snap.entry.attachments[1].url, 'https://pbs.twimg.com/media/HZv5No5bwAAwzkt.jpg');
+
+	// Unhydrated X status/bookmarks SPA shell without <main> must return source_not_ready, never unsupported_page.
+	const emptyShell = el('div', {id: 'react-root'}, []);
+	const statusShell = runCapture(href, emptyShell);
+	assert.equal(statusShell.type, 'unsupported');
+	assert.equal(statusShell.reason, 'source_not_ready');
+	const bookmarksShell = runCapture('https://x.com/i/bookmarks', emptyShell);
+	assert.equal(bookmarksShell.type, 'unsupported');
+	assert.equal(bookmarksShell.reason, 'source_not_ready');
+});
