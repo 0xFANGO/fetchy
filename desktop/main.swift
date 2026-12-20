@@ -133,7 +133,8 @@ func otherWindowInstance() -> NSRunningApplication? {
   private func installKeyMonitor() {
     keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self, let win = self.window, NSApp.keyWindow === win,
-        win.attachedSheet == nil, self.state.pane == .downloads
+        win.attachedSheet == nil,
+        self.state.pane == .downloads || self.state.pane == .collections
       else { return event }
 
       let isEditingText = (win.firstResponder is NSTextView) || (win.firstResponder is NSTextField)
@@ -145,8 +146,10 @@ func otherWindowInstance() -> NSRunningApplication? {
         self.state.quickLookToken += 1
         return nil
       }
-      // ⌘V -> Global Paste-to-Download
-      if flags == .command && event.charactersIgnoringModifiers?.lowercased() == "v" {
+      // ⌘V -> Global Paste-to-Download (Downloads pane only)
+      if self.state.pane == .downloads && flags == .command
+        && event.charactersIgnoringModifiers?.lowercased() == "v"
+      {
         self.state.pasteAndDownloadFromClipboard()
         return nil
       }
@@ -263,7 +266,7 @@ func otherWindowInstance() -> NSRunningApplication? {
   @objc func performFind(_ sender: Any?) {
     bringMainWindowToFront()
     switch state.pane {
-    case .downloads:
+    case .downloads, .collections:
       state.focusSearchToken += 1
     case .browser:
       state.findInPageToken += 1
@@ -274,6 +277,11 @@ func otherWindowInstance() -> NSRunningApplication? {
 
   @objc func showDownloadsPane(_ sender: Any?) {
     state.pane = .downloads
+    bringMainWindowToFront()
+  }
+
+  @objc func showCollectionsPane(_ sender: Any?) {
+    state.pane = .collections
     bringMainWindowToFront()
   }
 
@@ -288,12 +296,12 @@ func otherWindowInstance() -> NSRunningApplication? {
   }
 
   @objc func triggerQuickLook(_ sender: Any?) {
-    guard state.pane == .downloads else { return }
+    guard state.pane == .downloads || state.pane == .collections else { return }
     state.quickLookToken += 1
   }
 
   @objc func toggleInspector(_ sender: Any?) {
-    guard state.pane == .downloads else { return }
+    guard state.pane == .downloads || state.pane == .collections else { return }
     state.toggleInspectorToken += 1
   }
 
@@ -615,11 +623,14 @@ func otherWindowInstance() -> NSRunningApplication? {
   let downloadsTab = viewMenu.addItem(
     withTitle: "下载", action: #selector(Application.showDownloadsPane(_:)), keyEquivalent: "1")
   downloadsTab.target = delegate
+  let collectionsTab = viewMenu.addItem(
+    withTitle: "收藏夹", action: #selector(Application.showCollectionsPane(_:)), keyEquivalent: "2")
+  collectionsTab.target = delegate
   let browserTab = viewMenu.addItem(
-    withTitle: "浏览器", action: #selector(Application.showBrowserPane(_:)), keyEquivalent: "2")
+    withTitle: "浏览器", action: #selector(Application.showBrowserPane(_:)), keyEquivalent: "3")
   browserTab.target = delegate
   let accountsTab = viewMenu.addItem(
-    withTitle: "账号", action: #selector(Application.showAccountsPane(_:)), keyEquivalent: "3")
+    withTitle: "账号", action: #selector(Application.showAccountsPane(_:)), keyEquivalent: "4")
   accountsTab.target = delegate
   viewMenu.addItem(.separator())
   let quickLookItem = viewMenu.addItem(
