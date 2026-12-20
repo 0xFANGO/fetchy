@@ -654,6 +654,11 @@ private final class WeakCollectionsScriptHandler: NSObject, WKScriptMessageHandl
   }
 }
 
+private final class SilentSyncWindow: NSWindow {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
 private struct InterceptedCollectionPayload {
   let url: String
   let status: Int
@@ -1000,16 +1005,45 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
       view.topAnchor.constraint(equalTo: container.topAnchor),
       view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
     ])
-    let win = NSWindow(
-      contentRect: NSRect(x: -12000, y: -12000, width: 1280, height: 860),
+    let mainWin = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 400 })
+    let visibleScreen = mainWin?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+      ?? NSRect(x: 80, y: 80, width: 1280, height: 860)
+    let winFrame: NSRect
+    if let mainWin {
+      // Position directly behind the main Fetchy window so macOS WindowServer treats the
+      // WKWebView as non-occluded (allowing IntersectionObserver & virtualized scrolling to run)
+      // while remaining completely invisible and non-interactive to the user.
+      winFrame = NSRect(
+        x: mainWin.frame.minX + 10,
+        y: mainWin.frame.minY + 10,
+        width: min(1280, max(960, mainWin.frame.width - 20)),
+        height: min(860, max(680, mainWin.frame.height - 20)))
+    } else {
+      winFrame = NSRect(
+        x: visibleScreen.minX + 20,
+        y: visibleScreen.minY + 20,
+        width: min(1280, visibleScreen.width),
+        height: min(860, visibleScreen.height))
+    }
+    let win = SilentSyncWindow(
+      contentRect: winFrame,
       styleMask: [.borderless],
       backing: .buffered,
       defer: false)
     win.isReleasedWhenClosed = false
-    win.alphaValue = 0.0
+    win.alphaValue = 0.01
+    win.backgroundColor = .clear
+    win.isOpaque = false
+    win.hasShadow = false
     win.ignoresMouseEvents = true
+    win.isExcludedFromWindowsMenu = true
+    win.collectionBehavior = [.transient, .ignoresCycle]
     win.contentView = container
-    win.orderBack(nil)
+    if let mainWin {
+      win.order(.below, relativeTo: mainWin.windowNumber)
+    } else {
+      win.orderBack(nil)
+    }
     self.offscreenWindow = win
   }
 
@@ -1314,39 +1348,69 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
       _ = try? await runPageTools(action: "advance", input: ["fromTop": false])
       return
     }
-    // Step smoothly down to the true bottom of both the document and any inner infinite-scroll
-    // container so X's tall tweet timeline (~5000px per 20 items) and XHS waterfall grids
-    // actually reach their IntersectionObserver / scroll sentinel and fire the next API page.
-    for step in 0..<3 {
-      let fraction = step == 2 ? 1.0 : (step == 0 ? 0.55 : 0.85)
-      let script = """
-        (() => {
-          const frac = \(fraction);
-          const docEl = document.scrollingElement || document.documentElement || document.body;
-          if (docEl) {
-            const maxY = Math.max(0, (docEl.scrollHeight || 0) - (window.innerHeight || 860));
-            const nextY = frac >= 1.0 ? (docEl.scrollHeight || maxY) : Math.max(window.scrollY || 0, Math.round(maxY * frac));
-            window.scrollTo({ top: nextY, behavior: 'auto' });
-            docEl.scrollTop = nextY;
+    // Walk up from feed items to find the real overflow-y scroll container (matching
+    // extension/capture-page.mjs advanceArchivePage) and sweep incrementally so both
+    // X's virtualized timeline (~5000px per 20 tweets) and Xiaohongshu's waterfall grid
+    // trigger their IntersectionObserver / scroll sentinels cleanly.
+    let stepScript = """
+      (() => {
+        const width = window.innerWidth || 1280;
+        const panels = Array.from(document.querySelectorAll('.tab-content-item')).map((panel) => {
+          const r = panel.getBoundingClientRect();
+          return { panel, overlap: Math.max(0, Math.min(width, r.right) - Math.max(0, r.left)), height: r.height || 0 };
+        });
+        const visiblePanels = panels.filter((p) => p.overlap > width / 2 && p.height > 20);
+        const ranked = (visiblePanels.length ? visiblePanels : panels).sort((a, b) => b.overlap - a.overlap || b.height - a.height);
+        const root = ranked[0]?.overlap > width / 2 ? ranked[0].panel : document;
+        const docEl = document.scrollingElement || document.documentElement || document.body;
+        let scrolling = docEl;
+        const seed = root.querySelector('.feeds-container,.note-item,[data-testid="primaryColumn"],article[data-testid="tweet"]') || root;
+        for (let p = seed; p && p.nodeType === 1; p = p.parentElement) {
+          if (p.scrollHeight > p.clientHeight + 20 && p.clientHeight > 0 && /^(?:scroll|auto|overlay)$/.test(getComputedStyle(p).overflowY)) {
+            scrolling = p;
+            break;
           }
-          const containers = Array.from(document.querySelectorAll('main, .feeds-container, .tab-content-item, [data-testid="primaryColumn"]'));
-          for (const el of containers) {
-            if (el && el.scrollHeight > el.clientHeight + 80) {
-              const target = frac >= 1.0 ? el.scrollHeight : Math.round((el.scrollHeight - el.clientHeight) * frac);
-              if (target > el.scrollTop) {
-                el.scrollTop = target;
-                el.dispatchEvent(new Event('scroll', { bubbles: true }));
-              }
-            }
+        }
+        const before = scrolling === docEl ? (window.scrollY || docEl.scrollTop || 0) : scrolling.scrollTop;
+        const viewH = scrolling === docEl ? (window.innerHeight || 860) : scrolling.clientHeight;
+        const maxTop = Math.max(0, (scrolling.scrollHeight || 0) - viewH);
+        const step = Math.max(420, Math.round(viewH * 0.88));
+        const nextTop = Math.min(maxTop, before + step);
+        if (scrolling === docEl) {
+          window.scrollTo({ top: nextTop, behavior: 'auto' });
+          docEl.scrollTop = nextTop;
+        } else {
+          scrolling.scrollTop = nextTop;
+          scrolling.dispatchEvent(new Event('scroll', { bubbles: true }));
+        }
+        window.dispatchEvent(new Event('scroll'));
+        const atBottom = nextTop >= maxTop - 40;
+        if (atBottom) {
+          const cards = root.querySelectorAll('article[data-testid="tweet"], .note-item');
+          const last = cards.length ? cards[cards.length - 1] : null;
+          if (last && typeof last.scrollIntoView === 'function') {
+            last.scrollIntoView({ block: 'end', behavior: 'auto' });
+          }
+          if (scrolling === docEl) {
+            window.scrollBy(0, 240);
+          } else {
+            scrolling.scrollTop = scrolling.scrollHeight;
+            scrolling.dispatchEvent(new Event('scroll', { bubbles: true }));
           }
           window.dispatchEvent(new Event('scroll'));
-          return true;
-        })()
-        """
-      _ = try? await webView.evaluateJavaScript(script)
-      if step < 2 {
-        try? await Task.sleep(nanoseconds: 320_000_000)
+        }
+        return { atBottom, moved: nextTop > before + 4 };
+      })()
+      """
+    for step in 0..<10 {
+      if Task.isCancelled || trippedRisk != nil || !pendingPayloads.isEmpty { break }
+      let info = try? await webView.evaluateJavaScript(stepScript) as? [String: Any]
+      let atBottom = (info?["atBottom"] as? Bool) ?? false
+      let moved = (info?["moved"] as? Bool) ?? false
+      if atBottom || (!moved && step >= 2) {
+        break
       }
+      try? await Task.sleep(nanoseconds: 240_000_000)
     }
   }
 
@@ -2167,6 +2231,7 @@ final class CollectionsModel: ObservableObject {
     var params: [String: Any] = [
       "force": force,
       "mode": mode,
+      "maxPages": mode == "backfill" ? 5 : 5,
     ]
     if let folderId, !folderId.isEmpty { params["folderId"] = folderId }
     guard let data = try? JSONSerialization.data(withJSONObject: params) else {
@@ -2637,8 +2702,12 @@ struct CollectionsView: View {
           }
         } label: {
           HStack(spacing: 4) {
-            Image(systemName: "clock.arrow.circlepath")
-              .font(.caption)
+            if model.isSyncing && model.syncingPlatform == backfillTarget.platform {
+              ProgressView().controlSize(.mini)
+            } else {
+              Image(systemName: "clock.arrow.circlepath")
+                .font(.caption)
+            }
             Text("加载更多历史")
               .font(.caption.weight(.medium))
           }
@@ -2646,7 +2715,7 @@ struct CollectionsView: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .disabled(model.isSyncing)
-        .help("从上次保存的游标继续向后补录历史收藏")
+        .help("继续补录「\(backfillTarget.folder.name)」的历史收藏")
       }
 
       // Sync All button
