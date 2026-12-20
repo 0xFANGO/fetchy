@@ -60,8 +60,15 @@ func otherWindowInstance() -> NSRunningApplication? {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
       return
     }
+    let defaultDataDir = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/Application Support/Fetchy")
+      .standardizedFileURL.path
     let defaults =
-      (dataDirectoryOverride ?? ProcessInfo.processInfo.environment["FETCHY_DATA_DIR"]).flatMap { path in
+      (dataDirectoryOverride ?? ProcessInfo.processInfo.environment["FETCHY_DATA_DIR"]).flatMap {
+        path -> UserDefaults? in
+        guard !path.isEmpty,
+          URL(fileURLWithPath: path).standardizedFileURL.path != defaultDataDir
+        else { return nil }
         let key = SHA256.hash(data: Data(path.utf8)).prefix(16).map { String(format: "%02x", $0) }
           .joined()
         return UserDefaults(suiteName: "app.fetchy.desktop." + key)

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chmod, copyFile, mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
+import {chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -192,4 +192,78 @@ test('doctor rejects a successful process that reports no version', doctorOption
 	const result = await fixture.run();
 	assert.equal(result.code, 1);
 	assert.match(result.stdout, /MISSING\s+FFmpeg\s+.*no version reported/);
+});
+
+test('pinned Node.js 26.15.1 runtime version and SHA-256 stay aligned across build, desktop, and workflows', async () => {
+	const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+	const [buildDesktop, runtimeManager, releaseYml, ciYml, pkgRaw] = await Promise.all([
+		readFile(path.join(repoRoot, 'scripts/build-desktop.mjs'), 'utf8'),
+		readFile(path.join(repoRoot, 'desktop/RuntimeManager.swift'), 'utf8'),
+		readFile(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8'),
+		readFile(path.join(repoRoot, '.github/workflows/ci.yml'), 'utf8'),
+		readFile(path.join(repoRoot, 'package.json'), 'utf8'),
+	]);
+
+	const pkg = JSON.parse(pkgRaw);
+	assert.equal(pkg.engines?.node, '>=22.13.0');
+	assert.match(ciYml, /node:\s*\[26,\s*22\]/);
+	assert.match(releaseYml, /node-version:\s*26\b/);
+
+	const expectedVersion = 'v26.15.1';
+	const expectedArchive = `node-${expectedVersion}-darwin-arm64.tar.gz`;
+	const expectedUrl = `https://nodejs.org/dist/${expectedVersion}/${expectedArchive}`;
+	const expectedArchiveSha = '61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515';
+	const expectedBinarySha = '7bc30ef77e903a8c55b5a37593066215598f18069d0f054d4b90db5011749470';
+	const expectedMember = `node-${expectedVersion}-darwin-arm64/bin/node`;
+
+	// 1. scripts/build-desktop.mjs
+	const buildNodeBlock = buildDesktop.match(/\{\s*name:\s*'node',[\s\S]*?\}/)?.[0];
+	assert.ok(buildNodeBlock, 'scripts/build-desktop.mjs must define a pinned node entry');
+	const buildCacheFile = buildNodeBlock.match(/cacheFile:\s*'([^']+)'/)?.[1];
+	const buildUrl = buildNodeBlock.match(/url:\s*'([^']+)'/)?.[1];
+	const buildSha = buildNodeBlock.match(/sha256:\s*'([0-9a-f]{64})'/)?.[1];
+	const buildBinSha = buildNodeBlock.match(/binarySha256:\s*'([0-9a-f]{64})'/)?.[1];
+	const buildMember = buildNodeBlock.match(/member:\s*'([^']+)'/)?.[1];
+
+	assert.equal(buildCacheFile, expectedArchive);
+	assert.equal(buildUrl, expectedUrl);
+	assert.equal(buildSha, expectedArchiveSha);
+	assert.equal(buildBinSha, expectedBinarySha);
+	assert.equal(buildMember, expectedMember);
+
+	// 2. desktop/RuntimeManager.swift
+	const swiftNodeBlock = runtimeManager.match(
+		/static let node = PinnedRuntimeArtifact\([\s\S]*?\n  \)/,
+	)?.[0];
+	assert.ok(swiftNodeBlock, 'desktop/RuntimeManager.swift must define PinnedRuntimeCatalog.node');
+	const swiftDisplayName = swiftNodeBlock.match(/displayName:\s*"([^"]+)"/)?.[1];
+	const swiftVersion = swiftNodeBlock.match(/version:\s*"([^"]+)"/)?.[1];
+	const swiftUrl = swiftNodeBlock.match(/URL\(string:\s*"([^"]+)"\)/)?.[1];
+	const swiftSha = swiftNodeBlock.match(/sha256:\s*"([0-9a-f]{64})"/)?.[1];
+	const swiftMember = swiftNodeBlock.match(/memberPath:\s*"([^"]+)"/)?.[1];
+
+	assert.equal(swiftDisplayName, `Node.js ${expectedVersion.slice(1)}`);
+	assert.equal(swiftVersion, expectedVersion);
+	assert.equal(swiftUrl, buildUrl);
+	assert.equal(swiftSha, buildSha);
+	assert.equal(swiftMember, buildMember);
+
+	// 3. .github/workflows/release.yml
+	const releaseUrl = releaseYml.match(
+		/"(https:\/\/nodejs\.org\/dist\/v[\d.]+\/node-v[\d.]+-darwin-arm64\.tar\.gz)"/,
+	)?.[1];
+	const releaseArchiveSha = releaseYml.match(
+		/"([0-9a-f]{64})  (node-v[\d.]+-darwin-arm64\.tar\.gz)"/,
+	);
+	const releaseMember = releaseYml.match(
+		/tar -xzf [^\n]+ (node-v[\d.]+-darwin-arm64\/bin\/node)/,
+	)?.[1];
+	const releaseBinSha = releaseYml.match(/"([0-9a-f]{64})  node"/)?.[1];
+
+	assert.equal(releaseUrl, buildUrl);
+	assert.ok(releaseArchiveSha, 'release.yml must verify node tarball SHA-256');
+	assert.equal(releaseArchiveSha[1], buildSha);
+	assert.equal(releaseArchiveSha[2], buildCacheFile);
+	assert.equal(releaseMember, buildMember);
+	assert.equal(releaseBinSha, buildBinSha);
 });

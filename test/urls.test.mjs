@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {normalizeUrl, resolveTarget} from '../src/urls.mjs';
+import {browserPostTarget} from '../src/sites/page-posts.mjs';
 
 test('sample identities and timestamps survive normalization without tracking', () => {
 	assert.deepEqual(normalizeUrl('https://www.youtube.com/watch?v=EWvNQjAaOHw&t=4538s'), {
@@ -86,6 +87,19 @@ test('X requires a single post URL on an exact site host', () => {
 	for (const host of ['x.com.example.org', 'not-twitter.com']) {
 		assert.throws(() => normalizeUrl(`https://${host}/example/status/123`), {
 			code: 'unsupported_platform',
+		});
+	}
+	for (const articlePath of [
+		'/USGSVolcanoes/article/1600252502217211904',
+		'/i/article/1600252502217211904',
+		'/i/articles/1600252502217211904',
+	]) {
+		assert.throws(() => normalizeUrl(`https://x.com${articlePath}`), {code: 'invalid_url'});
+		assert.deepEqual(browserPostTarget(new URL(`https://x.com${articlePath}?s=20`)), {
+			platform: 'x',
+			id: '1600252502217211904',
+			url: `https://x.com${articlePath}`,
+			pageOnly: true,
 		});
 	}
 });

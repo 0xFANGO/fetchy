@@ -36,6 +36,14 @@ export function captureArchivePage(allowLoopback = false) {
 		if (typeof raw !== 'string' || !raw) return null;
 		const u = clean(raw.replace(/^http:\/\//i, 'https://'));
 		if (!u) return null;
+		if (u.hostname === 'pbs.twimg.com' && u.pathname.startsWith('/media/')) {
+			if (/:(?:small|medium|large|thumb|orig)$/i.test(u.pathname)) {
+				u.pathname = u.pathname.replace(/:(?:small|medium|large|thumb|orig)$/i, '');
+				u.searchParams.set('name', 'orig');
+			} else if (u.searchParams.has('name') || u.searchParams.has('format')) {
+				u.searchParams.set('name', 'orig');
+			}
+		}
 		if (domains.some((d) => isHost(u.hostname, d))) return u.href;
 		if (
 			xhsHosts.includes(url.hostname) &&
@@ -58,17 +66,28 @@ export function captureArchivePage(allowLoopback = false) {
 		const src = imgUrl(raw, domains);
 		return src ? {kind, url: src, alt} : {kind, missing: true, alt};
 	}
-	function collectDomMedia(root, selector, domains) {
+	function collectDomMedia(
+		root,
+		selector,
+		domains,
+		{excludeQuoteLinks = false, skipBlobVideo = false, excludeVideoThumbs = false} = {},
+	) {
 		const result = [],
 			seen = new Set();
+		const skipSelector = excludeQuoteLinks
+			? 'aside,nav,footer,[aria-hidden="true"],[data-testid="quoteTweet"],div[role="link"],[data-testid="UserAvatar-Container"],[data-testid^="UserAvatar-Container"]'
+			: 'aside,nav,footer,[aria-hidden="true"],[data-testid="quoteTweet"],[data-testid="UserAvatar-Container"],[data-testid^="UserAvatar-Container"]';
 		for (const n of all(root, selector)) {
+			if (n.closest(skipSelector)) continue;
+			if (n.tagName === 'IMG' && n.closest('video')) continue;
 			if (
+				excludeVideoThumbs &&
+				n.tagName === 'IMG' &&
 				n.closest(
-					'aside,nav,footer,[aria-hidden="true"],[data-testid="quoteTweet"],[data-testid="UserAvatar-Container"]',
+					'[data-testid="videoComponent"],[data-testid="videoPlayer"],[data-testid="videoPreview"]',
 				)
 			)
 				continue;
-			if (n.tagName === 'IMG' && n.closest('video')) continue;
 			const kind = n.tagName === 'VIDEO' ? 'video' : 'image';
 			const src =
 				n.currentSrc ||
@@ -76,6 +95,13 @@ export function captureArchivePage(allowLoopback = false) {
 				query(n, 'source[src]')?.src ||
 				n.getAttribute('data-original') ||
 				n.getAttribute('data-src');
+			if (kind === 'video' && skipBlobVideo && (!src || /^blob:/i.test(src))) continue;
+			if (
+				kind === 'image' &&
+				typeof src === 'string' &&
+				/pbs\.twimg\.com\/(?:profile_images|profile_banners|emoji|hashflags)\//i.test(src)
+			)
+				continue;
 			const a = media(kind, src, domains, n.getAttribute('alt') || '');
 			if (a.url && seen.has(a.url)) continue;
 			if (a.url) seen.add(a.url);
@@ -83,11 +109,27 @@ export function captureArchivePage(allowLoopback = false) {
 		}
 		return result;
 	}
-	function xId(href) {
+	function xRoute(href) {
 		const u = clean(href);
-		return u && ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'].includes(u.hostname)
-			? /^\/(?:[\w]{1,15}|i\/web)\/status\/(\d+)\/?$/.exec(u.pathname)?.[1]
-			: null;
+		if (!u || !['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'].includes(u.hostname))
+			return null;
+		const status = /^\/(?:[\w]{1,15}|i\/web)\/status\/(\d+)\/?$/.exec(u.pathname);
+		if (status) return {kind: 'status', id: status[1]};
+		const article = /^\/(?:[\w]{1,15}|i(?:\/web)?)\/articles?\/(\d+)\/?$/.exec(u.pathname);
+		if (article) return {kind: 'article', id: article[1]};
+		return null;
+	}
+	function xId(href) {
+		return xRoute(href)?.id ?? null;
+	}
+	function xArticleMediaId(href) {
+		const u = clean(href);
+		if (!u || !['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'].includes(u.hostname))
+			return null;
+		return (
+			/^\/(?:[\w]{1,15}|i(?:\/web)?)\/articles?\/(\d+)\/media\/\d+\/?$/.exec(u.pathname)?.[1] ??
+			null
+		);
 	}
 	function xhsId(href) {
 		const u = clean(href);
@@ -127,8 +169,8 @@ export function captureArchivePage(allowLoopback = false) {
 			if (n.nodeType === 3) return n.textContent || '';
 			if (
 				n.nodeType !== 1 ||
-				n.matches(
-					'script,style,aside,nav,footer,figure,button,form,[hidden],[aria-hidden="true"],.comments,.CommentTopbar,[data-testid="tweet"]',
+				n.matches?.(
+					'script,style,aside,nav,footer,figure,button,form,[hidden],[aria-hidden="true"],.comments,.CommentTopbar,[data-testid="tweet"],[data-testid="twitter-article-title"]',
 				)
 			)
 				return '';
@@ -137,12 +179,41 @@ export function captureArchivePage(allowLoopback = false) {
 			const content = Array.from(n.childNodes).map(line).join('');
 			if (tag === 'A') {
 				const href = clean(n.href);
-				return href ? '[' + content.trim() + '](' + href.href + ')' : content;
+				const label = content.trim();
+				return href && label ? '[' + label + '](' + href.href + ')' : content;
 			}
 			if (/^H[1-6]$/.test(tag))
 				return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + content.trim() + '\n\n';
-			if (['P', 'DIV', 'LI', 'BLOCKQUOTE', 'SECTION', 'PRE'].includes(tag))
-				return '\n' + content.trim() + '\n';
+			if (n.matches?.('.longform-header-one')) return '\n\n# ' + content.trim() + '\n\n';
+			if (n.matches?.('.longform-header-two')) return '\n\n## ' + content.trim() + '\n\n';
+			if (tag === 'BLOCKQUOTE' || n.matches?.('.longform-blockquote')) {
+				const text = content.trim();
+				return text
+					? '\n\n' +
+							text
+								.split('\n')
+								.map((l) => '> ' + l)
+								.join('\n') +
+							'\n\n'
+					: '';
+			}
+			if (tag === 'LI' || n.matches?.('.longform-unordered-list-item')) {
+				const text = content.trim();
+				return text ? '- ' + text + '\n' : '';
+			}
+			if (n.matches?.('.longform-ordered-list-item')) {
+				const text = content.trim();
+				return text ? '1. ' + text + '\n' : '';
+			}
+			if (tag === 'PRE') {
+				const text = content.trim();
+				return text ? '\n\n```\n' + text + '\n```\n\n' : '';
+			}
+			if (['UL', 'OL'].includes(tag)) {
+				const text = content.trim();
+				return text ? '\n\n' + text + '\n\n' : '';
+			}
+			if (['P', 'DIV', 'SECTION', 'ARTICLE'].includes(tag)) return '\n' + content.trim() + '\n';
 			return content;
 		}
 		return Array.from(root.childNodes)
@@ -213,13 +284,185 @@ export function captureArchivePage(allowLoopback = false) {
 			entry.bodyComplete = typeof note.desc === 'string';
 			const domains = ['xhscdn.com', 'xhsimg.com', 'xiaohongshu.com'];
 			if (note.type === 'video') {
-				const streams = Object.values(note.video?.media?.stream || {})
-					.flat()
-					.filter((v) => v?.masterUrl);
-				streams.sort(
-					(a, b) => Number(b.width) * Number(b.height) - Number(a.width) * Number(a.height),
+				const nonNeg = (value) => {
+					if ((typeof value !== 'number' && typeof value !== 'string') || value === '') return null;
+					const n = Number(value);
+					return Number.isFinite(n) && n >= 0 ? n : null;
+				};
+				const audioCodecState = (value) => {
+					if (typeof value !== 'string') return 'unknown';
+					const cleaned = value.trim();
+					if (!cleaned || /^(?:none|no|null|mute|muted|silent)$/i.test(cleaned)) return 'absent';
+					return 'present';
+				};
+				const streamAudioScore = (item, family) => {
+					let hasExplicitNo = false;
+					let hasExplicitYes = false;
+					if (
+						item.hasAudio === false ||
+						item.videoOnly === true ||
+						item.noAudio === true ||
+						item.mute === true ||
+						item.muted === true ||
+						item.audio === false ||
+						item.audioStream === false ||
+						(item.audioFileId !== undefined && item.audioFileId !== null && item.audioFileId !== '')
+					) {
+						hasExplicitNo = true;
+					}
+					if (item.hasAudio === true || item.audio === true || item.audioStream === true) {
+						hasExplicitYes = true;
+					}
+					const codecState = audioCodecState(item.audioCodec);
+					if (codecState === 'absent') hasExplicitNo = true;
+					else if (codecState === 'present') hasExplicitYes = true;
+					const audioBitrate = nonNeg(item.audioBitrate);
+					if (audioBitrate === 0) hasExplicitNo = true;
+					else if (audioBitrate !== null && audioBitrate > 0) hasExplicitYes = true;
+					const audioChannels = nonNeg(item.audioChannels);
+					if (audioChannels === 0) hasExplicitNo = true;
+					else if (audioChannels !== null && audioChannels > 0) hasExplicitYes = true;
+					for (const nested of [item.audio, item.audioStream]) {
+						if (typeof nested === 'string') {
+							const trimmed = nested.trim();
+							if (/^https?:\/\//i.test(trimmed) || /^(?:none|no|null|false)$/i.test(trimmed)) {
+								hasExplicitNo = true;
+							} else if (trimmed) {
+								hasExplicitYes = true;
+							}
+						} else if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+							if (
+								(typeof nested.masterUrl === 'string' && nested.masterUrl) ||
+								(typeof nested.url === 'string' && nested.url) ||
+								(typeof nested.src === 'string' && nested.src)
+							) {
+								hasExplicitNo = true;
+							} else {
+								const nestedCodec = audioCodecState(nested.codec ?? nested.audioCodec);
+								if (nestedCodec === 'absent') hasExplicitNo = true;
+								else if (nestedCodec === 'present') hasExplicitYes = true;
+								const nestedBitrate = nonNeg(nested.bitrate ?? nested.audioBitrate);
+								if (nestedBitrate === 0) hasExplicitNo = true;
+								else if (nestedBitrate !== null && nestedBitrate > 0) hasExplicitYes = true;
+								const nestedChannels = nonNeg(nested.channels ?? nested.audioChannels);
+								if (nestedChannels === 0) hasExplicitNo = true;
+								else if (nestedChannels !== null && nestedChannels > 0) hasExplicitYes = true;
+							}
+						}
+					}
+					const streamType = typeof item.streamType === 'string' ? item.streamType : '';
+					const format = typeof item.format === 'string' ? item.format : '';
+					const streamDesc = typeof item.streamDesc === 'string' ? item.streamDesc : '';
+					const familyName = typeof family === 'string' ? family : '';
+					const videoOnlyRe =
+						/(?:video[_-]?only|no[_-]?audio|silent|mute|pure[_-]?video|dash[_-]?video)/i;
+					if (
+						(streamType && (videoOnlyRe.test(streamType) || /^video$/i.test(streamType.trim()))) ||
+						(format && videoOnlyRe.test(format)) ||
+						(streamDesc && /(?:video[_-]?only|no[_-]?audio|无音|静音)/i.test(streamDesc)) ||
+						(familyName && videoOnlyRe.test(familyName))
+					) {
+						hasExplicitNo = true;
+					} else if (streamType && /(?:mux|audio[_-]?video|^av$)/i.test(streamType.trim())) {
+						hasExplicitYes = true;
+					}
+					const codecList = [item.codecs, item.codec, item.mimeType].find(
+						(v) => typeof v === 'string' && v,
+					);
+					if (codecList) {
+						if (
+							/\b(?:mp4a(?:\.[\da-f.]+)?|aac|opus|mp3|vorbis|flac|ac-?3|ec-?3)\b/i.test(codecList)
+						) {
+							hasExplicitYes = true;
+						} else if (
+							!hasExplicitYes &&
+							/\b(?:avc1|hvc1|hev1|av01|vp0?9)\b/i.test(codecList) &&
+							!codecList.includes(',')
+						) {
+							hasExplicitNo = true;
+						}
+					}
+					if (
+						!hasExplicitYes &&
+						((format && /^dash$/i.test(format.trim())) ||
+							(streamType && /^dash$/i.test(streamType.trim())))
+					) {
+						hasExplicitNo = true;
+					}
+					if (hasExplicitNo) return 0;
+					if (hasExplicitYes) return 2;
+					return 1;
+				};
+				const videoCodecScore = (value) => {
+					if (typeof value !== 'string') return 0;
+					if (/^(?:h264|avc|ef4)$/i.test(value.trim())) return 2;
+					if (/^(?:h265|hevc)$/i.test(value.trim())) return 1;
+					return 0;
+				};
+				const streamMap = note.video?.media?.stream;
+				const ranked = [];
+				if (streamMap && typeof streamMap === 'object' && !Array.isArray(streamMap)) {
+					for (const [family, list] of Object.entries(streamMap)) {
+						if (!Array.isArray(list)) continue;
+						for (const item of list) {
+							if (!item || typeof item !== 'object') continue;
+							const rawUrls = [
+								item.masterUrl,
+								...(Array.isArray(item.backupUrls) ? item.backupUrls : []),
+							];
+							const urls = [];
+							for (const raw of rawUrls) {
+								const resolved = imgUrl(raw, domains);
+								if (resolved && !urls.includes(resolved)) urls.push(resolved);
+							}
+							if (!urls.length) continue;
+							const width = Number(item.width);
+							const height = Number(item.height);
+							const area = width > 0 && height > 0 ? width * height : 0;
+							const fps = Number(item.fps) > 0 ? Number(item.fps) : 0;
+							const bitrate =
+								Number(item.avgBitrate ?? item.bitRate) > 0
+									? Number(item.avgBitrate ?? item.bitRate)
+									: 0;
+							ranked.push({
+								audioScore: streamAudioScore(item, family),
+								area,
+								fps,
+								vcodecScore: videoCodecScore(item.videoCodec),
+								bitrate,
+								urls,
+							});
+						}
+					}
+				}
+				ranked.sort(
+					(a, b) =>
+						b.audioScore - a.audioScore ||
+						b.area - a.area ||
+						b.fps - a.fps ||
+						b.vcodecScore - a.vcodecScore ||
+						b.bitrate - a.bitrate,
 				);
-				entry.attachments = [media('video', streams[0]?.masterUrl, domains)];
+				const candidates = [];
+				for (const stream of ranked) {
+					for (const u of stream.urls) {
+						if (!candidates.includes(u)) candidates.push(u);
+					}
+				}
+				entry.kind = 'video';
+				entry.mediaHint = 'video';
+				entry.attachments = candidates.length
+					? [
+							{
+								kind: 'video',
+								url: candidates[0],
+								alt: '',
+								candidates,
+								fallbackUrls: candidates.slice(1),
+								expectAudio: true,
+							},
+						]
+					: [{kind: 'video', missing: true, alt: ''}];
 			} else {
 				if (!Array.isArray(note.imageList)) entry.missing = ['image list'];
 				for (const img of note.imageList || []) {
@@ -227,7 +470,10 @@ export function captureArchivePage(allowLoopback = false) {
 						img.urlDefault || img.url || img.infoList?.find((x) => x.imageScene === 'WB_DFT')?.url;
 					entry.attachments.push(media('image', original, domains));
 					if (img.livePhoto || img.livePhotoUrl)
-						entry.attachments.push(media('video', img.livePhotoUrl || img.videoUrl, domains));
+						entry.attachments.push({
+							...media('video', img.livePhotoUrl || img.videoUrl, domains),
+							expectAudio: false,
+						});
 				}
 			}
 			return {type: 'post', entry};
@@ -411,15 +657,140 @@ export function captureArchivePage(allowLoopback = false) {
 				.replace(/\s*·.*$/, '')
 				.replace(/\s+/g, ' ')
 				.trim();
-		const hasOwnVideo = (tweet) =>
-			all(tweet, 'video').some(
-				(v) =>
-					!v.closest(
-						'aside,nav,footer,[aria-hidden="true"],[data-testid="quoteTweet"],div[role="link"]',
-					),
+		const isInQuote = (el) =>
+			Boolean(
+				el?.closest?.(
+					'aside,nav,footer,[aria-hidden="true"],[data-testid="quoteTweet"],div[role="link"]',
+				),
 			);
-		const buildXTweet = (tweet, forcedId, forcedUrl) => {
-			const a = query(tweet, 'time')?.closest('a[href]');
+		const isInQuoteTweet = (el) =>
+			Boolean(el?.closest?.('aside,nav,footer,[aria-hidden="true"],[data-testid="quoteTweet"]'));
+		const ownOne = (root, selector, excludeFn = isInQuote) => {
+			if (!root) return null;
+			const list = all(root, selector);
+			if (list.length) return list.find((el) => !excludeFn(el)) || null;
+			const single = query(root, selector);
+			return single && !excludeFn(single) ? single : null;
+		};
+		const ownTimeLink = (root) => {
+			const list = all(root, 'time');
+			if (list.length) {
+				return (
+					list.map((t) => t.closest?.('a[href]')).find((link) => link && !isInQuote(link)) || null
+				);
+			}
+			const link = query(root, 'time')?.closest?.('a[href]');
+			return link && !isInQuote(link) ? link : null;
+		};
+		const hasOwnVideo = (tweet) =>
+			[
+				'video',
+				'[data-testid="videoPlayer"]',
+				'[data-testid="videoComponent"]',
+				'[data-testid="playButton"]',
+				'[data-testid="videoPreview"]',
+			].some((sel) => {
+				const list = all(tweet, sel);
+				if (list.length) return list.some((v) => !isInQuote(v));
+				const single = query(tweet, sel);
+				return Boolean(single && !isInQuote(single));
+			});
+		const isOwnTruncated = (root) => {
+			if (
+				all(
+					root,
+					'[data-testid="tweet-text-show-more-link"],[data-testid="paywall"],.paywall',
+				).some((el) => !isInQuote(el))
+			)
+				return true;
+			return all(root, 'button,a[role=button]').some(
+				(el) =>
+					!isInQuote(el) &&
+					/^(?:show more|read more|展开全文|展开阅读全文|阅读剩余全文|显示更多)$/i.test(txt(el)),
+			);
+		};
+		const hasOwnArticleCard = (root) =>
+			all(
+				root,
+				'[data-testid="article-preview-card"],a[href*="/article/"],a[href*="/articles/"]',
+			).some((el) => !isInQuoteTweet(el));
+		const semanticArticleMarkdown = (root, titleText) => {
+			const blocks = all(root, 'h2,h3,h4,h5,h6,p,blockquote,ul,ol,pre').filter((el) => {
+				if (isInQuoteTweet(el)) return false;
+				if (el.closest('blockquote,ul,ol,pre') && el.closest('blockquote,ul,ol,pre') !== el)
+					return false;
+				return true;
+			});
+			if (!blocks.length) return markdown(root);
+			const out = [];
+			for (const el of blocks) {
+				const tag = el.tagName;
+				const text = markdown(el);
+				if (!text) continue;
+				if (/^H[2-6]$/.test(tag)) {
+					out.push('#'.repeat(Number(tag[1])) + ' ' + text);
+				} else if (tag === 'BLOCKQUOTE') {
+					out.push(
+						text
+							.split('\n')
+							.map((l) => '> ' + l)
+							.join('\n'),
+					);
+				} else if (tag === 'PRE') {
+					out.push('```\n' + text + '\n```');
+				} else {
+					out.push(text);
+				}
+			}
+			const joined = out
+				.join('\n\n')
+				.replace(/\n{3,}/g, '\n\n')
+				.trim();
+			if (joined) return joined;
+			const full = markdown(root);
+			return titleText && full.startsWith('# ' + titleText)
+				? full.slice(titleText.length + 2).trim()
+				: full;
+		};
+		const extractSemanticAuthor = (root, fallbackHandle = '') => {
+			const h1 = query(root, 'h1');
+			const profileLinks = all(root, 'a[href]').filter((link) => {
+				if (isInQuoteTweet(link)) return false;
+				if (h1 && typeof h1.compareDocumentPosition === 'function') {
+					// Keep only header links appearing before the article H1 title.
+					if (!(link.compareDocumentPosition(h1) & 4)) return false;
+				}
+				const u = clean(link.href);
+				return Boolean(
+					u &&
+					['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com'].includes(u.hostname) &&
+					/^\/[A-Za-z0-9_]{1,15}\/?$/.test(u.pathname) &&
+					!/^\/(?:home|explore|notifications|messages|i|search|compose|settings|tos|privacy)\/?$/i.test(
+						u.pathname,
+					),
+				);
+			});
+			const texts = [];
+			let handle = fallbackHandle;
+			for (const link of profileLinks) {
+				const t = txt(link).replace(/\s+/g, ' ').trim();
+				if (t && !texts.includes(t)) texts.push(t);
+				const m = /^\/([A-Za-z0-9_]{1,15})\/?$/.exec(clean(link.href)?.pathname || '');
+				if (m && !handle) handle = '@' + m[1];
+			}
+			if (texts.length) {
+				const combined = texts.join(' ');
+				return handle && !combined.includes(handle) ? `${combined} ${handle}`.trim() : combined;
+			}
+			return handle;
+		};
+		const buildXTweet = (
+			tweet,
+			forcedId,
+			forcedUrl,
+			{isArticleRoute = false, primary = null} = {},
+		) => {
+			const a = ownTimeLink(tweet);
 			const id = forcedId || (a && xId(a.href));
 			if (!id) return null;
 			const canonicalUrl =
@@ -427,34 +798,94 @@ export function captureArchivePage(allowLoopback = false) {
 				(a
 					? new URL(a.href, url.origin).origin + new URL(a.href, url.origin).pathname
 					: url.origin + url.pathname);
-			const article = query(
-				tweet,
-				'[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+			const articleView =
+				(tweet.matches?.('[data-testid="twitterArticleReadView"]') ? tweet : null) ||
+				ownOne(tweet, '[data-testid="twitterArticleReadView"]', isInQuoteTweet) ||
+				(forcedId && primary
+					? all(primary, '[data-testid="twitterArticleReadView"]').find((el) => {
+							if (isInQuoteTweet(el)) return false;
+							const hostTweet = el.closest?.('article[data-testid="tweet"]');
+							return !hostTweet || hostTweet === tweet;
+						})
+					: null);
+			const articleRich =
+				(tweet.matches?.(
+					'[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+				)
+					? tweet
+					: null) ||
+				ownOne(
+					articleView || tweet,
+					'[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+					isInQuoteTweet,
+				);
+			const semanticH1 = !articleView && !articleRich ? ownOne(tweet, 'h1', isInQuoteTweet) : null;
+			const isSemanticArticle = Boolean(
+				semanticH1 &&
+				all(tweet, 'h2,h3,p,blockquote,li,pre').filter((el) => !isInQuoteTweet(el)).length >= 1,
 			);
-			const body = query(tweet, '[data-testid="tweetText"]');
-			const author = cleanAuthor(txt(query(tweet, '[data-testid="User-Name"]')));
+			const articleRoot = articleView || articleRich || (isSemanticArticle ? tweet : null);
+			const articleBodyRoot = articleRich || articleView || (isSemanticArticle ? tweet : null);
+			const articleCard = !articleRoot && hasOwnArticleCard(tweet);
+			const body = ownOne(tweet, '[data-testid="tweetText"]', isInQuote);
+			const authorEl =
+				ownOne(tweet, '[data-testid="User-Name"]', isInQuote) ||
+				(forcedId && primary ? ownOne(primary, '[data-testid="User-Name"]', isInQuote) : null);
+			const routeHandle = /^\/([A-Za-z0-9_]{1,15})\/(?:status|articles?)\//.exec(url.pathname)?.[1];
+			const author =
+				cleanAuthor(txt(authorEl)) ||
+				(isSemanticArticle
+					? extractSemanticAuthor(tweet, routeHandle ? '@' + routeHandle : '')
+					: routeHandle
+						? '@' + routeHandle
+						: '');
+			const articleTitleEl =
+				ownOne(articleRoot || tweet, '[data-testid="twitter-article-title"]', isInQuoteTweet) ||
+				(forcedId && primary && articleRoot
+					? ownOne(primary, '[data-testid="twitter-article-title"]', isInQuoteTweet)
+					: null) ||
+				semanticH1 ||
+				query(articleRoot, 'h1');
 			const titleText =
-				txt(query(article, 'h1')) ||
+				txt(articleTitleEl) ||
 				txt(body).replace(/\s+/g, ' ').slice(0, 120) ||
 				(author ? `${author} 的帖子` : id);
 			const entry = {
 				...rawPost('x', id, canonicalUrl, titleText, author),
-				visitUrl: a?.href || canonicalUrl,
+				visitUrl: forcedUrl || a?.href || canonicalUrl,
 			};
-			entry.body = article ? markdown(article) : txt(body);
-			entry.bodyFormat = article ? 'markdown' : 'text';
-			entry.bodyComplete = Boolean(article || body) && !isTruncated(tweet);
+			const articleMarkdown = articleBodyRoot
+				? isSemanticArticle
+					? semanticArticleMarkdown(articleBodyRoot, titleText)
+					: markdown(articleBodyRoot)
+				: '';
+			const tweetText = txt(body);
+			entry.body = articleRoot ? articleMarkdown || tweetText : tweetText;
+			entry.bodyFormat = articleRoot ? 'markdown' : 'text';
+			entry.bodyComplete = articleRoot
+				? Boolean(articleMarkdown) && !isOwnTruncated(articleRoot)
+				: !articleCard && Boolean(body) && !isOwnTruncated(tweet);
+			const mediaScope = articleView || articleRich || tweet;
+			const mediaSelector = articleRoot
+				? '[data-testid="article-cover-image"] img,[data-testid="tweetPhoto"] img,figure img,img[src*="pbs.twimg.com"],video'
+				: '[data-testid="tweetPhoto"] img,video,figure img';
 			entry.attachments = collectDomMedia(
-				article || tweet,
-				'[data-testid="tweetPhoto"] img,video,figure img',
+				mediaScope,
+				mediaSelector,
 				['pbs.twimg.com', 'video.twimg.com'],
+				{
+					excludeQuoteLinks: true,
+					skipBlobVideo: true,
+					excludeVideoThumbs: true,
+				},
 			);
-			const video = hasOwnVideo(tweet);
+			const videoScope = articleRoot || tweet;
+			const video = hasOwnVideo(videoScope);
 			const hasImage = entry.attachments.some((m) => m.kind === 'image');
 			if (video) {
 				entry.kind = 'video';
 				entry.mediaHint = 'video';
-			} else if (article) {
+			} else if (articleRoot || articleCard || isArticleRoute) {
 				entry.kind = 'article';
 				entry.mediaHint = 'article';
 			} else if (hasImage) {
@@ -462,15 +893,21 @@ export function captureArchivePage(allowLoopback = false) {
 			} else {
 				entry.mediaHint = 'text';
 			}
-			const xCover =
-				entry.attachments.find((m) => m.kind === 'image' && m.url)?.url ||
-				query(tweet, 'video')?.getAttribute('poster') ||
+			const videoPoster =
+				ownOne(videoScope, 'video', isInQuote)?.getAttribute?.('poster') ||
+				ownOne(
+					videoScope,
+					'[data-testid="videoPreview"] img,[data-testid="videoComponent"] img,[data-testid="videoPlayer"] img',
+					isInQuote,
+				)?.getAttribute?.('src') ||
 				'';
+			const xCover = entry.attachments.find((m) => m.kind === 'image' && m.url)?.url || videoPoster;
 			if (xCover && /^https?:\/\//i.test(xCover)) entry.cover = xCover;
 			return entry;
 		};
 		const bookmark = /^\/i\/bookmarks(?:\/(\d+))?\/?$/.exec(url.pathname);
 		const primary = query(document, '[data-testid="primaryColumn"]') || query(document, 'main');
+		if (bookmark && !primary) return unsupported('source_not_ready');
 		if (bookmark && primary) {
 			const entries = [];
 			for (const tweet of all(primary, 'article[data-testid="tweet"]')) {
@@ -498,13 +935,68 @@ export function captureArchivePage(allowLoopback = false) {
 				folders: dedup(folders),
 			};
 		}
-		const id = xId(url.href);
-		if (id && primary) {
-			const tweet = all(primary, 'article[data-testid="tweet"]').find(
-				(el) => xId(query(el, 'time')?.closest('a[href]')?.href) === id,
+		const route = xRoute(url.href);
+		if (route && !primary) return unsupported('source_not_ready');
+		if (route && primary) {
+			const {id, kind: routeKind} = route;
+			const tweets = all(primary, 'article[data-testid="tweet"]');
+			const tweet = tweets.find((el) => {
+				const timeLink = ownTimeLink(el);
+				if (xId(timeLink?.href) === id) return true;
+				if (routeKind === 'article') {
+					return all(el, 'a[href]').some((link) => !isInQuote(link) && xId(link.href) === id);
+				}
+				return false;
+			});
+			const standaloneArticle =
+				!tweet &&
+				query(
+					primary,
+					'[data-testid="twitterArticleReadView"],[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+				);
+			const semanticArticle =
+				!tweet && !standaloneArticle
+					? all(primary, 'article').find((el) => {
+							const hasMatchingLink = all(el, 'a[href]').some(
+								(link) =>
+									!isInQuoteTweet(link) &&
+									(xId(link.href) === id || xArticleMediaId(link.href) === id),
+							);
+							const hasHeading = Boolean(ownOne(el, 'h1', isInQuoteTweet));
+							const hasBlocks =
+								all(el, 'h2,h3,p,blockquote,li,pre').filter((n) => !isInQuoteTweet(n)).length >= 1;
+							return hasHeading && hasBlocks && (hasMatchingLink || routeKind === 'article');
+						}) || null
+					: null;
+			const targetNode =
+				tweet ||
+				standaloneArticle ||
+				semanticArticle ||
+				(routeKind === 'article' &&
+					tweets.find((el) =>
+						query(
+							el,
+							'[data-testid="twitterArticleReadView"],[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+						),
+					));
+			if (!targetNode) return unsupported('source_not_ready');
+			const expandBtn = all(targetNode, 'button[data-testid="tweet-text-show-more-link"]').find(
+				(el) => !isInQuoteTweet(el) && el.getAttribute?.('data-fetchy-expanded') !== '1',
 			);
-			if (!tweet) return unsupported('source_not_ready');
-			const entry = buildXTweet(tweet, id, url.origin + url.pathname);
+			if (expandBtn && typeof expandBtn.click === 'function') {
+				expandBtn.setAttribute?.('data-fetchy-expanded', '1');
+				try {
+					expandBtn.click();
+				} catch {}
+				return unsupported('source_not_ready');
+			}
+			const entry = buildXTweet(targetNode, id, url.origin + url.pathname, {
+				isArticleRoute: routeKind === 'article',
+				primary,
+			});
+			if (!entry) return unsupported('source_not_ready');
+			if (!entry.body && !entry.attachments.length && entry.kind !== 'video')
+				return unsupported('source_not_ready');
 			return {type: 'post', entry};
 		}
 		if (primary) {
@@ -611,22 +1103,203 @@ export function captureArchivePage(allowLoopback = false) {
 				document,
 			);
 		}
-		if (url.pathname === '/feed/playlists') {
-			const dirs = all(document, 'main a[href*="playlist?"],ytd-browse a[href*="playlist?"]')
-				.map((a) => {
-					const u = clean(a.href),
-						id = u?.origin === url.origin && u.searchParams.get('list');
-					return id
-						? {
-								platform: 'youtube',
-								id,
-								name: a.title || txt(a) || id,
-								url: url.origin + '/playlist?list=' + encodeURIComponent(id),
+		if (url.pathname === '/feed/playlists' || url.pathname === '/feed/playlists/') {
+			const cleanText = (s) =>
+				String(s || '')
+					.replace(/\s+/g, ' ')
+					.trim();
+			const isYtPlaylistAction = (s) => {
+				const t = cleanText(s);
+				if (!t) return true;
+				if (
+					/^(?:view\s+full\s+playlist|view\s+playlist|full\s+playlist|play\s+all|watch\s+all|查看完整播放列表|查看完整播放清單|查看完整列表|完整播放列表|全部播放|播放全部|再生リストの全体を見る|すべて再生|전체\s*재생목록\s*보기|모두\s*재생)$/i.test(
+						t,
+					)
+				)
+					return true;
+				return /^[\d,.\s]+\s*(?:videos?\b|个视频|部影片|本の動画|개(?:\s*동영상)?)$/i.test(t);
+			};
+			const parseYtVideoCount = (text, allowBareNumber = false) => {
+				const t = cleanText(text);
+				if (!t) return null;
+				const labeled =
+					t.match(/([\d,]+)\s*(?:videos?\b|个视频|部影片|本の動画|개(?:\s*동영상)?)/i) ||
+					t.match(/(?:동영상|视频|videos?)\s*([\d,]+)/i);
+				if (labeled) {
+					const n = Number(labeled[1].replaceAll(',', ''));
+					return Number.isSafeInteger(n) && n >= 0 ? n : null;
+				}
+				if (allowBareNumber && /^\d[\d,]*$/.test(t)) {
+					const n = Number(t.replaceAll(',', ''));
+					return Number.isSafeInteger(n) && n >= 0 ? n : null;
+				}
+				return null;
+			};
+			const cardSelector =
+				'yt-lockup-view-model,ytd-grid-playlist-renderer,ytd-playlist-renderer,ytd-compact-playlist-renderer';
+			const titleSelectors = [
+				'a.yt-lockup-metadata-view-model-wiz__title',
+				'a.yt-lockup-metadata-view-model__title',
+				'.yt-lockup-metadata-view-model-wiz__title',
+				'.yt-lockup-metadata-view-model__title',
+				'h3 a#video-title',
+				'a#video-title',
+				'span#video-title',
+				'#video-title',
+				'[id="video-title"]',
+				'h3 a',
+				'h3 span.yt-core-attributed-string',
+				'h3',
+				'yt-lockup-metadata-view-model span.yt-core-attributed-string[role="text"]',
+			];
+			const badgeSelectors = [
+				'yt-thumbnail-overlay-badge-view-model',
+				'yt-thumbnail-badge-view-model',
+				'badge-shape',
+				'.badge-shape-wiz__text',
+				'.yt-badge-shape__text',
+				'ytd-thumbnail-overlay-side-panel-renderer yt-formatted-string',
+				'ytd-thumbnail-overlay-side-panel-renderer',
+				'ytd-thumbnail-overlay-bottom-panel-renderer yt-formatted-string',
+				'ytd-thumbnail-overlay-bottom-panel-renderer',
+				'#overlays yt-formatted-string',
+			];
+			const metaSelectors = [
+				'yt-content-metadata-view-model',
+				'.yt-lockup-metadata-view-model-wiz__metadata',
+				'.yt-lockup-metadata-view-model__metadata',
+				'#metadata-line',
+			];
+			const ytPlaylistTitle = (card, anchor) => {
+				if (card) {
+					for (const sel of titleSelectors) {
+						for (const el of all(card, sel)) {
+							for (const candidate of [
+								cleanText(el.getAttribute?.('title') || el.title),
+								cleanText(txt(el)),
+							]) {
+								if (candidate && !isYtPlaylistAction(candidate))
+									return {name: candidate, priority: 2};
 							}
-						: null;
-				})
-				.filter(Boolean);
-			return {type: 'folders', folders: dedup(dirs), complete: false};
+						}
+					}
+				}
+				if (anchor) {
+					const isThumb = Boolean(query(anchor, 'img') || anchor.id === 'thumbnail');
+					for (const candidate of [
+						cleanText(anchor.getAttribute?.('title') || anchor.title),
+						isThumb ? '' : cleanText(txt(anchor)),
+					]) {
+						if (candidate && !isYtPlaylistAction(candidate) && !/^\d[\d,]*$/.test(candidate))
+							return {name: candidate, priority: 1};
+					}
+				}
+				return {name: '', priority: 0};
+			};
+			const ytPlaylistCount = (card) => {
+				if (!card) return null;
+				for (const sel of badgeSelectors) {
+					for (const el of all(card, sel)) {
+						const count = parseYtVideoCount(txt(el), true);
+						if (count !== null) return count;
+					}
+				}
+				for (const sel of metaSelectors) {
+					for (const el of all(card, sel)) {
+						const count = parseYtVideoCount(txt(el), false);
+						if (count !== null) return count;
+					}
+				}
+				const titleExcludeSel =
+					'h1,h2,h3,h4,#video-title,[id="video-title"],.yt-lockup-metadata-view-model-wiz__title,.yt-lockup-metadata-view-model__title';
+				for (const el of all(card, 'span,div,p')) {
+					if (el.matches?.(titleExcludeSel)) continue;
+					if (el.closest?.(titleExcludeSel)) continue;
+					if (query(el, titleExcludeSel)) continue;
+					const text = cleanText(txt(el));
+					if (!text || text.length > 40) continue;
+					const count = parseYtVideoCount(text, false);
+					if (count !== null) return count;
+				}
+				return null;
+			};
+			const ytPlaylistCover = (card) => {
+				if (!card) return '';
+				for (const img of all(card, 'img')) {
+					const raw =
+						img.currentSrc ||
+						img.getAttribute?.('src') ||
+						img.src ||
+						img.getAttribute?.('data-src') ||
+						'';
+					const safe = imgUrl(raw, [
+						'ytimg.com',
+						'ggpht.com',
+						'googleusercontent.com',
+						'youtube.com',
+					]);
+					if (safe) return safe;
+				}
+				return '';
+			};
+			const isVisibleNode = (el) =>
+				!el?.closest?.('[hidden],ytd-guide-renderer,tp-yt-app-drawer,#guide');
+			const byId = new Map();
+			const recordPlaylist = (anchor, card) => {
+				if (!anchor || !isVisibleNode(anchor)) return;
+				const u = clean(anchor.getAttribute?.('href') || anchor.href);
+				const id = u?.origin === url.origin ? u.searchParams.get('list') : null;
+				if (!id || !/^[\w-]{2,128}$/.test(id)) return;
+				const scope = card && isVisibleNode(card) ? card : null;
+				const {name, priority} = ytPlaylistTitle(scope, anchor);
+				const total = ytPlaylistCount(scope);
+				const cover = ytPlaylistCover(scope);
+				const prev = byId.get(id);
+				if (!prev) {
+					byId.set(id, {
+						platform: 'youtube',
+						id,
+						name,
+						priority,
+						url: url.origin + '/playlist?list=' + encodeURIComponent(id),
+						total,
+						cover,
+					});
+				} else {
+					if (name && (priority > prev.priority || (!prev.name && priority === prev.priority))) {
+						prev.name = name;
+						prev.priority = priority;
+					}
+					if (prev.total === null && total !== null) prev.total = total;
+					if (!prev.cover && cover) prev.cover = cover;
+				}
+			};
+			const roots = all(document, 'main,ytd-browse,ytm-browse').filter(isVisibleNode);
+			for (const root of roots) {
+				for (const card of all(root, cardSelector)) {
+					if (!isVisibleNode(card)) continue;
+					for (const a of all(card, 'a[href*="list="]')) recordPlaylist(a, card);
+				}
+				for (const a of all(root, 'a[href*="playlist?"]')) {
+					recordPlaylist(a, a.closest?.(cardSelector) || null);
+				}
+			}
+			const dirs = [...byId.values()].map(({priority: _priority, total, cover, ...entry}) => ({
+				...entry,
+				name: entry.name || entry.id,
+				...(total !== null ? {total} : {}),
+				...(cover ? {cover} : {}),
+			}));
+			if (!dirs.length) {
+				const emptyState = query(document, 'ytd-message-renderer,yt-page-empty-state-view-model');
+				const loading = query(
+					document,
+					'tp-yt-paper-spinner[active],ytd-continuation-item-renderer,yt-loading-spinner',
+				);
+				if (emptyState && !loading) return {type: 'folders', folders: [], complete: true};
+				return unsupported('source_not_ready');
+			}
+			return {type: 'folders', folders: dirs, complete: false};
 		}
 		const ytId =
 			url.pathname === '/watch'

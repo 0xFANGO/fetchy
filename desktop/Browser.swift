@@ -10,11 +10,15 @@ private let signInDefaults =
   UserDefaults(suiteName: "app.fetchy.desktop.sign-in") ?? .standard
 
 /// Single shared persistent WebKit store for Fetchy's built-in browser so cross-site logins
-/// (e.g. Google OAuth on X / YouTube) share sessions naturally. Isolates by UUID when
-/// `FETCHY_DATA_DIR` is overridden (such as in automated tests).
+/// (e.g. Google OAuth on X / YouTube) share sessions naturally. Isolates by UUID only when
+/// `FETCHY_DATA_DIR` is overridden to a non-default directory (such as in automated tests).
 @MainActor func sharedBrowserStore() -> WKWebsiteDataStore {
+  let defaultDir = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Fetchy")
+    .standardizedFileURL.path
   if let dir = dataDirectoryOverride ?? ProcessInfo.processInfo.environment["FETCHY_DATA_DIR"],
-    !dir.isEmpty
+    !dir.isEmpty,
+    URL(fileURLWithPath: dir).standardizedFileURL.path != defaultDir
   {
     let digest = SHA256.hash(data: Data((dir + "\0shared-browser").utf8))
     let b = Array(digest.prefix(16))
@@ -1960,10 +1964,19 @@ private struct StartPageCard: View {
   }
 }
 
-struct LinkRow: Identifiable {
+struct LinkRow: Identifiable, Equatable {
   let label: String
   let url: String
+  let count: Int?
+  let platform: String
   var id: String { url }
+
+  init(label: String, url: String, count: Int? = nil, platform: String = "") {
+    self.label = label
+    self.url = url
+    self.count = count
+    self.platform = platform
+  }
 }
 
 struct SniffedMedia: Identifiable, Equatable {
@@ -2094,6 +2107,7 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
   @Published var postMeta = ""
   @Published var postPreview = ""
   @Published var postIsVideo = false
+  @Published var postIsArticle = false
   @Published var folderName = ""
   @Published var items: [PanelItem] = []
   @Published var selected: Set<String> = []
@@ -2137,6 +2151,8 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
     queuedItemIds = []
     pages = []
     post = nil
+    postIsVideo = false
+    postIsArticle = false
     media = []
     selectedMedia = []
     userEditedMediaSelection = false
@@ -2176,16 +2192,31 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       complete = false
       total = nil
       stalled = 0
-      mediaTask?.cancel()
-      mediaTask = nil
-      media = []
+      let platform = entry["platform"] as? String ?? ""
       let attachments = entry["attachments"] as? [[String: Any]] ?? []
       let images = attachments.filter { $0["kind"] as? String == "image" }.count
       let videos = attachments.filter { $0["kind"] as? String == "video" }.count
-      let isVideoPost = (entry["kind"] as? String == "video") || videos > 0
-      let isArticle = (entry["kind"] as? String == "article") || (entry["bodyFormat"] as? String == "markdown")
+      let isVideoPost =
+        (entry["kind"] as? String == "video")
+        || (entry["mediaHint"] as? String == "video")
+        || videos > 0
+      let isArticle =
+        !isVideoPost
+        && ((entry["kind"] as? String == "article")
+          || (entry["mediaHint"] as? String == "article")
+          || (entry["bodyFormat"] as? String == "markdown"))
       let bodyText = (entry["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      // Keep media sniffing active for X video posts so unplayed/MSE streams stay detectable.
       postIsVideo = isVideoPost
+      postIsArticle = isArticle
+      if platform == "x" && isVideoPost {
+        if mediaTask == nil { startMediaSniff(mine) }
+      } else {
+        mediaTask?.cancel()
+        mediaTask = nil
+        media = []
+        selectedMedia = []
+      }
       let formatTag: String
       if isVideoPost {
         formatTag = videos > 1 ? "\(videos) 个视频 · MP4" : "视频 · MP4"
@@ -2250,6 +2281,7 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       mediaTask?.cancel()
       mediaTask = nil
       media = []
+      selectedMedia = []
       kind = "folders"
       items = []
       selected = []
@@ -2261,15 +2293,39 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       complete = false
       total = nil
       stalled = 0
-      folders = (snap["folders"] as? [[String: Any]] ?? []).compactMap { row in
-        guard let url = row["url"] as? String else { return nil }
-        return LinkRow(label: row["name"] as? String ?? url, url: url)
-      }
+      folders = parseFolderRows(snap)
       browser?.syncSidePanelVisibility(for: "folders")
     default:
       kind = "none"
       browser?.syncSidePanelVisibility(for: "none")
-      startMediaSniff(mine)
+      if !isXOrigin(origin) {
+        startMediaSniff(mine)
+      } else {
+        mediaTask?.cancel()
+        mediaTask = nil
+        media = []
+        selectedMedia = []
+      }
+    }
+  }
+
+  private func isXOrigin(_ rawOrigin: String?) -> Bool {
+    guard let rawOrigin, let host = URL(string: rawOrigin)?.host?.lowercased() else { return false }
+    return ["x.com", "www.x.com", "twitter.com", "www.twitter.com"].contains(host)
+  }
+
+  private func parseFolderRows(_ snap: [String: Any]) -> [LinkRow] {
+    (snap["folders"] as? [[String: Any]] ?? []).compactMap { row in
+      guard let url = row["url"] as? String else { return nil }
+      let rawLabel = (row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let count =
+        (row["total"] as? NSNumber)?.intValue
+        ?? (row["count"] as? NSNumber)?.intValue
+      return LinkRow(
+        label: rawLabel.isEmpty ? url : rawLabel,
+        url: url,
+        count: count,
+        platform: row["platform"] as? String ?? "")
     }
   }
 
@@ -2325,7 +2381,9 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       applySnapshot(snap, mine: mine)
     } else {
       browser.syncSidePanelVisibility(for: "none")
-      startMediaSniff(mine)
+      if !isXOrigin(origin) {
+        startMediaSniff(mine)
+      }
     }
     // Bilibili pages come from its API, not from the page; a sync would rewind them.
     if provider != "bilibili" { startSync(mine) }
@@ -2336,6 +2394,11 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
     mediaTask = Task { [weak self] in
       while !Task.isCancelled {
         guard let self, mine == self.generation, let browser = self.browser else { return }
+        if self.isXOrigin(self.origin) && !(self.kind == "post" && self.postIsVideo) {
+          self.media = []
+          self.selectedMedia = []
+          return
+        }
         if !browser.isPaneActive || !NSApp.isActive || browser.showingStartPage {
           try? await Task.sleep(nanoseconds: 1_500_000_000)
           continue
@@ -2343,6 +2406,11 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
         if let found = try? await browser.runTool("media") as? [String: Any],
           mine == self.generation
         {
+          if self.isXOrigin(self.origin) && !(self.kind == "post" && self.postIsVideo) {
+            self.media = []
+            self.selectedMedia = []
+            return
+          }
           let rows = found["items"] as? [[String: Any]] ?? []
           var seen = Set<String>()
           var next: [SniffedMedia] = []
@@ -2454,14 +2522,36 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
             // In-page tab switch (e.g. XHS profile tabs or channel switch): smoothly adopt new collection.
             self.applySnapshot(page, mine: mine)
           }
-        } else if snapType == "folders" && self.kind != "folders" {
-          self.applySnapshot(page, mine: mine)
+        } else if snapType == "folders" {
+          let nextFolders = self.parseFolderRows(page)
+          let nextProvider = page["provider"] as? String
+          if self.kind != "folders" || nextFolders != self.folders || nextProvider != self.provider {
+            self.applySnapshot(page, mine: mine)
+          }
         } else if snapType == "post" {
           let nextEntry = page["entry"] as? [String: Any]
           let nextKey = nextEntry.flatMap { self.key($0) }
           let nextTitle = (nextEntry?["title"] as? String) ?? ""
+          let nextAttachments = nextEntry?["attachments"] as? [[String: Any]] ?? []
+          let nextVideos = nextAttachments.filter { $0["kind"] as? String == "video" }.count
+          let nextIsVideo =
+            (nextEntry?["kind"] as? String == "video")
+            || (nextEntry?["mediaHint"] as? String == "video")
+            || nextVideos > 0
+          let nextBodyComplete = (nextEntry?["bodyComplete"] as? Bool) ?? false
+          let prevBodyComplete = (self.post?["bodyComplete"] as? Bool) ?? false
+          let nextBodyCount = (nextEntry?["body"] as? String ?? "").count
+          let prevBodyCount = (self.post?["body"] as? String ?? "").count
+          let prevAttachmentsCount = (self.post?["attachments"] as? [[String: Any]] ?? []).count
+          let nextKind = (nextEntry?["kind"] as? String) ?? ""
+          let prevKind = (self.post?["kind"] as? String) ?? ""
           if self.kind != "post" || nextKey != self.post.flatMap(self.key)
             || (!nextTitle.isEmpty && nextTitle != self.postTitle)
+            || nextIsVideo != self.postIsVideo
+            || nextBodyComplete != prevBodyComplete
+            || nextKind != prevKind
+            || nextBodyCount > prevBodyCount
+            || nextAttachments.count != prevAttachmentsCount
           {
             self.applySnapshot(page, mine: mine)
           }
@@ -2819,11 +2909,22 @@ struct SitePanel: View {
       if !panel.postPreview.isEmpty {
         Text(panel.postPreview).font(.callout).lineLimit(5).foregroundStyle(.secondary)
       }
-      Button(panel.submitting ? "正在加入队列…" : (panel.postIsVideo ? "下载这个视频" : "保存这篇帖子")) {
+      Button(
+        panel.submitting
+          ? "正在加入队列…"
+          : (panel.postIsVideo ? "下载这个视频" : (panel.postIsArticle ? "保存这篇长文" : "保存这篇帖子"))
+      ) {
         Task { await panel.savePost() }
       }
       .buttonStyle(.borderedProminent)
       .disabled(panel.submitting)
+      if panel.postIsVideo && !panel.media.isEmpty {
+        Divider().padding(.vertical, 4)
+        Text("嗅探到的视频流 (\(panel.media.count))")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+        sniffedMediaList
+      }
     }
   }
 
@@ -3002,10 +3103,35 @@ struct SitePanel: View {
   }
 
   var foldersSection: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Text("选择一个收藏夹").font(.headline)
-      ForEach(panel.folders) { folder in
-        Button(folder.label) { panel.openFolder(folder.url) }.buttonStyle(.link)
+    let isYouTube = !panel.folders.isEmpty && panel.folders.allSatisfy { $0.platform == "youtube" }
+    return VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 6) {
+          Text(isYouTube ? "选择播放列表" : "选择一个收藏夹").font(.headline)
+          if !panel.folders.isEmpty {
+            Text("(\(panel.folders.count))")
+              .font(.callout)
+              .foregroundStyle(.secondary)
+          }
+        }
+        Text(isYouTube ? "点击任意播放列表进入并批量下载。" : "点击任意收藏夹进入后即可批量下载。")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+
+      if panel.folders.isEmpty {
+        Text("暂未识别到可打开的列表，滚动页面或稍候片刻再试。")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .padding(.vertical, 6)
+      } else {
+        LazyVStack(alignment: .leading, spacing: 8) {
+          ForEach(panel.folders) { folder in
+            FolderRowCard(folder: folder) {
+              panel.openFolder(folder.url)
+            }
+          }
+        }
       }
     }
   }
@@ -3102,5 +3228,73 @@ struct SitePanel: View {
           )
         }
       }
+  }
+}
+
+private struct FolderRowCard: View {
+  let folder: LinkRow
+  let onOpen: () -> Void
+  @State private var hovering = false
+
+  private var symbolName: String {
+    folder.platform == "youtube" ? "play.square.stack" : "folder"
+  }
+
+  private var countLabel: String? {
+    guard let count = folder.count else { return nil }
+    return folder.platform == "youtube" ? "\(count) 个视频" : "\(count) 条内容"
+  }
+
+  var body: some View {
+    Button(action: onOpen) {
+      HStack(alignment: .center, spacing: 10) {
+        ZStack {
+          RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(fetchyAccent.opacity(hovering ? 0.16 : 0.1))
+          Image(systemName: symbolName)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(fetchyAccent)
+        }
+        .frame(width: 28, height: 28)
+
+        VStack(alignment: .leading, spacing: 3) {
+          Text(folder.label)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.primary)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+          if let countLabel {
+            Text(countLabel)
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+        }
+
+        Spacer(minLength: 4)
+
+        Image(systemName: "chevron.right")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(hovering ? fetchyAccent : Color(nsColor: .tertiaryLabelColor))
+      }
+      .padding(8)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .fill(Color(nsColor: .controlBackgroundColor))
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .stroke(
+            hovering
+              ? fetchyAccent.opacity(0.45)
+              : Color(nsColor: .separatorColor).opacity(0.45),
+            lineWidth: hovering ? 1 : 0.75)
+      )
+      .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering = $0 }
   }
 }

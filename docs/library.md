@@ -1,6 +1,6 @@
 # Local library
 
-Import an exported post or a saved folder to keep the original text, ordered media and source on your computer. Each work has an offline HTML page. The library uses Node's built-in SQLite module (Node 22.13 or later), plus FFmpeg and ffprobe for media. It lives in `library/` under Fetchy's data directory. Pass `--root <directory>` to the library commands, or set `FETCHY_LIBRARY_DIR` to choose a different library.
+Import an exported post or a saved folder to keep the original text, ordered media and source on your computer. Each work has an offline HTML page. The library uses Node's built-in SQLite module (Node 26 LTS recommended; Node 22.13 or later supported), plus FFmpeg and ffprobe for media. It lives in `library/` under Fetchy's data directory. Pass `--root <directory>` to the library commands, or set `FETCHY_LIBRARY_DIR` to choose a different library.
 
 ## Save and find posts
 

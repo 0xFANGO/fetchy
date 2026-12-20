@@ -8,7 +8,7 @@
 
 用户提供一个 YouTube、小红书、抖音或 B站视频链接，核心自动识别目标内容，选择可用媒体，保存并校验本地文件，返回可信结果或明确错误。调用方不需要了解各平台的接口、签名或音视频分离方式。
 
-核心使用 Node.js 22+、yt-dlp 与 FFmpeg/ffprobe，提供统一的 Node API 与 CLI；小红书和抖音由扩展注入页面读取媒体后传入核心（`options.pageMedia`），CLI 及不带 `pageMedia` 的调用统一走 yt-dlp 匿名路径。“支持平台”不意味着该平台任意视频都可下载。
+核心使用 Node.js 26 LTS（兼容 22.13+）、yt-dlp 与 FFmpeg/ffprobe，提供统一的 Node API 与 CLI；小红书和抖音由扩展注入页面读取媒体后传入核心（`options.pageMedia`），CLI 及不带 `pageMedia` 的调用统一走 yt-dlp 匿名路径。“支持平台”不意味着该平台任意视频都可下载。
 
 ### 核心能力
 

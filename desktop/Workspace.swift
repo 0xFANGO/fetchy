@@ -30,7 +30,7 @@ private final class OutputBuffer: @unchecked Sendable {
   }
 }
 
-// MARK: - Smart Node.js 22.13+ Runtime Discovery
+// MARK: - Smart Node.js Runtime Discovery (26 LTS recommended, >=22.13.0 compatible)
 
 struct NodeRuntimeInfo: Sendable, Equatable {
   let path: String
@@ -76,7 +76,7 @@ final class NodeRuntimeResolver: @unchecked Sendable {
     if hasAttempted, let bad = highestUnsupported {
       lock.unlock()
       throw FetchyFailure(
-        text: "检测到旧版 Node.js \(bad.version)，需要 22.13 或更高版本。请打开「设置 → 环境检查」一键自动安装。",
+        text: "检测到旧版 Node.js \(bad.version)，推荐 Node.js 26 LTS（兼容 22.13+）。请打开「设置 → 环境检查」一键自动安装。",
         code: "dependency_missing")
     }
     lock.unlock()
@@ -136,11 +136,11 @@ final class NodeRuntimeResolver: @unchecked Sendable {
 
     if let bad = bestUnsupported {
       throw FetchyFailure(
-        text: "检测到旧版 Node.js \(bad.version)，需要 22.13 或更高版本。请打开「设置 → 环境检查」一键自动安装。",
+        text: "检测到旧版 Node.js \(bad.version)，推荐 Node.js 26 LTS（兼容 22.13+）。请打开「设置 → 环境检查」一键自动安装。",
         code: "dependency_missing")
     }
     throw FetchyFailure(
-      text: "未检测到 Node.js 22.13+ 运行组件，请打开「设置 → 环境检查」一键自动安装。",
+      text: "未检测到 Node.js 运行组件（推荐 Node.js 26 LTS，兼容 22.13+），请打开「设置 → 环境检查」一键自动安装。",
       code: "dependency_missing")
   }
 

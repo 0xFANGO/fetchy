@@ -78,7 +78,38 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
       window.makeKeyAndOrderFront(nil)
       NSApp.activate(ignoringOtherApps: true)
     }
+    if readingPost && Self.isXHost(url.host) && Self.xPostId(url) == nil {
+      fail("identity_mismatch")
+      return
+    }
     view.load(URLRequest(url: url))
+  }
+
+  static func isXHost(_ host: String?) -> Bool {
+    guard let host = host?.lowercased() else { return false }
+    return ["x.com", "www.x.com", "twitter.com", "www.twitter.com"].contains(host)
+  }
+
+  static func xPostId(_ url: URL?) -> String? {
+    guard let url, url.scheme == "https", url.port == nil, url.user == nil, url.password == nil,
+      isXHost(url.host)
+    else { return nil }
+    let path = url.path
+    let patterns = [
+      "^/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,19})/?$",
+      "^/(?:[A-Za-z0-9_]{1,15}|i(?:/web)?)/articles?/([1-9][0-9]{0,19})/?$",
+    ]
+    let range = NSRange(path.startIndex..<path.endIndex, in: path)
+    for pattern in patterns {
+      if let regex = try? NSRegularExpression(pattern: pattern),
+        let match = regex.firstMatch(in: path, range: range),
+        match.numberOfRanges > 1,
+        let idRange = Range(match.range(at: 1), in: path)
+      {
+        return String(path[idRange])
+      }
+    }
+    return nil
   }
 
   static func respond(_ value: [String: Any], _ code: Int32 = 0) -> Never {
@@ -224,7 +255,7 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
       interceptRednoteRedirect(url)
       return
     }
-    if !interactive && action.targetFrame?.isMainFrame == true && !sameSite(url) {
+    if !interactive && isMain && !sameSite(url) {
       decisionHandler(.cancel)
       fail("auth_required")
       return
@@ -343,6 +374,15 @@ final class BrowserSession: NSObject, WKNavigationDelegate, WKDownloadDelegate, 
         if info["type"] as? String == "post", let entry = info["entry"] as? [String: Any],
           let observed = self.view.url?.absoluteString
         {
+          if let expectedXId = Self.xPostId(self.input) {
+            let observedId = Self.xPostId(self.view.url)
+            let entryId = entry["id"] as? String
+            let entryPlatform = entry["platform"] as? String
+            if observedId != expectedXId || entryPlatform != "x" || entryId != expectedXId {
+              self.fail("identity_mismatch")
+              return
+            }
+          }
           self.finished = true
           Self.respond(["ok": true, "entry": entry, "observed": observed])
         }

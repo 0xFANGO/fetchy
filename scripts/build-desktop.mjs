@@ -53,12 +53,12 @@ async function tool(name, args) {
 const PINNED_ARM64_RUNTIME = [
 	{
 		name: 'node',
-		cacheFile: 'node-v22.24.0-darwin-arm64.tar.gz',
-		url: 'https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz',
-		sha256: '3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b',
-		binarySha256: '4f84c06153e97c218e58201e9730761b0b7490aabc7eb176b3c358eca045ea92',
+		cacheFile: 'node-v26.15.1-darwin-arm64.tar.gz',
+		url: 'https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz',
+		sha256: '61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515',
+		binarySha256: '7bc30ef77e903a8c55b5a37593066215598f18069d0f054d4b90db5011749470',
 		kind: 'tar.gz',
-		member: 'node-v22.24.0-darwin-arm64/bin/node',
+		member: 'node-v26.15.1-darwin-arm64/bin/node',
 	},
 	{
 		name: 'yt-dlp',
@@ -191,7 +191,14 @@ async function stageBundledRuntime(targetBinDir, explicitRuntimeDir) {
 				await rename(unpacked, destination);
 			} else if (item.kind === 'tar.gz') {
 				await tool('/usr/bin/tar', ['-xzf', cachedArchive, '-C', extractScratch, item.member]);
-				await rename(path.join(extractScratch, item.member), destination);
+				const unpacked = path.join(extractScratch, item.member);
+				if (item.binarySha256) {
+					const actual = await sha256File(unpacked);
+					if (actual !== item.binarySha256) {
+						throw new Error(`Extracted SHA-256 mismatch for ${item.name}`);
+					}
+				}
+				await rename(unpacked, destination);
 			}
 		}
 		await rm(extractScratch, {recursive: true, force: true});

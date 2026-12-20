@@ -14,6 +14,7 @@ import {
 	searchLibrary,
 } from '../src/library/index.mjs';
 import {problem} from '../src/library/storage.mjs';
+import {captureWithSession} from './desktop.mjs';
 import {fetchPostPage} from '../src/library/post-pages.mjs';
 import {normalizeBrowserSpec, siteCookieHeader, withSiteCookies} from './accounts.mjs';
 import {
@@ -103,6 +104,9 @@ function makeWorkerOptions({fromBrowser} = {}) {
 			fetchPostPage(item, {
 				signal,
 				cookieHeader: (url) => siteCookieHeader(url, {fromBrowser}),
+				...(item.platform === 'x'
+					? {capturePage: (url, opts) => captureWithSession(url, opts)}
+					: {}),
 			}),
 		withSiteCookies: (input, action, opts = {}) =>
 			withSiteCookies(input, action, {

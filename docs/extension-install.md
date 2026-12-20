@@ -16,7 +16,7 @@ node /Applications/Fetchy.app/Contents/Resources/app/native/install.mjs --browse
 
 ### 从源码安装
 
-需要 Node.js 22+、Python 3.10+、FFmpeg（含 ffprobe）。小红书/抖音不需要额外软件：扩展直接从你浏览器里的视频页读取媒体信息。
+需要 Node.js 26 LTS（兼容 22.13+）、Python 3.10+、FFmpeg（含 ffprobe）。小红书/抖音不需要额外软件：扩展直接从你浏览器里的视频页读取媒体信息。
 
 在项目根目录运行：
 

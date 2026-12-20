@@ -29,7 +29,7 @@ import {
 	extractMediaWithSession,
 } from './desktop.mjs';
 import {normalizeBrowserSpec, siteCookieHeader, withSiteCookies} from './accounts.mjs';
-import {browserHeaders, fetchPostPage} from '../src/library/post-pages.mjs';
+import {browserHeaders, fetchPostPage, preferRicherXEntry} from '../src/library/post-pages.mjs';
 import {createProgress, formatGetResult, formatInfoResult, isHumanOutput} from './format.mjs';
 
 const invalid = (message) => new EngineError('invalid_arguments', message);
@@ -306,6 +306,20 @@ async function media(action, target, input, options) {
 				});
 			} catch (browserError) {
 				if (
+					browserError?.code === 'missing_audio' ||
+					(browserError?.code === 'output_invalid' &&
+						(browserError?.reason === 'missing_audio' || browserError?.warning === 'missing_audio'))
+				) {
+					const missingAudio = new EngineError(
+						'missing_audio',
+						browserError.message || '下载文件缺少有效音轨，所有候选视频流均无音频。',
+					);
+					missingAudio.reason = 'missing_audio';
+					missingAudio.warning = 'missing_audio';
+					if (browserError.details) missingAudio.details = browserError.details;
+					throw missingAudio;
+				}
+				if (
 					[
 						'no_formats',
 						'not_video',
@@ -316,6 +330,7 @@ async function media(action, target, input, options) {
 						'login_required',
 						'auth_required',
 						'unavailable',
+						'output_invalid',
 					].includes(browserError.code)
 				)
 					throw browserError;
@@ -407,15 +422,23 @@ async function exportPost(record, root, destination) {
 	}
 }
 
+export function capturePostPage(url, options) {
+	return captureWithSession(url, options);
+}
+
 async function postFor(target, input, settings, error, action) {
 	if (settings.audio) throw error;
 	if (settings.maxHeight !== undefined && error.code === 'no_formats') throw error;
 	if (!target.pageOnly && !POST_CAPABLE_PLATFORMS.has(target.platform)) throw error;
 	const checkSession = settings._hasSession ?? hasSession;
+	const capturePost = settings._captureWithSession ?? captureWithSession;
+	const readPost = settings._fetchPostPage ?? fetchPostPage;
 	const regional = target.platform === 'xiaohongshu' && isRednoteHost(new URL(target.url).hostname);
-	if (!regional && action === 'info' && error.code !== 'no_formats') throw error;
+	const isX = target.platform === 'x';
+	if (!regional && action === 'info' && !isX && error.code !== 'no_formats') throw error;
 	if (!regional && !target.pageOnly && !POST_FALLBACK_CODES.includes(error.code)) throw error;
 	let entry;
+	let captureError = null;
 	if (regional) {
 		if (
 			settings.publicOnly ||
@@ -425,7 +448,7 @@ async function postFor(target, input, settings, error, action) {
 			throw error;
 		// yt-dlp's Xiaohongshu extractor only handles the domestic website.
 		try {
-			entry = await fetchPostPage(
+			entry = await readPost(
 				{...target, sourceUrl: target.url},
 				{
 					cookieHeader: (u) => siteCookieHeader(u, {fromBrowser: settings.fromBrowser}),
@@ -444,19 +467,24 @@ async function postFor(target, input, settings, error, action) {
 		((await checkSession(input)) || target.pageOnly)
 	) {
 		try {
-			const page = await captureWithSession(input, settings);
+			const page = await capturePost(input, {
+				...settings,
+				...(target.platform !== 'web'
+					? {expectedPlatform: target.platform, expectedId: target.id}
+					: {}),
+			});
 			if (page?.type === 'post') entry = page.entry;
-		} catch (captureError) {
+		} catch (err) {
+			captureError = err;
+			if (err?.code === 'identity_mismatch') throw err;
 			if (
+				!isX &&
 				target.pageOnly &&
-				['auth_required', 'login_required', 'verification_required', 'identity_mismatch'].includes(
-					captureError?.code,
-				)
+				['auth_required', 'login_required', 'verification_required'].includes(err?.code)
 			) {
-				throw captureError;
+				throw err;
 			}
-			if (captureError?.code === 'identity_mismatch') throw captureError;
-			throw error;
+			if (!isX) throw error;
 		}
 	} else if (target.platform === 'web' && error.code === 'no_formats') {
 		try {
@@ -471,7 +499,43 @@ async function postFor(target, input, settings, error, action) {
 			throw error;
 		}
 	}
-	if (!entry || (!entry.body && !entry.attachments?.length)) throw error;
+	if (isX && (!entry || !entry.bodyComplete || (!entry.body && !entry.attachments?.length))) {
+		try {
+			const fallback = await readPost(
+				{...target, sourceUrl: target.url},
+				{
+					cookieHeader:
+						settings.publicOnly || settings.cookiesFile
+							? undefined
+							: (u) => siteCookieHeader(u, {fromBrowser: settings.fromBrowser}),
+					signal: settings.signal,
+					localOrigin: settings.localOrigin,
+					timeoutMs: settings.timeoutMs,
+				},
+			);
+			if (fallback) {
+				entry = entry ? preferRicherXEntry(entry, fallback) : fallback;
+			}
+		} catch (pageError) {
+			if (pageError?.code === 'identity_mismatch') throw pageError;
+			if (
+				!entry &&
+				target.pageOnly &&
+				['auth_required', 'login_required', 'verification_required'].includes(captureError?.code)
+			) {
+				throw captureError;
+			}
+		}
+	}
+	if (!entry || (!entry.body && !entry.attachments?.length)) {
+		if (
+			target.pageOnly &&
+			['auth_required', 'login_required', 'verification_required'].includes(captureError?.code)
+		) {
+			throw captureError;
+		}
+		throw error;
+	}
 	if (target.platform !== 'web' && (entry.platform !== target.platform || entry.id !== target.id))
 		throw new EngineError('identity_mismatch', '页面与所请求的作品不符。');
 	return entry;
@@ -755,10 +819,12 @@ export async function runGetCommand(action, args) {
 				const error = {
 					code: known ? e.code : 'engine_error',
 					message: known ? e.message : '无法完成此任务。',
+					...(e?.warning ? {warning: e.warning} : {}),
 				};
 				// One link on the command line fails as a command; a list (-i) reports each line.
 				if (singleMode) {
 					const singleErr = new EngineError(error.code, error.message);
+					if (e?.warning) singleErr.warning = e.warning;
 					singleErr.context = {
 						fromBrowser: values['from-browser'],
 						input,

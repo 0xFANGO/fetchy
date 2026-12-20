@@ -5,7 +5,7 @@ documentation improvements are all welcome.
 
 ## Prerequisites
 
-- Node.js >= 22
+- Node.js 26 LTS (compatible with >= 22.13.0)
 - FFmpeg (with `ffprobe`)
 - Python 3.10+ for the pinned yt-dlp in `requirements.txt`
 
@@ -33,7 +33,7 @@ project yt-dlp are skipped when `.venv` is missing. Manual end-to-end checks
 against real sites are recorded in the [CLI validation log](docs/validation.md)
 and the [extension validation log](docs/extension-validation.md).
 
-PRs and pushes to `main` run CI on Node 22 and 24 with the pinned yt-dlp,
+PRs and pushes to `main` run CI on Node 26 LTS and 22 with the pinned yt-dlp,
 Python 3.12 and FFmpeg. CI verifies media-test dependencies before running
 formatting, lint, tests and extension packaging. Keep `requirements.txt` as
 the shared yt-dlp version source; after updating it, rerun `npm run deps:install`
