@@ -2094,6 +2094,7 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
   @Published var postMeta = ""
   @Published var postPreview = ""
   @Published var postIsVideo = false
+  @Published var postIsArticle = false
   @Published var folderName = ""
   @Published var items: [PanelItem] = []
   @Published var selected: Set<String> = []
@@ -2137,6 +2138,8 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
     queuedItemIds = []
     pages = []
     post = nil
+    postIsVideo = false
+    postIsArticle = false
     media = []
     selectedMedia = []
     userEditedMediaSelection = false
@@ -2176,16 +2179,30 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       complete = false
       total = nil
       stalled = 0
-      mediaTask?.cancel()
-      mediaTask = nil
-      media = []
+      let platform = entry["platform"] as? String ?? ""
       let attachments = entry["attachments"] as? [[String: Any]] ?? []
       let images = attachments.filter { $0["kind"] as? String == "image" }.count
       let videos = attachments.filter { $0["kind"] as? String == "video" }.count
-      let isVideoPost = (entry["kind"] as? String == "video") || videos > 0
-      let isArticle = (entry["kind"] as? String == "article") || (entry["bodyFormat"] as? String == "markdown")
+      let isVideoPost =
+        (entry["kind"] as? String == "video")
+        || (entry["mediaHint"] as? String == "video")
+        || videos > 0
+      let isArticle =
+        !isVideoPost
+        && ((entry["kind"] as? String == "article")
+          || (entry["mediaHint"] as? String == "article")
+          || (entry["bodyFormat"] as? String == "markdown"))
       let bodyText = (entry["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      // Keep media sniffing active for X video posts so unplayed/MSE streams stay detectable.
+      if platform == "x" && isVideoPost {
+        if mediaTask == nil { startMediaSniff(mine) }
+      } else {
+        mediaTask?.cancel()
+        mediaTask = nil
+        media = []
+      }
       postIsVideo = isVideoPost
+      postIsArticle = isArticle
       let formatTag: String
       if isVideoPost {
         formatTag = videos > 1 ? "\(videos) 个视频 · MP4" : "视频 · MP4"
@@ -2460,8 +2477,26 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
           let nextEntry = page["entry"] as? [String: Any]
           let nextKey = nextEntry.flatMap { self.key($0) }
           let nextTitle = (nextEntry?["title"] as? String) ?? ""
+          let nextAttachments = nextEntry?["attachments"] as? [[String: Any]] ?? []
+          let nextVideos = nextAttachments.filter { $0["kind"] as? String == "video" }.count
+          let nextIsVideo =
+            (nextEntry?["kind"] as? String == "video")
+            || (nextEntry?["mediaHint"] as? String == "video")
+            || nextVideos > 0
+          let nextBodyComplete = (nextEntry?["bodyComplete"] as? Bool) ?? false
+          let prevBodyComplete = (self.post?["bodyComplete"] as? Bool) ?? false
+          let nextBodyCount = (nextEntry?["body"] as? String ?? "").count
+          let prevBodyCount = (self.post?["body"] as? String ?? "").count
+          let prevAttachmentsCount = (self.post?["attachments"] as? [[String: Any]] ?? []).count
+          let nextKind = (nextEntry?["kind"] as? String) ?? ""
+          let prevKind = (self.post?["kind"] as? String) ?? ""
           if self.kind != "post" || nextKey != self.post.flatMap(self.key)
             || (!nextTitle.isEmpty && nextTitle != self.postTitle)
+            || nextIsVideo != self.postIsVideo
+            || nextBodyComplete != prevBodyComplete
+            || nextKind != prevKind
+            || nextBodyCount > prevBodyCount
+            || nextAttachments.count != prevAttachmentsCount
           {
             self.applySnapshot(page, mine: mine)
           }
@@ -2819,11 +2854,22 @@ struct SitePanel: View {
       if !panel.postPreview.isEmpty {
         Text(panel.postPreview).font(.callout).lineLimit(5).foregroundStyle(.secondary)
       }
-      Button(panel.submitting ? "正在加入队列…" : (panel.postIsVideo ? "下载这个视频" : "保存这篇帖子")) {
+      Button(
+        panel.submitting
+          ? "正在加入队列…"
+          : (panel.postIsVideo ? "下载这个视频" : (panel.postIsArticle ? "保存这篇长文" : "保存这篇帖子"))
+      ) {
         Task { await panel.savePost() }
       }
       .buttonStyle(.borderedProminent)
       .disabled(panel.submitting)
+      if panel.postIsVideo && !panel.media.isEmpty {
+        Divider().padding(.vertical, 4)
+        Text("嗅探到的视频流 (\(panel.media.count))")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+        sniffedMediaList
+      }
     }
   }
 

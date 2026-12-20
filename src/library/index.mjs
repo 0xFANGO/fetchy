@@ -166,11 +166,11 @@ async function inputsFor(items, folder, root, options, seed) {
 			const {key} = entryIdentity(raw, folder);
 			if (selected && !selected.has(key)) continue;
 			const item = await normalizeEntry(raw, folder, root, options);
-			// A listing row without text or files is read from its post page when
-			// the worker has a reader (see options.readDetails).
+			// A listing row without text or files (or a truncated X Note Tweet / Article card)
+			// is read from its post page when the worker has a reader (see options.readDetails).
 			if (
-				!item.body &&
-				!item.attachments.length &&
+				((!item.body && !item.attachments.length) ||
+					(item.platform === 'x' && !item.bodyComplete)) &&
 				item.kind !== 'video' &&
 				item.coverage !== 'unavailable_resource'
 			)
@@ -444,7 +444,11 @@ async function fillDetails(ctx, item, details, options) {
 			platform: item.platform,
 			id: item.id,
 			sourceUrl: served?.url ?? item.sourceUrl,
-			attachments: (details.attachments ?? []).map(({kind, alt}) => ({kind, alt})),
+			attachments: (details.attachments ?? []).map(({kind, alt, mimeType, data}) => ({
+				kind,
+				alt,
+				...(data ? {mimeType, data} : {}),
+			})),
 		},
 		null,
 		ctx.root,
@@ -482,6 +486,11 @@ async function fillDetails(ctx, item, details, options) {
 				options.signal?.throwIfAborted();
 				const i = nextAttachment++;
 				const a = read.attachments[i];
+				if (a.path) {
+					completedAttachments++;
+					emitAttachmentProgress();
+					continue;
+				}
 				const url = details.attachments[i]?.url;
 				delete a.missing;
 				try {
@@ -512,15 +521,19 @@ async function fillDetails(ctx, item, details, options) {
 		}),
 	);
 	delete item.readError;
+	const useReadBody =
+		!item.body || read.bodyComplete || (!item.bodyComplete && read.body.length >= item.body.length);
+	const nextAttachments =
+		read.attachments.length || !item.attachments.length ? read.attachments : item.attachments;
 	Object.assign(item, {
 		sourceUrl: read.sourceUrl,
 		kind: details.kind === 'video' ? 'video' : item.kind,
 		title: read.title || item.title,
 		author: read.author || item.author,
-		body: read.body,
-		bodyFormat: read.bodyFormat,
-		bodyComplete: read.bodyComplete,
-		attachments: read.attachments,
+		body: useReadBody ? read.body : item.body,
+		bodyFormat: useReadBody ? read.bodyFormat : item.bodyFormat,
+		bodyComplete: useReadBody ? read.bodyComplete : item.bodyComplete,
+		attachments: nextAttachments,
 		missing: unique([...item.missing, ...read.missing]),
 		coverage: read.coverage || item.coverage,
 	});
@@ -780,22 +793,34 @@ export async function runLibraryTask(id, options = {}) {
 					// A row merged with a fuller copy of the same post keeps that copy's text and files.
 					if (
 						item.needsDetails &&
-						!item.body &&
-						!item.attachments.length &&
+						((!item.body && !item.attachments.length) ||
+							(item.platform === 'x' && !item.bodyComplete)) &&
 						options.readDetails &&
 						old?.status !== 'complete'
 					) {
 						emitItem({stage: 'reading_post', downloadedBytes: 0, totalBytes: 0});
-						const details = await options.readDetails(item, {taskId: id, signal: itemSignal});
-						if (!details) throw problem('source_unavailable', 'Could not read original post.');
-						fetchedOverNetwork = true;
-						await fillDetails(ctx, item, details, itemOptions);
-						if (
-							item.coverage === 'preview' &&
-							!item.bodyComplete &&
-							item.attachments.every((a) => !a.path)
-						)
-							throw problem('source_unavailable', 'Only an incomplete preview was available.');
+						let details;
+						try {
+							details = await options.readDetails(item, {taskId: id, signal: itemSignal});
+						} catch (readErr) {
+							if (item.platform === 'x' && (item.body || item.attachments.length)) {
+								item.readError = errorCode(readErr);
+							} else {
+								throw readErr;
+							}
+						}
+						if (details) {
+							fetchedOverNetwork = true;
+							await fillDetails(ctx, item, details, itemOptions);
+							if (
+								item.coverage === 'preview' &&
+								!item.bodyComplete &&
+								item.attachments.every((a) => !a.path)
+							)
+								throw problem('source_unavailable', 'Only an incomplete preview was available.');
+						} else if (!item.body && !item.attachments.length) {
+							throw problem('source_unavailable', 'Could not read original post.');
+						}
 					}
 					// Never save an empty media-less shell into works when every expected media download failed.
 					if (

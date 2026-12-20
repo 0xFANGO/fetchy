@@ -634,11 +634,21 @@ export class LibraryBridge {
 		}
 		const url = this.visits.get(k) ?? item.sourceUrl;
 		const session = await this.session();
+		const capturePage =
+			item.platform === 'x'
+				? typeof session.capturePage === 'function'
+					? (targetUrl, opts) => session.capturePage(targetUrl, opts)
+					: async (targetUrl, opts) => {
+							const {capturePostPage} = await import('../bin/get.mjs');
+							return capturePostPage(targetUrl, opts);
+						}
+				: undefined;
 		return fetchPostPage(item, {
 			url,
 			cookieHeader: (href) => session.cookieHeader(href),
 			signal,
 			localOrigin: this.options.localOrigin,
+			capturePage,
 		});
 	}
 	async run(task, options, pending) {

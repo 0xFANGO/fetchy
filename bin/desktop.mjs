@@ -281,6 +281,16 @@ export async function downloadWithSession(input, options = {}) {
 	}
 }
 
+function postIdentity(url) {
+	const pagePost = browserPostTarget(url);
+	if (pagePost) return pagePost;
+	try {
+		const target = normalizeUrl(url.href);
+		if (target.id) return target;
+	} catch {}
+	return null;
+}
+
 export function samePost(input, candidate, entry) {
 	let a, b;
 	try {
@@ -290,27 +300,16 @@ export function samePost(input, candidate, entry) {
 		return false;
 	}
 	if (b.username || b.password) return false;
-	const pagePost = browserPostTarget(a);
-	if (pagePost) {
-		const captured = browserPostTarget(b);
+	const expected = postIdentity(a);
+	if (expected) {
+		const captured = postIdentity(b);
 		return (
-			captured?.platform === pagePost.platform &&
-			captured.id === pagePost.id &&
-			entry.platform === pagePost.platform &&
-			entry.id === pagePost.id
+			captured?.platform === expected.platform &&
+			captured.id === expected.id &&
+			entry.platform === expected.platform &&
+			entry.id === expected.id
 		);
 	}
-	try {
-		const expected = normalizeUrl(a.href),
-			captured = normalizeUrl(b.href);
-		if (expected.id && captured.id)
-			return (
-				expected.platform === captured.platform &&
-				expected.id === captured.id &&
-				entry.platform === expected.platform &&
-				entry.id === expected.id
-			);
-	} catch {}
 	return a.origin === b.origin && a.pathname.replace(/\/$/, '') === b.pathname.replace(/\/$/, '');
 }
 
