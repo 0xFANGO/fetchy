@@ -4,6 +4,12 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+### Added
+
+- Added a native macOS **Collections (`收藏夹`)** workspace with a three-column layout (platform folder tree with health dots, inspiration stream with search/type filters/grid-list toggle/text-only cards/`Space` Quick Look, and an on-demand detail inspector with live-saved personal notes, tags, and on-demand original downloads).
+- Added a decoupled SQLite collections index and low-risk incremental sync engine for Bilibili, Xiaohongshu, and X (first-screen anchor zero-scroll stop, human-paced pagination with hard page caps, manual historical backfill cursors, passive WebKit JSON interception with DOM fallback, and instant zero-retry circuit breaking on 403/429/auth/captcha/empty anomalies).
+- Added a zero-dependency Node 26 stdio read-only MCP server (`fetchy mcp`), `fetchy collections` CLI subcommands, an open-standard Agent Skill (`skills/fetchy/SKILL.md`), and Claude Code plugin/marketplace manifests (`.claude-plugin/`).
+
 ### Changed
 
 - Upgraded the bundled macOS runtime, in-app RuntimeManager installer, CI primary matrix, and documentation to Node.js 26 LTS (`v26.15.1`) while preserving `>=22.13.0` compatibility.
