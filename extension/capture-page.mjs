@@ -275,13 +275,185 @@ export function captureArchivePage(allowLoopback = false) {
 			entry.bodyComplete = typeof note.desc === 'string';
 			const domains = ['xhscdn.com', 'xhsimg.com', 'xiaohongshu.com'];
 			if (note.type === 'video') {
-				const streams = Object.values(note.video?.media?.stream || {})
-					.flat()
-					.filter((v) => v?.masterUrl);
-				streams.sort(
-					(a, b) => Number(b.width) * Number(b.height) - Number(a.width) * Number(a.height),
+				const nonNeg = (value) => {
+					if ((typeof value !== 'number' && typeof value !== 'string') || value === '') return null;
+					const n = Number(value);
+					return Number.isFinite(n) && n >= 0 ? n : null;
+				};
+				const audioCodecState = (value) => {
+					if (typeof value !== 'string') return 'unknown';
+					const cleaned = value.trim();
+					if (!cleaned || /^(?:none|no|null|mute|muted|silent)$/i.test(cleaned)) return 'absent';
+					return 'present';
+				};
+				const streamAudioScore = (item, family) => {
+					let hasExplicitNo = false;
+					let hasExplicitYes = false;
+					if (
+						item.hasAudio === false ||
+						item.videoOnly === true ||
+						item.noAudio === true ||
+						item.mute === true ||
+						item.muted === true ||
+						item.audio === false ||
+						item.audioStream === false ||
+						(item.audioFileId !== undefined && item.audioFileId !== null && item.audioFileId !== '')
+					) {
+						hasExplicitNo = true;
+					}
+					if (item.hasAudio === true || item.audio === true || item.audioStream === true) {
+						hasExplicitYes = true;
+					}
+					const codecState = audioCodecState(item.audioCodec);
+					if (codecState === 'absent') hasExplicitNo = true;
+					else if (codecState === 'present') hasExplicitYes = true;
+					const audioBitrate = nonNeg(item.audioBitrate);
+					if (audioBitrate === 0) hasExplicitNo = true;
+					else if (audioBitrate !== null && audioBitrate > 0) hasExplicitYes = true;
+					const audioChannels = nonNeg(item.audioChannels);
+					if (audioChannels === 0) hasExplicitNo = true;
+					else if (audioChannels !== null && audioChannels > 0) hasExplicitYes = true;
+					for (const nested of [item.audio, item.audioStream]) {
+						if (typeof nested === 'string') {
+							const trimmed = nested.trim();
+							if (/^https?:\/\//i.test(trimmed) || /^(?:none|no|null|false)$/i.test(trimmed)) {
+								hasExplicitNo = true;
+							} else if (trimmed) {
+								hasExplicitYes = true;
+							}
+						} else if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+							if (
+								(typeof nested.masterUrl === 'string' && nested.masterUrl) ||
+								(typeof nested.url === 'string' && nested.url) ||
+								(typeof nested.src === 'string' && nested.src)
+							) {
+								hasExplicitNo = true;
+							} else {
+								const nestedCodec = audioCodecState(nested.codec ?? nested.audioCodec);
+								if (nestedCodec === 'absent') hasExplicitNo = true;
+								else if (nestedCodec === 'present') hasExplicitYes = true;
+								const nestedBitrate = nonNeg(nested.bitrate ?? nested.audioBitrate);
+								if (nestedBitrate === 0) hasExplicitNo = true;
+								else if (nestedBitrate !== null && nestedBitrate > 0) hasExplicitYes = true;
+								const nestedChannels = nonNeg(nested.channels ?? nested.audioChannels);
+								if (nestedChannels === 0) hasExplicitNo = true;
+								else if (nestedChannels !== null && nestedChannels > 0) hasExplicitYes = true;
+							}
+						}
+					}
+					const streamType = typeof item.streamType === 'string' ? item.streamType : '';
+					const format = typeof item.format === 'string' ? item.format : '';
+					const streamDesc = typeof item.streamDesc === 'string' ? item.streamDesc : '';
+					const familyName = typeof family === 'string' ? family : '';
+					const videoOnlyRe =
+						/(?:video[_-]?only|no[_-]?audio|silent|mute|pure[_-]?video|dash[_-]?video)/i;
+					if (
+						(streamType && (videoOnlyRe.test(streamType) || /^video$/i.test(streamType.trim()))) ||
+						(format && videoOnlyRe.test(format)) ||
+						(streamDesc && /(?:video[_-]?only|no[_-]?audio|无音|静音)/i.test(streamDesc)) ||
+						(familyName && videoOnlyRe.test(familyName))
+					) {
+						hasExplicitNo = true;
+					} else if (streamType && /(?:mux|audio[_-]?video|^av$)/i.test(streamType.trim())) {
+						hasExplicitYes = true;
+					}
+					const codecList = [item.codecs, item.codec, item.mimeType].find(
+						(v) => typeof v === 'string' && v,
+					);
+					if (codecList) {
+						if (
+							/\b(?:mp4a(?:\.[\da-f.]+)?|aac|opus|mp3|vorbis|flac|ac-?3|ec-?3)\b/i.test(codecList)
+						) {
+							hasExplicitYes = true;
+						} else if (
+							!hasExplicitYes &&
+							/\b(?:avc1|hvc1|hev1|av01|vp0?9)\b/i.test(codecList) &&
+							!codecList.includes(',')
+						) {
+							hasExplicitNo = true;
+						}
+					}
+					if (
+						!hasExplicitYes &&
+						((format && /^dash$/i.test(format.trim())) ||
+							(streamType && /^dash$/i.test(streamType.trim())))
+					) {
+						hasExplicitNo = true;
+					}
+					if (hasExplicitNo) return 0;
+					if (hasExplicitYes) return 2;
+					return 1;
+				};
+				const videoCodecScore = (value) => {
+					if (typeof value !== 'string') return 0;
+					if (/^(?:h264|avc|ef4)$/i.test(value.trim())) return 2;
+					if (/^(?:h265|hevc)$/i.test(value.trim())) return 1;
+					return 0;
+				};
+				const streamMap = note.video?.media?.stream;
+				const ranked = [];
+				if (streamMap && typeof streamMap === 'object' && !Array.isArray(streamMap)) {
+					for (const [family, list] of Object.entries(streamMap)) {
+						if (!Array.isArray(list)) continue;
+						for (const item of list) {
+							if (!item || typeof item !== 'object') continue;
+							const rawUrls = [
+								item.masterUrl,
+								...(Array.isArray(item.backupUrls) ? item.backupUrls : []),
+							];
+							const urls = [];
+							for (const raw of rawUrls) {
+								const resolved = imgUrl(raw, domains);
+								if (resolved && !urls.includes(resolved)) urls.push(resolved);
+							}
+							if (!urls.length) continue;
+							const width = Number(item.width);
+							const height = Number(item.height);
+							const area = width > 0 && height > 0 ? width * height : 0;
+							const fps = Number(item.fps) > 0 ? Number(item.fps) : 0;
+							const bitrate =
+								Number(item.avgBitrate ?? item.bitRate) > 0
+									? Number(item.avgBitrate ?? item.bitRate)
+									: 0;
+							ranked.push({
+								audioScore: streamAudioScore(item, family),
+								area,
+								fps,
+								vcodecScore: videoCodecScore(item.videoCodec),
+								bitrate,
+								urls,
+							});
+						}
+					}
+				}
+				ranked.sort(
+					(a, b) =>
+						b.audioScore - a.audioScore ||
+						b.area - a.area ||
+						b.fps - a.fps ||
+						b.vcodecScore - a.vcodecScore ||
+						b.bitrate - a.bitrate,
 				);
-				entry.attachments = [media('video', streams[0]?.masterUrl, domains)];
+				const candidates = [];
+				for (const stream of ranked) {
+					for (const u of stream.urls) {
+						if (!candidates.includes(u)) candidates.push(u);
+					}
+				}
+				entry.kind = 'video';
+				entry.mediaHint = 'video';
+				entry.attachments = candidates.length
+					? [
+							{
+								kind: 'video',
+								url: candidates[0],
+								alt: '',
+								candidates,
+								fallbackUrls: candidates.slice(1),
+								expectAudio: true,
+							},
+						]
+					: [{kind: 'video', missing: true, alt: ''}];
 			} else {
 				if (!Array.isArray(note.imageList)) entry.missing = ['image list'];
 				for (const img of note.imageList || []) {
@@ -289,7 +461,10 @@ export function captureArchivePage(allowLoopback = false) {
 						img.urlDefault || img.url || img.infoList?.find((x) => x.imageScene === 'WB_DFT')?.url;
 					entry.attachments.push(media('image', original, domains));
 					if (img.livePhoto || img.livePhotoUrl)
-						entry.attachments.push(media('video', img.livePhotoUrl || img.videoUrl, domains));
+						entry.attachments.push({
+							...media('video', img.livePhotoUrl || img.videoUrl, domains),
+							expectAudio: false,
+						});
 				}
 			}
 			return {type: 'post', entry};
@@ -516,12 +691,12 @@ export function captureArchivePage(allowLoopback = false) {
 				all(
 					root,
 					'[data-testid="tweet-text-show-more-link"],[data-testid="paywall"],.paywall',
-				).some((el) => !isInQuoteTweet(el))
+				).some((el) => !isInQuote(el))
 			)
 				return true;
 			return all(root, 'button,a[role=button]').some(
 				(el) =>
-					!isInQuoteTweet(el) &&
+					!isInQuote(el) &&
 					/^(?:show more|read more|展开全文|展开阅读全文|阅读剩余全文|显示更多)$/i.test(txt(el)),
 			);
 		};
@@ -545,6 +720,7 @@ export function captureArchivePage(allowLoopback = false) {
 					? new URL(a.href, url.origin).origin + new URL(a.href, url.origin).pathname
 					: url.origin + url.pathname);
 			const articleView =
+				(tweet.matches?.('[data-testid="twitterArticleReadView"]') ? tweet : null) ||
 				ownOne(tweet, '[data-testid="twitterArticleReadView"]', isInQuoteTweet) ||
 				(forcedId && primary
 					? all(primary, '[data-testid="twitterArticleReadView"]').find((el) => {
@@ -553,11 +729,17 @@ export function captureArchivePage(allowLoopback = false) {
 							return !hostTweet || hostTweet === tweet;
 						})
 					: null);
-			const articleRich = ownOne(
-				articleView || tweet,
-				'[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
-				isInQuoteTweet,
-			);
+			const articleRich =
+				(tweet.matches?.(
+					'[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+				)
+					? tweet
+					: null) ||
+				ownOne(
+					articleView || tweet,
+					'[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+					isInQuoteTweet,
+				);
 			const articleRoot = articleView || articleRich || null;
 			const articleBodyRoot = articleRich || articleView || null;
 			const articleCard = !articleRoot && hasOwnArticleCard(tweet);
@@ -596,12 +778,13 @@ export function captureArchivePage(allowLoopback = false) {
 				mediaSelector,
 				['pbs.twimg.com', 'video.twimg.com'],
 				{
-					excludeQuoteLinks: !articleRoot,
+					excludeQuoteLinks: true,
 					skipBlobVideo: true,
 					excludeVideoThumbs: true,
 				},
 			);
-			const video = hasOwnVideo(tweet);
+			const videoScope = articleRoot || tweet;
+			const video = hasOwnVideo(videoScope);
 			const hasImage = entry.attachments.some((m) => m.kind === 'image');
 			if (video) {
 				entry.kind = 'video';
@@ -615,9 +798,9 @@ export function captureArchivePage(allowLoopback = false) {
 				entry.mediaHint = 'text';
 			}
 			const videoPoster =
-				ownOne(tweet, 'video', isInQuote)?.getAttribute?.('poster') ||
+				ownOne(videoScope, 'video', isInQuote)?.getAttribute?.('poster') ||
 				ownOne(
-					tweet,
+					videoScope,
 					'[data-testid="videoPreview"] img,[data-testid="videoComponent"] img,[data-testid="videoPlayer"] img',
 					isInQuote,
 				)?.getAttribute?.('src') ||
@@ -676,14 +859,13 @@ export function captureArchivePage(allowLoopback = false) {
 			const targetNode =
 				tweet ||
 				(routeKind === 'article' &&
-					(standaloneArticle
-						? primary
-						: tweets.find((el) =>
-								query(
-									el,
-									'[data-testid="twitterArticleReadView"],[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
-								),
-							)));
+					(standaloneArticle ||
+						tweets.find((el) =>
+							query(
+								el,
+								'[data-testid="twitterArticleReadView"],[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]',
+							),
+						)));
 			if (!targetNode) return unsupported('source_not_ready');
 			const expandBtn = all(targetNode, 'button[data-testid="tweet-text-show-more-link"]').find(
 				(el) => !isInQuoteTweet(el) && el.getAttribute?.('data-fetchy-expanded') !== '1',
@@ -915,8 +1097,12 @@ export function captureArchivePage(allowLoopback = false) {
 						if (count !== null) return count;
 					}
 				}
+				const titleExcludeSel =
+					'h1,h2,h3,h4,#video-title,[id="video-title"],.yt-lockup-metadata-view-model-wiz__title,.yt-lockup-metadata-view-model__title';
 				for (const el of all(card, 'span,div,p')) {
-					if (el.closest?.('h3,#video-title,[id="video-title"]')) continue;
+					if (el.matches?.(titleExcludeSel)) continue;
+					if (el.closest?.(titleExcludeSel)) continue;
+					if (query(el, titleExcludeSel)) continue;
 					const text = cleanText(txt(el));
 					if (!text || text.length > 40) continue;
 					const count = parseYtVideoCount(text, false);
@@ -991,6 +1177,15 @@ export function captureArchivePage(allowLoopback = false) {
 				...(total !== null ? {total} : {}),
 				...(cover ? {cover} : {}),
 			}));
+			if (!dirs.length) {
+				const emptyState = query(document, 'ytd-message-renderer,yt-page-empty-state-view-model');
+				const loading = query(
+					document,
+					'tp-yt-paper-spinner[active],ytd-continuation-item-renderer,yt-loading-spinner',
+				);
+				if (emptyState && !loading) return {type: 'folders', folders: [], complete: true};
+				return unsupported('source_not_ready');
+			}
 			return {type: 'folders', folders: dirs, complete: false};
 		}
 		const ytId =

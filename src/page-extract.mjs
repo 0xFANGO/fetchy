@@ -153,21 +153,6 @@ export function extractPageMedia({platform, expectedId, snapshot} = {}) {
 			}
 		}
 
-		const codecList = text(item.codecs) || text(item.codec) || text(item.mimeType);
-		if (codecList) {
-			const audioMatch = /\b(mp4a(?:\.[\da-f.]+)?|aac|opus|mp3|vorbis|flac|ac-?3|ec-?3)\b/i.exec(
-				codecList,
-			);
-			if (audioMatch) {
-				hasExplicitYes = true;
-				acodec ??= audioMatch[1].toLowerCase().startsWith('mp4a')
-					? 'aac'
-					: audioMatch[1].toLowerCase();
-			} else if (/\b(?:avc1|hvc1|hev1|av01|vp0?9)\b/i.test(codecList) && !codecList.includes(',')) {
-				hasExplicitNo = true;
-			}
-		}
-
 		const streamType = text(item.streamType);
 		const format = text(item.format);
 		const streamDesc = text(item.streamDesc);
@@ -184,6 +169,26 @@ export function extractPageMedia({platform, expectedId, snapshot} = {}) {
 		} else if (streamType && /(?:mux|audio[_-]?video|^av$)/i.test(streamType.trim())) {
 			hasExplicitYes = true;
 		}
+
+		const codecList = text(item.codecs) || text(item.codec) || text(item.mimeType);
+		if (codecList) {
+			const audioMatch = /\b(mp4a(?:\.[\da-f.]+)?|aac|opus|mp3|vorbis|flac|ac-?3|ec-?3)\b/i.exec(
+				codecList,
+			);
+			if (audioMatch) {
+				hasExplicitYes = true;
+				acodec ??= audioMatch[1].toLowerCase().startsWith('mp4a')
+					? 'aac'
+					: audioMatch[1].toLowerCase();
+			} else if (
+				!hasExplicitYes &&
+				/\b(?:avc1|hvc1|hev1|av01|vp0?9)\b/i.test(codecList) &&
+				!codecList.includes(',')
+			) {
+				hasExplicitNo = true;
+			}
+		}
+
 		if (
 			!hasExplicitYes &&
 			((format && /^dash$/i.test(format.trim())) ||

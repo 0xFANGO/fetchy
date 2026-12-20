@@ -274,6 +274,18 @@ const fixtures = [
 					<h3><a href="/playlist?list=PL_NO_COUNT">Top 10 videos of 2026</a></h3>
 					<a href="/playlist?list=PL_NO_COUNT">View full playlist</a>
 				</yt-lockup-view-model>
+				<yt-lockup-view-model>
+					<div class="title-wrapper">
+						<h3><a href="/playlist?list=PL_WRAPPED_HEADING">Top 10 videos of 2026</a></h3>
+					</div>
+					<a href="/playlist?list=PL_WRAPPED_HEADING">View full playlist</a>
+				</yt-lockup-view-model>
+				<yt-lockup-view-model>
+					<div class="legacy-title-wrapper">
+						<span id="video-title"><a href="/playlist?list=PL_WRAPPED_ID">5 个视频精选</a></span>
+					</div>
+					<a href="/playlist?list=PL_WRAPPED_ID">查看完整播放列表</a>
+				</yt-lockup-view-model>
 			</main>
 		`,
 		expected: [
@@ -290,6 +302,18 @@ const fixtures = [
 				id: 'PL_NO_COUNT',
 				name: 'Top 10 videos of 2026',
 				url: 'https://www.youtube.com/playlist?list=PL_NO_COUNT',
+			},
+			{
+				platform: 'youtube',
+				id: 'PL_WRAPPED_HEADING',
+				name: 'Top 10 videos of 2026',
+				url: 'https://www.youtube.com/playlist?list=PL_WRAPPED_HEADING',
+			},
+			{
+				platform: 'youtube',
+				id: 'PL_WRAPPED_ID',
+				name: '5 个视频精选',
+				url: 'https://www.youtube.com/playlist?list=PL_WRAPPED_ID',
 			},
 		],
 	},
@@ -342,3 +366,77 @@ test(
 		}
 	},
 );
+
+test('Finding 9 & 10: empty unhydrated /feed/playlists returns source_not_ready, explicit empty state completes, and wrapped headings never fabricate counts', () => {
+	// 1. Unhydrated empty /feed/playlists returns source_not_ready so desktop/extension wait for hydration.
+	const unhydratedDoc = {
+		querySelector: () => null,
+		querySelectorAll: () => [],
+	};
+	const unhydrated = invokeArchive('https://www.youtube.com/feed/playlists', unhydratedDoc);
+	assert.equal(unhydrated.type, 'unsupported');
+	assert.equal(unhydrated.reason, 'source_not_ready');
+
+	// 2. Explicit empty state without loading spinner returns complete empty folders list.
+	const emptyStateDoc = {
+		querySelector: (sel) =>
+			sel.includes('ytd-message-renderer') ? {tagName: 'YTD-MESSAGE-RENDERER'} : null,
+		querySelectorAll: () => [],
+	};
+	const emptyState = invokeArchive('https://www.youtube.com/feed/playlists', emptyStateDoc);
+	assert.equal(emptyState.type, 'folders');
+	assert.equal(emptyState.complete, true);
+	assert.deepEqual(Array.from(emptyState.folders), []);
+
+	// 3. Unit DOM check: wrapper <div> containing <h3>Top 10 videos of 2026</h3> must never produce total: 10.
+	const titleAnchor = {
+		href: 'https://www.youtube.com/playlist?list=PL_UNIT_WRAP',
+		title: 'Top 10 videos of 2026',
+		innerText: 'Top 10 videos of 2026',
+		getAttribute: (name) =>
+			name === 'href'
+				? '/playlist?list=PL_UNIT_WRAP'
+				: name === 'title'
+					? 'Top 10 videos of 2026'
+					: null,
+		closest: () => null,
+		querySelector: () => null,
+	};
+	const heading = {
+		innerText: 'Top 10 videos of 2026',
+		getAttribute: () => null,
+		closest: () => null,
+		matches: (sel) => sel.includes('h3'),
+		querySelector: () => null,
+	};
+	const wrapperDiv = {
+		innerText: 'Top 10 videos of 2026',
+		getAttribute: () => null,
+		closest: () => null,
+		matches: () => false,
+		querySelector: (sel) => (sel.includes('h3') ? heading : null),
+	};
+	const card = {
+		closest: () => null,
+		querySelectorAll: (sel) => {
+			if (sel.includes('a[href*="list="]')) return [titleAnchor];
+			if (sel === 'h3') return [heading];
+			if (sel === 'span,div,p') return [wrapperDiv];
+			return [];
+		},
+		querySelector: () => null,
+	};
+	const browse = {
+		closest: () => null,
+		querySelectorAll: (sel) => (sel.includes('yt-lockup-view-model') ? [card] : []),
+	};
+	const wrappedDoc = {
+		querySelector: () => null,
+		querySelectorAll: (sel) => (sel.includes('ytd-browse') ? [browse] : []),
+	};
+	const wrappedRes = invokeArchive('https://www.youtube.com/feed/playlists', wrappedDoc);
+	assert.equal(wrappedRes.type, 'folders');
+	assert.equal(wrappedRes.folders.length, 1);
+	assert.equal(wrappedRes.folders[0].name, 'Top 10 videos of 2026');
+	assert.equal(wrappedRes.folders[0].total, undefined);
+});

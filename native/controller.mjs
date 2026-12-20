@@ -532,7 +532,7 @@ export class NativeController extends EventEmitter {
 			} catch (error) {
 				if (
 					!refreshOnValidationFailure ||
-					error.code !== 'output_invalid' ||
+					!['output_invalid', 'missing_audio'].includes(error.code) ||
 					controller.signal.aborted
 				)
 					throw error;

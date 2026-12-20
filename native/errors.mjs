@@ -31,6 +31,7 @@ const messages = {
 	identity_mismatch: '无法确认目标视频，请检查链接后重试。',
 	wrong_video: '无法确认目标视频，请检查链接后重试。',
 	output_invalid: '下载文件校验失败，未将本次任务标记为已保存。',
+	missing_audio: '下载文件缺少有效音轨，所有候选视频流均无音频，未保存该视频。',
 	invalid_media_url: '视频媒体地址未通过安全校验，请重新解析。',
 	directory_invalid: '保存目录不存在或不可用，请重新选择文件夹。',
 	directory_unwritable: '无法写入保存目录，请检查权限或重新选择文件夹。',
@@ -60,11 +61,23 @@ export function bridgeError(code) {
 	});
 }
 export function publicError(error) {
+	const missingAudio =
+		error?.code === 'missing_audio' ||
+		(error?.code === 'output_invalid' &&
+			(error?.reason === 'missing_audio' || error?.warning === 'missing_audio'));
 	const code = ['EACCES', 'EPERM', 'EROFS'].includes(error?.code)
 		? 'directory_unwritable'
 		: error?.code === 'ENOSPC'
 			? 'disk_full'
-			: error?.code;
+			: missingAudio
+				? 'missing_audio'
+				: error?.code;
 	const safe = bridgeError(code);
-	return {code: safe.code, message: safe.message};
+	return {
+		code: safe.code,
+		message: safe.message,
+		...(safe.code === 'missing_audio' || error?.warning === 'missing_audio'
+			? {warning: 'missing_audio'}
+			: {}),
+	};
 }

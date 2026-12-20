@@ -9,6 +9,7 @@ import {publishVideoFile, videoFilename} from '../src/filenames.mjs';
 import {EngineError, runProcess} from '../src/process.mjs';
 import {siteForHost} from '../src/sites/index.mjs';
 import {browserOnlySite, browserPostTarget} from '../src/sites/page-posts.mjs';
+import {X_HOSTS} from '../src/sites/x.mjs';
 import {normalizeUrl} from '../src/urls.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -316,6 +317,18 @@ export function samePost(input, candidate, entry) {
 /** Temporary attachment URLs are consumed by the library worker and must never be logged. */
 export async function captureWithSession(input, options = {}) {
 	const {url, hosts, profile} = sessionTarget(input);
+	const expected = postIdentity(url);
+	if (options.expectedPlatform || options.expectedId) {
+		if (
+			!expected ||
+			(options.expectedPlatform && expected.platform !== options.expectedPlatform) ||
+			(options.expectedId && expected.id !== String(options.expectedId))
+		) {
+			throw new EngineError('identity_mismatch', '输入链接与目标作品不符，已拒绝打开桌面会话。');
+		}
+	} else if (X_HOSTS.includes(url.hostname) && expected?.platform !== 'x') {
+		throw new EngineError('invalid_url', '仅支持抓取 X 帖子或长文链接。');
+	}
 	const binary = path.join(await appBundle(), 'Contents/MacOS/Fetchy');
 	const result = await runProcess(binary, ['post', profile, url.href, hosts.join(',')], {
 		signal: options.signal,
@@ -347,6 +360,14 @@ export async function captureWithSession(input, options = {}) {
 	source.password = '';
 	source.search = '';
 	source.hash = '';
+	const safeHttpsUrl = (raw) => {
+		try {
+			const parsed = new URL(raw);
+			if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port)
+				return parsed.href;
+		} catch {}
+		return null;
+	};
 	let remaining = 32 * 1024 * 1024;
 	const attachments = (Array.isArray(e.attachments) ? e.attachments : []).map((a) => {
 		const media = {kind: a.kind, alt: typeof a.alt === 'string' ? a.alt.slice(0, 1500) : ''};
@@ -362,18 +383,24 @@ export async function captureWithSession(input, options = {}) {
 			remaining -= a.data.length;
 			return {...media, mimeType: a.mimeType, data: a.data};
 		}
-		try {
-			const url = new URL(a.url);
-			if (
-				!a.missing &&
-				['image', 'audio', 'video'].includes(a.kind) &&
-				url.protocol === 'https:' &&
-				!url.username &&
-				!url.password &&
-				!url.port
-			)
-				return {...media, url: url.href};
-		} catch {}
+		if (!a.missing && ['image', 'audio', 'video'].includes(a.kind)) {
+			const candidates = [];
+			const addCandidate = (raw) => {
+				const href = safeHttpsUrl(raw);
+				if (href && !candidates.includes(href)) candidates.push(href);
+			};
+			addCandidate(a.url);
+			if (Array.isArray(a.candidates)) a.candidates.slice(0, 32).forEach(addCandidate);
+			if (Array.isArray(a.fallbackUrls)) a.fallbackUrls.slice(0, 32).forEach(addCandidate);
+			if (candidates.length) {
+				return {
+					...media,
+					url: candidates[0],
+					...(candidates.length > 1 ? {candidates, fallbackUrls: candidates.slice(1)} : {}),
+					...(typeof a.expectAudio === 'boolean' ? {expectAudio: a.expectAudio} : {}),
+				};
+			}
+		}
 		return {...media, missing: true};
 	});
 	return {

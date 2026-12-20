@@ -1,18 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
-import {mkdtemp, readFile, readdir, rm} from 'node:fs/promises';
+import {mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import vm from 'node:vm';
+import {captureArchivePage} from '../extension/capture-page.mjs';
+import {getOne} from '../bin/get.mjs';
 import {extractPageMedia} from '../src/page-extract.mjs';
 import {downloadWithBrowser, rankBrowserFormats} from '../src/browser.mjs';
 import {ensureCompatibleMp4, probeMedia} from '../src/mp4.mjs';
 import {parsePostPage} from '../src/library/post-pages.mjs';
 import {downloadAttachment} from '../src/library/content.mjs';
 import {searchLibrary} from '../src/library/index.mjs';
+import {publicError} from '../native/errors.mjs';
 import {LibraryBridge} from '../native/library-bridge.mjs';
-import {runProcess} from '../src/process.mjs';
+import {EngineError, runProcess} from '../src/process.mjs';
 
 const [encoderCheck, probeCheck] = await Promise.all([
 	runProcess('ffmpeg', ['-hide_banner', '-encoders'], {timeoutMs: 10_000}).catch(() => null),
@@ -644,5 +647,409 @@ test(
 		// Silent-only video must not be silently saved as a complete muxed work.
 		const silentWorks = await searchLibrary({key: 'xiaohongshu:' + idAllSilent}, bridge.options);
 		assert.equal(silentWorks.length, 0);
+	},
+);
+
+test('Finding 6: single video-only codec field does not override explicit positive audio signals on muxed XHS streams', () => {
+	const note = {
+		noteId,
+		type: 'video',
+		title: 'Muxed with video codec field',
+		desc: 'Desc',
+		user: {nickname: 'Author'},
+		video: {
+			media: {
+				stream: {
+					h264: [
+						{
+							width: 1080,
+							height: 1920,
+							fps: 30,
+							avgBitrate: 2_000_000,
+							videoCodec: 'h264',
+							codec: 'avc1.640028',
+							hasAudio: true,
+							audioCodec: 'aac',
+							audioChannels: 2,
+							audioBitrate: 128_000,
+							masterUrl: 'https://sns-video-v4.xhscdn.com/muxed-with-avc1-codec.mp4',
+						},
+						{
+							width: 1080,
+							height: 1920,
+							fps: 60,
+							avgBitrate: 4_000_000,
+							videoCodec: 'h264',
+							codec: 'avc1.640028',
+							masterUrl: 'https://sns-video-v4.xhscdn.com/video-only-avc1-codec.mp4',
+						},
+					],
+				},
+			},
+		},
+	};
+
+	const extracted = extractPageMedia({
+		platform: 'xiaohongshu',
+		expectedId: noteId,
+		snapshot: {note},
+	});
+	assert.equal(
+		extracted.formats[0].urls[0],
+		'https://sns-video-v4.xhscdn.com/muxed-with-avc1-codec.mp4',
+	);
+	assert.equal(extracted.formats[0].hasAudio, true);
+	assert.equal(extracted.formats[0].acodec, 'aac');
+	assert.equal(
+		extracted.formats[1].urls[0],
+		'https://sns-video-v4.xhscdn.com/video-only-avc1-codec.mp4',
+	);
+	assert.equal(extracted.formats[1].hasAudio, false);
+
+	const ranked = rankBrowserFormats(extracted.formats);
+	assert.deepEqual(
+		ranked.map((f) => f.urls[0]),
+		['https://sns-video-v4.xhscdn.com/muxed-with-avc1-codec.mp4'],
+	);
+
+	// parsePostPage and captureArchivePage agree with the same ranking.
+	const html = xhsVideoHtml(noteId, note.video.media.stream);
+	const parsed = parsePostPage(
+		{
+			platform: 'xiaohongshu',
+			id: noteId,
+			sourceUrl: `https://www.xiaohongshu.com/explore/${noteId}`,
+		},
+		html,
+		`https://www.xiaohongshu.com/explore/${noteId}`,
+	);
+	assert.equal(
+		parsed.attachments[0].url,
+		'https://sns-video-v4.xhscdn.com/muxed-with-avc1-codec.mp4',
+	);
+
+	const captured = vm.runInNewContext(`(${captureArchivePage.toString()})(false)`, {
+		URL,
+		URLSearchParams,
+		location: {href: `https://www.xiaohongshu.com/explore/${noteId}`},
+		window: {__INITIAL_STATE__: {note: {noteDetailMap: {[noteId]: {note}}}}},
+		document: {querySelector: () => null, querySelectorAll: () => []},
+	});
+	assert.equal(captured.type, 'post');
+	assert.equal(
+		captured.entry.attachments[0].url,
+		'https://sns-video-v4.xhscdn.com/muxed-with-avc1-codec.mp4',
+	);
+	assert.equal(captured.entry.attachments[0].expectAudio, true);
+});
+
+test(
+	'Finding 4: direct Xiaohongshu open-post saves rank muxed streams, preserve candidates/expectAudio, and reject silent-only videos',
+	{skip: skipReason},
+	async (t) => {
+		const root = await mkdtemp(path.join(tmpdir(), 'fetchy-xhs-direct-post-'));
+		t.after(() => rm(root, {recursive: true, force: true}));
+
+		const silentHigh = await buildSyntheticMp4(root, 'direct-silent.mp4', {
+			width: 320,
+			height: 180,
+			withAudio: false,
+		});
+		const muxedLow = await buildSyntheticMp4(root, 'direct-muxed.mp4', {
+			width: 192,
+			height: 128,
+			withAudio: true,
+		});
+		const {origin, requests} = await startFixtureServer(t, {
+			'/direct-silent.mp4': {body: silentHigh.bytes},
+			'/direct-muxed.mp4': {body: muxedLow.bytes},
+		});
+
+		// 1. captureArchivePage ranks muxed ahead of higher-res silent and attaches ordered candidates + expectAudio.
+		const note = {
+			noteId,
+			type: 'video',
+			title: 'Direct Open Post Video',
+			desc: 'Direct save description',
+			user: {nickname: 'Creator'},
+			video: {
+				media: {
+					stream: {
+						h265: [
+							{
+								width: 1080,
+								height: 1920,
+								audioCodec: '',
+								audioBitrate: 0,
+								masterUrl: 'https://sns-video-v4.xhscdn.com/silent-1080.mp4',
+							},
+						],
+						h264: [
+							{
+								width: 720,
+								height: 1280,
+								audioCodec: 'aac',
+								audioBitrate: 128_000,
+								masterUrl: 'https://sns-video-v4.xhscdn.com/muxed-720.mp4',
+								backupUrls: ['https://sns-bak-v1.xhscdn.com/muxed-720-bak.mp4'],
+							},
+						],
+					},
+				},
+			},
+		};
+		const snap = vm.runInNewContext(`(${captureArchivePage.toString()})(false)`, {
+			URL,
+			URLSearchParams,
+			location: {href: `https://www.xiaohongshu.com/explore/${noteId}`},
+			window: {__INITIAL_STATE__: {note: {noteDetailMap: {[noteId]: {note}}}}},
+			document: {querySelector: () => null, querySelectorAll: () => []},
+		});
+		assert.equal(snap.type, 'post');
+		assert.equal(snap.entry.kind, 'video');
+		assert.equal(snap.entry.attachments[0].url, 'https://sns-video-v4.xhscdn.com/muxed-720.mp4');
+		assert.deepEqual(Array.from(snap.entry.attachments[0].candidates), [
+			'https://sns-video-v4.xhscdn.com/muxed-720.mp4',
+			'https://sns-bak-v1.xhscdn.com/muxed-720-bak.mp4',
+			'https://sns-video-v4.xhscdn.com/silent-1080.mp4',
+		]);
+		assert.equal(snap.entry.attachments[0].expectAudio, true);
+
+		// 2. Direct open-post LibraryBridge save (without libraryPage) falls back from silent candidate to muxed candidate and rejects single silent candidate.
+		const idDirectFallback = '3'.repeat(24);
+		const idDirectSilent = '4'.repeat(24);
+		const bridge = new LibraryBridge(path.join(root, 'bridge'), {
+			session: {cookieHeader: async () => '', withCookies: (_u, action) => action()},
+		});
+		bridge.options.localOrigin = origin;
+		const task = await bridge.request('libraryStart', {
+			manifest: {
+				version: 1,
+				items: [
+					{
+						platform: 'xiaohongshu',
+						id: idDirectFallback,
+						sourceUrl: `https://www.xiaohongshu.com/explore/${idDirectFallback}`,
+						kind: 'video',
+						title: 'Direct Fallback',
+						body: 'Open post video',
+						bodyComplete: true,
+						attachments: [
+							{
+								kind: 'video',
+								url: origin + '/direct-silent.mp4',
+								candidates: [origin + '/direct-silent.mp4', origin + '/direct-muxed.mp4'],
+								expectAudio: true,
+							},
+						],
+					},
+					{
+						platform: 'xiaohongshu',
+						id: idDirectSilent,
+						sourceUrl: `https://www.xiaohongshu.com/explore/${idDirectSilent}`,
+						kind: 'video',
+						title: 'Direct Single Silent',
+						body: 'Open post silent video',
+						bodyComplete: true,
+						attachments: [
+							{
+								kind: 'video',
+								url: origin + '/direct-silent.mp4',
+								candidates: [origin + '/direct-silent.mp4'],
+								expectAudio: true,
+							},
+						],
+					},
+				],
+			},
+		});
+		await bridge.tail;
+		const done = await bridge.request('libraryTask', {id: task.id});
+		assert.deepEqual(
+			done.items.map((i) => [i.key, i.status, i.reason]),
+			[
+				['xiaohongshu:' + idDirectFallback, 'added', null],
+				['xiaohongshu:' + idDirectSilent, 'failed', 'missing_audio'],
+			],
+		);
+		assert.ok(requests.includes('/direct-silent.mp4'));
+		assert.ok(requests.includes('/direct-muxed.mp4'));
+		const [saved] = await searchLibrary({key: 'xiaohongshu:' + idDirectFallback}, bridge.options);
+		assert.equal(saved.status, 'complete');
+		assert.equal(saved.attachments[0].hasAudio, true);
+		assert.equal(saved.attachments[0].audioChannels, 2);
+		const probe = await probeMedia(path.join(bridge.options.root, saved.attachments[0].path));
+		assert.equal(probe.hasAudio, true);
+		assert.equal(probe.audioChannels, 2);
+	},
+);
+
+test(
+	'Finding 7: missing_audio surfaces cleanly through native publicError and bin/get.mjs instead of being swallowed',
+	{skip: skipReason},
+	async (t) => {
+		// 1. publicError preserves missing_audio code and warning for both output_invalid+missing_audio and missing_audio.
+		const browserErr = new EngineError('output_invalid', 'silent');
+		browserErr.reason = 'missing_audio';
+		browserErr.warning = 'missing_audio';
+		const pubFromBrowser = publicError(browserErr);
+		assert.equal(pubFromBrowser.code, 'missing_audio');
+		assert.equal(pubFromBrowser.warning, 'missing_audio');
+
+		const pubFromDirect = publicError(new EngineError('missing_audio', 'silent'));
+		assert.equal(pubFromDirect.code, 'missing_audio');
+		assert.equal(pubFromDirect.warning, 'missing_audio');
+
+		// 2. bin/get.mjs getOne surfaces missing_audio when yt-dlp fails with session_required and browser fallback sees only silent candidates.
+		const root = await mkdtemp(path.join(tmpdir(), 'fetchy-xhs-get-missing-audio-'));
+		t.after(() => rm(root, {recursive: true, force: true}));
+		const silent = await buildSyntheticMp4(root, 'only-silent.mp4', {
+			width: 192,
+			height: 128,
+			withAudio: false,
+		});
+		const {origin} = await startFixtureServer(t, {
+			'/only-silent.mp4': {body: silent.bytes},
+		});
+		const realFetch = globalThis.fetch;
+		t.mock.method(globalThis, 'fetch', (rawUrl, init) => {
+			const u = new URL(rawUrl);
+			if (u.hostname === 'sns-video-v4.xhscdn.com') {
+				return realFetch(origin + u.pathname, init);
+			}
+			return realFetch(rawUrl, init);
+		});
+		const fakeYtDlp = path.join(root, 'yt-dlp');
+		await writeFile(
+			fakeYtDlp,
+			'#!/bin/sh\necho "ERROR: [XiaoHongShu] sign in required" >&2\nexit 1\n',
+			{mode: 0o755},
+		);
+
+		await assert.rejects(
+			getOne('get', `https://www.xiaohongshu.com/explore/${noteId}`, {
+				root: path.join(root, 'lib'),
+				ytDlpPath: fakeYtDlp,
+				_withSiteCookies: async (_input, run) => run(undefined),
+				_hasSession: async () => true,
+				_extractMedia: async () => ({
+					media: {
+						platform: 'xiaohongshu',
+						id: noteId,
+						title: 'Silent XHS Video',
+						durationSeconds: 0.6,
+						formats: [
+							{
+								id: 'h264-0',
+								width: 192,
+								height: 128,
+								hasVideo: true,
+								hasAudio: true,
+								urls: ['https://sns-video-v4.xhscdn.com/only-silent.mp4'],
+							},
+						],
+					},
+					userAgent: 'TestUA',
+				}),
+			}),
+			(err) => {
+				assert.equal(err.code, 'missing_audio');
+				assert.equal(err.warning, 'missing_audio');
+				return true;
+			},
+		);
+	},
+);
+
+test(
+	'Finding 8: silent Xiaohongshu Live Photos in image notes do not fail with missing_audio',
+	{skip: skipReason},
+	async (t) => {
+		const root = await mkdtemp(path.join(tmpdir(), 'fetchy-xhs-livephoto-'));
+		t.after(() => rm(root, {recursive: true, force: true}));
+		const silentMotion = await buildSyntheticMp4(root, 'livephoto.mp4', {
+			width: 192,
+			height: 128,
+			withAudio: false,
+		});
+		const pngBytes = Buffer.from(
+			'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+			'base64',
+		);
+		const {origin} = await startFixtureServer(t, {
+			'/photo.png': {body: pngBytes, contentType: 'image/png'},
+			'/livephoto.mp4': {body: silentMotion.bytes, contentType: 'video/mp4'},
+		});
+
+		const liveId = '5'.repeat(24);
+		const liveNote = {
+			noteId: liveId,
+			type: 'normal',
+			title: 'Live Photo Gallery',
+			desc: 'Image note with silent Live Photo motion clip',
+			user: {nickname: 'Photographer'},
+			imageList: [
+				{
+					urlDefault: origin + '/photo.png',
+					livePhoto: true,
+					livePhotoUrl: origin + '/livephoto.mp4',
+				},
+			],
+		};
+		const liveHtml = `<html><body><script>window.__INITIAL_STATE__=${JSON.stringify({
+			note: {noteDetailMap: {[liveId]: {note: liveNote}}},
+		})}</script></body></html>`;
+
+		const parsed = parsePostPage(
+			{
+				platform: 'xiaohongshu',
+				id: liveId,
+				sourceUrl: `https://www.xiaohongshu.com/explore/${liveId}`,
+			},
+			liveHtml,
+			`${origin}/explore/${liveId}`,
+			{localOrigin: origin},
+		);
+		assert.equal(parsed.attachments.length, 2);
+		assert.equal(parsed.attachments[0].kind, 'image');
+		assert.equal(parsed.attachments[1].kind, 'video');
+		assert.equal(parsed.attachments[1].expectAudio, false);
+
+		// End-to-end LibraryBridge ingestion saves silent Live Photo as complete without missing_audio failure.
+		const bridge = new LibraryBridge(path.join(root, 'bridge'), {
+			session: {cookieHeader: async () => '', withCookies: (_u, action) => action()},
+		});
+		bridge.options.localOrigin = origin;
+		const task = await bridge.request('libraryStart', {
+			manifest: {
+				version: 1,
+				items: [
+					{
+						platform: 'xiaohongshu',
+						id: liveId,
+						sourceUrl: `https://www.xiaohongshu.com/explore/${liveId}`,
+						title: 'Live Photo Gallery',
+					},
+				],
+			},
+			feed: true,
+		});
+		await bridge.request('libraryPage', {
+			id: task.id,
+			key: `xiaohongshu:${liveId}`,
+			url: `${origin}/explore/${liveId}`,
+			html: liveHtml,
+		});
+		await bridge.request('libraryFeed', {id: task.id, active: false});
+		await bridge.tail;
+
+		const done = await bridge.request('libraryTask', {id: task.id});
+		assert.equal(done.items[0].status, 'added');
+		assert.equal(done.items[0].reason, null);
+		const [saved] = await searchLibrary({key: `xiaohongshu:${liveId}`}, bridge.options);
+		assert.equal(saved.status, 'complete');
+		assert.equal(saved.attachments.length, 2);
+		assert.ok(saved.attachments[0].path);
+		assert.ok(saved.attachments[1].path);
 	},
 );

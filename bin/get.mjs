@@ -29,7 +29,7 @@ import {
 	extractMediaWithSession,
 } from './desktop.mjs';
 import {normalizeBrowserSpec, siteCookieHeader, withSiteCookies} from './accounts.mjs';
-import {browserHeaders, fetchPostPage} from '../src/library/post-pages.mjs';
+import {browserHeaders, fetchPostPage, preferRicherXEntry} from '../src/library/post-pages.mjs';
 import {createProgress, formatGetResult, formatInfoResult, isHumanOutput} from './format.mjs';
 
 const invalid = (message) => new EngineError('invalid_arguments', message);
@@ -306,6 +306,20 @@ async function media(action, target, input, options) {
 				});
 			} catch (browserError) {
 				if (
+					browserError?.code === 'missing_audio' ||
+					(browserError?.code === 'output_invalid' &&
+						(browserError?.reason === 'missing_audio' || browserError?.warning === 'missing_audio'))
+				) {
+					const missingAudio = new EngineError(
+						'missing_audio',
+						browserError.message || '下载文件缺少有效音轨，所有候选视频流均无音频。',
+					);
+					missingAudio.reason = 'missing_audio';
+					missingAudio.warning = 'missing_audio';
+					if (browserError.details) missingAudio.details = browserError.details;
+					throw missingAudio;
+				}
+				if (
 					[
 						'no_formats',
 						'not_video',
@@ -316,6 +330,7 @@ async function media(action, target, input, options) {
 						'login_required',
 						'auth_required',
 						'unavailable',
+						'output_invalid',
 					].includes(browserError.code)
 				)
 					throw browserError;
@@ -452,7 +467,12 @@ async function postFor(target, input, settings, error, action) {
 		((await checkSession(input)) || target.pageOnly)
 	) {
 		try {
-			const page = await capturePost(input, settings);
+			const page = await capturePost(input, {
+				...settings,
+				...(target.platform !== 'web'
+					? {expectedPlatform: target.platform, expectedId: target.id}
+					: {}),
+			});
 			if (page?.type === 'post') entry = page.entry;
 		} catch (err) {
 			captureError = err;
@@ -479,9 +499,9 @@ async function postFor(target, input, settings, error, action) {
 			throw error;
 		}
 	}
-	if (isX && (!entry || (!entry.body && !entry.attachments?.length))) {
+	if (isX && (!entry || !entry.bodyComplete || (!entry.body && !entry.attachments?.length))) {
 		try {
-			entry = await readPost(
+			const fallback = await readPost(
 				{...target, sourceUrl: target.url},
 				{
 					cookieHeader:
@@ -493,9 +513,13 @@ async function postFor(target, input, settings, error, action) {
 					timeoutMs: settings.timeoutMs,
 				},
 			);
+			if (fallback) {
+				entry = entry ? preferRicherXEntry(entry, fallback) : fallback;
+			}
 		} catch (pageError) {
 			if (pageError?.code === 'identity_mismatch') throw pageError;
 			if (
+				!entry &&
 				target.pageOnly &&
 				['auth_required', 'login_required', 'verification_required'].includes(captureError?.code)
 			) {
@@ -795,10 +819,12 @@ export async function runGetCommand(action, args) {
 				const error = {
 					code: known ? e.code : 'engine_error',
 					message: known ? e.message : '无法完成此任务。',
+					...(e?.warning ? {warning: e.warning} : {}),
 				};
 				// One link on the command line fails as a command; a list (-i) reports each line.
 				if (singleMode) {
 					const singleErr = new EngineError(error.code, error.message);
+					if (e?.warning) singleErr.warning = e.warning;
 					singleErr.context = {
 						fromBrowser: values['from-browser'],
 						input,

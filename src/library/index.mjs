@@ -537,8 +537,11 @@ async function fillDetails(ctx, item, details, options) {
 						candidates: detail?.candidates,
 						fallbackUrls: detail?.fallbackUrls,
 						expectAudio:
-							detail?.expectAudio === true ||
-							(item.platform === 'xiaohongshu' && a.kind === 'video'),
+							detail?.expectAudio === true
+								? true
+								: detail?.expectAudio === false
+									? false
+									: undefined,
 						onVerified: (info) => {
 							if (typeof info?.hasAudio === 'boolean') a.hasAudio = info.hasAudio;
 							if (Number.isFinite(info?.audioChannels)) a.audioChannels = info.audioChannels;
@@ -566,8 +569,22 @@ async function fillDetails(ctx, item, details, options) {
 	delete item.readError;
 	const useReadBody =
 		!item.body || read.bodyComplete || (!item.bodyComplete && read.body.length >= item.body.length);
-	const nextAttachments =
-		read.attachments.length || !item.attachments.length ? read.attachments : item.attachments;
+	const savedRead = read.attachments.filter((a) => a.path);
+	const savedItem = item.attachments.filter((a) => a.path);
+	let nextAttachments;
+	if (!read.attachments.length) {
+		nextAttachments = item.attachments;
+	} else if (!savedItem.length) {
+		nextAttachments = read.attachments;
+	} else if (!savedRead.length) {
+		nextAttachments = item.attachments;
+	} else {
+		const readPaths = new Set(savedRead.map((a) => a.path));
+		const preserved = savedItem.filter((a) => !readPaths.has(a.path));
+		nextAttachments = preserved.length
+			? [...savedRead, ...preserved, ...read.attachments.filter((a) => !a.path)]
+			: read.attachments;
+	}
 	Object.assign(item, {
 		sourceUrl: read.sourceUrl,
 		kind: details.kind === 'video' ? 'video' : item.kind,
@@ -806,11 +823,18 @@ export async function runLibraryTask(id, options = {}) {
 											totalBytes,
 										}),
 									itemSignal,
+									(info) => {
+										if (typeof info?.hasAudio === 'boolean') a.hasAudio = info.hasAudio;
+										if (Number.isFinite(info?.audioChannels)) a.audioChannels = info.audioChannels;
+										if (info?.warning) a.warning = info.warning;
+									},
 								);
 							} catch (e) {
 								options.signal?.throwIfAborted();
 								if (itemController?.signal.aborted) throw e;
 								a.error = errorCode(e);
+								if (e?.warning || e?.code === 'missing_audio')
+									a.warning = e.warning ?? 'missing_audio';
 							}
 							// The id stays until a file arrives, so a retry in this session can fetch it again.
 							if (file) {
