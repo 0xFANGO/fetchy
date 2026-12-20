@@ -18,6 +18,18 @@ import {
 	runLibraryTask,
 	searchLibrary,
 } from '../src/library/index.mjs';
+import {
+	clearSyncCircuitBreaker,
+	getCollectionItem,
+	getSyncStatus,
+	ingestCollectionPage,
+	listCollectionFolders,
+	parseInterceptedCollectionResponse,
+	queryCollectionItems,
+	recordSyncFailure,
+	syncBilibiliCollections,
+	updateCollectionItemNotes,
+} from '../src/library/collections.mjs';
 import {openLibrary} from '../src/library/storage.mjs';
 import {downloadAttachment, entryIdentity} from '../src/library/content.mjs';
 import {
@@ -83,6 +95,79 @@ function boundedRows(rows, budget) {
 		used += Buffer.byteLength(JSON.stringify(row)) + 1;
 		return used <= budget;
 	});
+}
+
+const COLLECTION_FRAME_BUDGET = 320 * 1024;
+const COLLECTION_DETAIL_BODY_CAP = 200 * 1024;
+
+function compactCollectionItem(item) {
+	if (!item || typeof item !== 'object') return item;
+	const summary =
+		typeof item.summary === 'string' && item.summary.length > 600
+			? item.summary.slice(0, 600) + '…'
+			: (item.summary ?? '');
+	const userNotes =
+		typeof item.userNotes === 'string' && item.userNotes.length > 600
+			? item.userNotes.slice(0, 600) + '…'
+			: (item.userNotes ?? '');
+	const title =
+		typeof item.title === 'string' && item.title.length > 300
+			? item.title.slice(0, 300) + '…'
+			: (item.title ?? '');
+	return {
+		...item,
+		title,
+		summary,
+		userNotes,
+		archivedFiles: Array.isArray(item.archivedFiles) ? item.archivedFiles.slice(0, 16) : [],
+		folders: Array.isArray(item.folders) ? item.folders.slice(0, 24) : [],
+		userTags: Array.isArray(item.userTags) ? item.userTags.slice(0, 32) : [],
+	};
+}
+
+function boundedCollectionsList(result, budget = COLLECTION_FRAME_BUDGET) {
+	const platforms = Array.isArray(result?.platforms) ? result.platforms : [];
+	let remaining = Math.max(32 * 1024, budget - 4096);
+	let truncated = false;
+	const boundedPlatforms = platforms.map((p) => {
+		const {folders = [], ...rest} = p;
+		const shellBytes = Buffer.byteLength(JSON.stringify(rest)) + 32;
+		const folderBudget = Math.max(0, remaining - shellBytes);
+		const keptFolders = boundedRows(folders, folderBudget);
+		if (keptFolders.length < folders.length) truncated = true;
+		const used =
+			shellBytes +
+			keptFolders.reduce((sum, f) => sum + Buffer.byteLength(JSON.stringify(f)) + 1, 0);
+		remaining = Math.max(0, remaining - used);
+		return {...rest, folders: keptFolders};
+	});
+	return {
+		...result,
+		platforms: boundedPlatforms,
+		...(truncated ? {truncated: true} : {}),
+	};
+}
+
+function boundedCollectionDetail(item) {
+	if (!item || typeof item !== 'object') return item;
+	const out = {...item};
+	if (
+		typeof out.archivedBody === 'string' &&
+		out.archivedBody.length > COLLECTION_DETAIL_BODY_CAP
+	) {
+		out.archivedBody = out.archivedBody.slice(0, COLLECTION_DETAIL_BODY_CAP) + '…';
+		out.archivedBodyTruncated = true;
+	}
+	if (Buffer.byteLength(JSON.stringify(out)) > COLLECTION_FRAME_BUDGET) {
+		out.archivedBody =
+			typeof out.archivedBody === 'string' ? out.archivedBody.slice(0, 32 * 1024) + '…' : null;
+		out.archivedBodyTruncated = true;
+		out.archivedAttachments = Array.isArray(out.archivedAttachments)
+			? out.archivedAttachments.slice(0, 32)
+			: [];
+		out.archivedFiles = Array.isArray(out.archivedFiles) ? out.archivedFiles.slice(0, 32) : [];
+	}
+	return out;
 }
 /** video, post (images and text) or article (long text), for the desktop filters. */
 function desktopKind({kind, platform, bodyFormat, attachments}) {
@@ -308,7 +393,10 @@ function primaryFileFor(root, work) {
 const STATE_PUSH_INTERVAL_MS = 200;
 
 export class LibraryBridge {
-	constructor(directory, {session, getOutputDir, readOutputDir, engineOptions, onState} = {}) {
+	constructor(
+		directory,
+		{session, getOutputDir, readOutputDir, engineOptions, onState, onCollectionsState} = {},
+	) {
 		this.directory = directory;
 		this.engineOptions = engineOptions ?? {};
 		this.options = {
@@ -318,6 +406,7 @@ export class LibraryBridge {
 		this.getOutputDir = getOutputDir ?? null;
 		this.readOutputDir = readOutputDir ?? null;
 		this.onState = typeof onState === 'function' ? onState : null;
+		this.onCollectionsState = typeof onCollectionsState === 'function' ? onCollectionsState : null;
 		this.active = new Map();
 		this.preparing = 0;
 		this.uploads = new LibraryUploads();
@@ -578,6 +667,13 @@ export class LibraryBridge {
 				this.scheduleStatePush();
 			}
 		}
+	}
+	async emitCollectionsState() {
+		if (!this.onCollectionsState || this.closed) return;
+		try {
+			const state = boundedCollectionsList(await listCollectionFolders(this.options));
+			if (!this.closed) this.onCollectionsState(state);
+		} catch {}
 	}
 	close() {
 		this.closed = true;
@@ -911,6 +1007,7 @@ export class LibraryBridge {
 				this.urlDownloads.delete(id);
 				this.markDirty();
 				this.scheduleStatePush({immediate: true});
+				void this.emitCollectionsState();
 			}
 		};
 		void run();
@@ -1290,6 +1387,199 @@ export class LibraryBridge {
 				} finally {
 					this.preparing--;
 				}
+			}
+			case 'collectionsList':
+				return boundedCollectionsList(
+					await listCollectionFolders({
+						...this.options,
+						...(typeof params.platform === 'string' && params.platform.trim()
+							? {platform: params.platform.trim()}
+							: {}),
+					}),
+				);
+			case 'collectionsQuery': {
+				const filters =
+					params.filters && typeof params.filters === 'object'
+						? {...params.filters, ...params}
+						: params;
+				const rawResult = await queryCollectionItems(filters, this.options);
+				const compactItems = rawResult.items.map(compactCollectionItem);
+				const items = boundedRows(compactItems, COLLECTION_FRAME_BUDGET);
+				const truncated = items.length < rawResult.items.length;
+				const nextOffset = rawResult.offset + items.length;
+				return {
+					...rawResult,
+					items,
+					...(truncated ? {truncated: true} : {}),
+					...(truncated || nextOffset < rawResult.total ? {nextOffset} : {}),
+				};
+			}
+			case 'collectionsGet': {
+				if (typeof params.key !== 'string' || !params.key.trim()) fail();
+				return boundedCollectionDetail(await getCollectionItem(params.key, this.options));
+			}
+			case 'collectionsUpdateNotes': {
+				if (typeof params.key !== 'string' || !params.key.trim()) fail();
+				const updated = await updateCollectionItemNotes(
+					params.key,
+					{userNotes: params.userNotes, userTags: params.userTags},
+					this.options,
+				);
+				void this.emitCollectionsState();
+				return updated;
+			}
+			case 'collectionsSyncBilibili': {
+				const runSync = (cookiesFile) =>
+					syncBilibiliCollections({
+						...this.options,
+						...(cookiesFile ? {cookiesFile} : {}),
+						force: params.force === true,
+						mode: params.mode === 'backfill' ? 'backfill' : 'incremental',
+						...(typeof params.folderId === 'string' && params.folderId.trim()
+							? {folderId: params.folderId.trim()}
+							: {}),
+						...(Number.isSafeInteger(params.maxPages) && params.maxPages > 0
+							? {maxPages: params.maxPages}
+							: {}),
+					});
+				let syncResult;
+				if (
+					this.options.cookiesFile ||
+					this.options.discoverFolders ||
+					this.options.readPage ||
+					this.options.fetchImpl
+				) {
+					syncResult = await runSync(this.options.cookiesFile);
+				} else {
+					const session = await this.session();
+					syncResult = await session.withCookies('https://www.bilibili.com/', runSync);
+				}
+				void this.emitCollectionsState();
+				return syncResult;
+			}
+			case 'collectionsIngestPage': {
+				let ingestPayload = params;
+				if (typeof params.rawBody === 'string' && !Array.isArray(params.items)) {
+					const rawUrl =
+						typeof params.interceptedUrl === 'string'
+							? params.interceptedUrl
+							: typeof params.rawUrl === 'string'
+								? params.rawUrl
+								: typeof params.url === 'string'
+									? params.url
+									: '';
+					const parsed = parseInterceptedCollectionResponse(
+						params.platform,
+						rawUrl,
+						params.rawBody,
+						{status: params.httpStatus ?? params.status},
+					);
+					if (!parsed.ok) {
+						const failure = await recordSyncFailure(
+							params.platform,
+							{reason: parsed.risk, message: parsed.message},
+							this.options,
+						);
+						void this.emitCollectionsState();
+						return {
+							ok: false,
+							circuitBroken: true,
+							anomaly: parsed.risk,
+							reason: failure.reason,
+							status: failure.status,
+							message: failure.message,
+							cooldownUntil: failure.cooldownUntil,
+							added: 0,
+							updated: 0,
+							skipped: 0,
+							hitAnchor: false,
+							shouldContinue: false,
+							nextCursor: null,
+						};
+					}
+					if (parsed.ignored) {
+						return {
+							ok: true,
+							ignored: true,
+							circuitBroken: false,
+							platform: params.platform,
+							added: 0,
+							updated: 0,
+							skipped: 0,
+							hitAnchor: false,
+							shouldContinue: true,
+							hasMore: true,
+							nextCursor: null,
+						};
+					}
+					let resolvedFolder = parsed.folder;
+					if (params.folder && typeof params.folder === 'object') {
+						resolvedFolder = {
+							...parsed.folder,
+							...(params.folder.id ? {id: params.folder.id} : {}),
+							...(params.folder.name && !parsed.folder?.name ? {name: params.folder.name} : {}),
+							...(params.folder.url ? {url: params.folder.url} : {}),
+						};
+					} else if (
+						typeof params.pageUrl === 'string' &&
+						params.pageUrl.startsWith('https://') &&
+						parsed.folder?.id === 'collected'
+					) {
+						resolvedFolder = {
+							...parsed.folder,
+							url: params.pageUrl,
+						};
+					}
+					ingestPayload = {
+						platform: params.platform,
+						folder: resolvedFolder,
+						items: parsed.items,
+						cursor: params.cursor,
+						resumeCursor: params.resumeCursor,
+						nextCursor: params.nextCursor ?? parsed.nextCursor,
+						hasMore: parsed.hasMore,
+						mode: params.mode,
+						pageIndex: params.pageIndex,
+						maxPages: params.maxPages,
+						syncStartedAt: params.syncStartedAt,
+						force: params.force,
+					};
+				}
+				const res = await ingestCollectionPage(ingestPayload, this.options);
+				void this.emitCollectionsState();
+				return res;
+			}
+			case 'collectionsSyncStatus':
+				return getSyncStatus(this.options);
+			case 'collectionsRecordFailure': {
+				if (typeof params.platform !== 'string' || !params.platform.trim()) fail();
+				const res = await recordSyncFailure(
+					params.platform,
+					{
+						reason: params.reason,
+						message: params.message,
+						cooldownMs: params.cooldownMs,
+					},
+					this.options,
+				);
+				void this.emitCollectionsState();
+				return res;
+			}
+			case 'collectionsResetStatus': {
+				if (typeof params.platform !== 'string' || !params.platform.trim()) fail();
+				const res = await clearSyncCircuitBreaker(params.platform, this.options);
+				void this.emitCollectionsState();
+				return res;
+			}
+			case 'collectionsDownloadItem': {
+				if (typeof params.key !== 'string' || !params.key.trim()) fail();
+				const item = await getCollectionItem(params.key, this.options);
+				if (!item) throw new EngineError('not_found', '找不到该收藏条目。');
+				return this.startUrlDownload({
+					url: item.sourceUrl,
+					title: item.title || undefined,
+					kind: item.kind === 'audio' ? 'audio' : 'video',
+				});
 			}
 			default:
 				fail();

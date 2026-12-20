@@ -33,6 +33,8 @@
 		"desktop",
 		"extension",
 		"scripts",
+		"skills",
+		".claude-plugin",
 		"requirements.txt",
 		"LICENSE",
 		"README.md",
@@ -54,7 +56,7 @@
 		"brand:build": "node scripts/build-brand.mjs",
 		"extension:build": "node scripts/build-extension.mjs",
 		"extension:pack": "node scripts/pack-extension.mjs",
-		"version": "node scripts/sync-version.mjs && oxfmt extension/manifest.json && git add extension/manifest.json",
+		"version": "node scripts/sync-version.mjs && oxfmt extension/manifest.json .claude-plugin/plugin.json .claude-plugin/marketplace.json && git add extension/manifest.json .claude-plugin/plugin.json .claude-plugin/marketplace.json",
 		"native:install": "node native/install.mjs",
 		"resolve": "node bin/fetchy.mjs resolve",
 		"download": "node bin/fetchy.mjs download"

@@ -270,6 +270,7 @@ struct LocalCommands {
 
   private static let readOnlyRPCMethods: Set<String> = [
     "libraryDownloads", "libraryStats", "librarySearch", "dependencies", "getSettings",
+    "collectionsList", "collectionsQuery", "collectionsGet", "collectionsSyncStatus",
   ]
 
   private func mapBridgeCommandToRPC(
@@ -351,6 +352,57 @@ struct LocalCommands {
       ]
       if !sort.isEmpty { filters["sort"] = sort }
       return ("librarySearch", ["filters": filters, "offset": offset, "limit": limit, "paginated": true], 25)
+    case "collections-list":
+      return ("collectionsList", [:], 20)
+    case "collections-query":
+      let body =
+        (payload.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+      return ("collectionsQuery", body, 25)
+    case "collections-get":
+      if let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      {
+        return ("collectionsGet", body, 20)
+      }
+      guard let key = args.first, !key.isEmpty else { return nil }
+      return ("collectionsGet", ["key": key], 20)
+    case "collections-notes":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      return ("collectionsUpdateNotes", body, 20)
+    case "collections-sync-bilibili":
+      let body =
+        (payload.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+      return ("collectionsSyncBilibili", body, 240)
+    case "collections-ingest":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      return ("collectionsIngestPage", body, 30)
+    case "collections-status":
+      return ("collectionsSyncStatus", [:], 20)
+    case "collections-fail":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      return ("collectionsRecordFailure", body, 20)
+    case "collections-reset":
+      if let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      {
+        return ("collectionsResetStatus", body, 20)
+      }
+      guard let platform = args.first, !platform.isEmpty else { return nil }
+      return ("collectionsResetStatus", ["platform": platform], 20)
+    case "collections-download":
+      if let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      {
+        return ("collectionsDownloadItem", body, 45)
+      }
+      guard let key = args.first, !key.isEmpty else { return nil }
+      return ("collectionsDownloadItem", ["key": key], 45)
     default:
       return nil
     }
@@ -498,7 +550,7 @@ struct SelectionSheet: View {
 let fetchyAccent = Color(red: 0.788, green: 0.259, blue: 0.153)
 
 enum Pane: Hashable {
-  case downloads, browser, accounts
+  case downloads, collections, browser, accounts
 }
 
 /// Supported platform quick-jump shortcuts to each platform's favorites/bookmarks page.
@@ -995,6 +1047,8 @@ struct FailedDownloadItem: Identifiable, Equatable {
   @Published var dependencies: DependencyStatus?
   @Published var checkingDependencies = false
   let commands = LocalCommands()
+  var onCollectionsStateChanged: (() -> Void)?
+  var onDownloadsUpdated: (([ActiveDownloadItem], [FailedDownloadItem]) -> Void)?
 
   private var pushDebounceTask: Task<Void, Never>?
   private var listenerStarted = false
@@ -1015,15 +1069,25 @@ struct FailedDownloadItem: Identifiable, Equatable {
     listenerStarted = true
     NativeSocketClient.shared.startEventListener { [weak self] event, payload in
       guard let self else { return }
+      if event == "collectionsState" {
+        self.onCollectionsStateChanged?()
+        return
+      }
       if event == "libraryState" || event == "state" {
+        let stateObj = payload["state"] as? [String: Any]
+        let hasCollectionsState =
+          (stateObj?["collectionsState"] != nil) || (payload["collectionsState"] != nil)
+        if hasCollectionsState {
+          self.onCollectionsStateChanged?()
+        }
         let directData =
           (payload["data"] as? [String: Any])
-          ?? ((payload["state"] as? [String: Any])?["libraryState"] as? [String: Any])
+          ?? (stateObj?["libraryState"] as? [String: Any])
         if let data = directData,
           data["active"] != nil || data["stats"] != nil || data["counts"] != nil
         {
           self.applyDownloadsPayload(data)
-        } else {
+        } else if !hasCollectionsState {
           self.scheduleDebouncedRefresh()
         }
       }
@@ -1083,10 +1147,17 @@ struct FailedDownloadItem: Identifiable, Equatable {
     let worksChanged =
       nextStats.total != stats.total || nextStats.kinds != stats.kinds
       || (active.count > nextActive.count)
-    if worksChanged { revision += 1 }
+    let failedChanged = nextFailed != failed
     active = nextActive
     failed = nextFailed
     stats = nextStats
+    if worksChanged || failedChanged {
+      revision += 1
+    }
+    if worksChanged {
+      onCollectionsStateChanged?()
+    }
+    onDownloadsUpdated?(nextActive, nextFailed)
 
     if let dir = (res["downloadsDir"] as? String) ?? (res["outputDir"] as? String), !dir.isEmpty {
       downloadsDir = URL(fileURLWithPath: dir, isDirectory: true)
@@ -1341,6 +1412,7 @@ struct ToastBanner: View {
 
   let browser = BrowserModel()
   let downloads = DownloadsModel()
+  @Published var collections = CollectionsModel()
   private var toastDismissTask: Task<Void, Never>?
 
   init() {
@@ -1357,6 +1429,34 @@ struct ToastBanner: View {
     }
     browser.onToast = { [weak self] text, style, actionTitle, action in
       self?.showToast(text, style: style, actionTitle: actionTitle, action: action)
+    }
+
+    downloads.onCollectionsStateChanged = { [weak self] in
+      self?.collections.handleExternalStateChange()
+    }
+    downloads.onDownloadsUpdated = { [weak self] active, failed in
+      self?.collections.reconcileDownloads(active: active, failed: failed)
+    }
+    collections.onOpenInBrowser = { [weak self] url in
+      self?.open(url)
+    }
+    collections.onOpenVerification = { [weak self] platform, url in
+      guard let self else { return }
+      if let url, !url.isEmpty {
+        self.focusedSite = platform
+        self.open(url, signingIn: true)
+      } else if let shortcut = shortcutFor(site: platform) {
+        self.focusedSite = platform
+        self.openFavorites(shortcut)
+      } else {
+        self.openLogin(for: platform)
+      }
+    }
+    collections.onToast = { [weak self] text, style, actionTitle, action in
+      self?.showToast(text, style: style, actionTitle: actionTitle, action: action)
+    }
+    collections.onDownloadQueued = { [weak self] in
+      Task { await self?.downloads.refresh() }
     }
   }
 
@@ -1487,12 +1587,17 @@ struct MainView: View {
 
   var body: some View {
     ZStack(alignment: .bottom) {
-      // Keep all 3 panes alive so switching tabs is instantaneous with zero state loss or spinner flash.
+      // Keep all 4 panes alive so switching tabs is instantaneous with zero state loss or spinner flash.
       ZStack {
         DownloadsHomePane(downloads: app.downloads)
           .opacity(app.pane == .downloads ? 1 : 0)
           .allowsHitTesting(app.pane == .downloads)
           .accessibilityHidden(app.pane != .downloads)
+
+        CollectionsView(model: app.collections)
+          .opacity(app.pane == .collections ? 1 : 0)
+          .allowsHitTesting(app.pane == .collections)
+          .accessibilityHidden(app.pane != .collections)
 
         BrowserPane(browser: app.browser)
           .opacity(app.pane == .browser ? 1 : 0)
@@ -1525,6 +1630,12 @@ struct MainView: View {
             badge: activeCount,
             active: app.pane == .downloads
           ) { app.pane = .downloads }
+          panePill(
+            title: "收藏夹",
+            symbol: "bookmark.square",
+            badge: 0,
+            active: app.pane == .collections
+          ) { app.pane = .collections }
           panePill(
             title: "浏览器",
             symbol: "safari",
@@ -1569,6 +1680,7 @@ struct MainView: View {
       }
     }
     .task {
+      app.collections.start()
       await app.downloads.watch()
     }
   }

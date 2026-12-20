@@ -49,6 +49,11 @@ const messages = {
 	login_expired: '该网站在 Fetchy 桌面端的登录已过期，请在「账号」重新登录后重试。',
 	premium_required: '该内容需要会员或购买，当前账号无法下载。',
 	open_page_required: '请先在浏览器打开这条视频的页面，再从右侧栏下载。',
+	invalid_folder: '收藏夹参数无效。',
+	access_restricted: '访问受限，请重新登录后重试。',
+	forbidden: '平台拒绝访问，请稍后或重新登录后重试。',
+	rate_limited: '触发平台频率限制，已自动进入冷却期。',
+	empty_anomaly: '同步返回异常空列表，已暂停该平台同步以保护账号安全。',
 };
 export function bridgeError(code) {
 	return Object.assign(new Error(messages[code] ?? messages.engine_error), {

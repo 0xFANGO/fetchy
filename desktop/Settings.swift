@@ -52,6 +52,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     static let clipboardAutoDetect = "fetchy.prefs.clipboardAutoDetect"
     static let notificationsEnabled = "fetchy.prefs.notificationsEnabled"
     static let menuBarEnabled = "fetchy.prefs.menuBarEnabled"
+    static let collectionsAutoSync = "fetchy.prefs.collectionsAutoSync"
   }
 
   @Published var searchEngine: SearchEngine {
@@ -70,6 +71,25 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     didSet { defaults.set(menuBarEnabled, forKey: Keys.menuBarEnabled) }
   }
 
+  /// Low-frequency collections incremental auto-sync schedule: "off", "daily1", "daily2".
+  @Published var collectionsAutoSync: String {
+    didSet {
+      let normalized = Self.normalizeCollectionsAutoSync(collectionsAutoSync)
+      if collectionsAutoSync != normalized {
+        collectionsAutoSync = normalized
+        return
+      }
+      defaults.set(normalized, forKey: Keys.collectionsAutoSync)
+    }
+  }
+
+  private static func normalizeCollectionsAutoSync(_ raw: String?) -> String {
+    switch raw {
+    case "daily1", "daily2": return raw!
+    default: return "off"
+    }
+  }
+
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
     if let raw = defaults.string(forKey: Keys.searchEngine),
@@ -85,6 +105,8 @@ enum SearchEngine: String, CaseIterable, Identifiable {
       defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
     menuBarEnabled =
       defaults.object(forKey: Keys.menuBarEnabled) as? Bool ?? true
+    collectionsAutoSync = Self.normalizeCollectionsAutoSync(
+      defaults.string(forKey: Keys.collectionsAutoSync))
   }
 }
 
@@ -371,6 +393,35 @@ struct SettingsView: View {
             }
             .labelsHidden()
             .frame(width: 170)
+          }
+          .padding(12)
+          .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+              .fill(Color(nsColor: .controlBackgroundColor))
+              .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                  .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+              )
+          )
+        }
+
+        // Collections low-frequency incremental sync
+        VStack(alignment: .leading, spacing: 8) {
+          Text("收藏夹增量同步").font(.headline)
+          HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("低频定时同步").font(.callout.weight(.medium))
+              Text("带随机抖动，仅在亮屏且应用运行时按平台串行检查最新收藏。")
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Picker("", selection: $prefs.collectionsAutoSync) {
+              Text("关闭 · 仅手动与启动顺手").tag("off")
+              Text("每天 1 次").tag("daily1")
+              Text("每天 2 次").tag("daily2")
+            }
+            .labelsHidden()
+            .frame(width: 196)
           }
           .padding(12)
           .background(
@@ -787,11 +838,11 @@ struct SettingsView: View {
 
   private var shortcutsTab: some View {
     let items: [(key: String, desc: String)] = [
-      ("⌘1 / ⌘2 / ⌘3", "切换 下载 / 浏览器 / 账号"),
+      ("⌘1 / ⌘2 / ⌘3 / ⌘4", "切换 下载 / 收藏夹 / 浏览器 / 账号"),
       ("⌘V", "在下载页直接粘贴剪贴板链接并加入下载"),
-      ("Space", "快速查看选中的视频、图片或网页"),
+      ("Space", "快速查看选中的下载或收藏条目"),
       ("⌘I", "显示 / 隐藏右侧详情检查器"),
-      ("⌘F", "搜索已下载内容 / 浏览器页内查找"),
+      ("⌘F", "搜索下载或收藏内容 / 浏览器页内查找"),
       ("⌘,", "打开 Fetchy 设置"),
       ("⌘O", "导入收藏清单 (JSON)"),
       ("⌘L", "聚焦浏览器地址栏"),

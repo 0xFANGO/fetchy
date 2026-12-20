@@ -500,9 +500,11 @@ struct DownloadsHomePane: View {
       selectManifest()
     }
     .onChange(of: app.focusSearchToken) { _, _ in
+      guard app.pane == .downloads else { return }
       omniboxFocused = true
     }
     .onChange(of: app.toggleInspectorToken) { _, _ in
+      guard app.pane == .downloads else { return }
       withAnimation(.snappy(duration: 0.2)) {
         if showInspector {
           showInspector = false
@@ -515,6 +517,7 @@ struct DownloadsHomePane: View {
       }
     }
     .onChange(of: app.quickLookToken) { _, _ in
+      guard app.pane == .downloads else { return }
       triggerQuickLook()
     }
     .sheet(item: $preview) { item in

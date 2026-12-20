@@ -18,9 +18,39 @@ import {
 import {browserHeaders} from './post-pages.mjs';
 import {matchingTarget} from '../urls.mjs';
 import {bilibiliFolderId, readBilibiliPage} from './bilibili.mjs';
-import {libraryRoot, openLibrary, problem, transaction, withWorker} from './storage.mjs';
-export {libraryRoot};
+import {
+	hasTable,
+	libraryRoot,
+	openLibrary,
+	openLibraryReadOnly,
+	problem,
+	transaction,
+	withWorker,
+} from './storage.mjs';
+export {libraryRoot, openLibraryReadOnly};
 export {discoverBilibiliFolders, bilibiliFolderId, readBilibiliPage} from './bilibili.mjs';
+export {
+	COLLECTION_PLATFORMS,
+	DEFAULT_MAX_BACKFILL_PAGES,
+	DEFAULT_MAX_INCREMENTAL_PAGES,
+	DEFAULT_MAX_TOTAL_PAGES,
+	DEFAULT_SYNC_COOLDOWN_MS,
+	HUMAN_DELAY_MAX_MS,
+	HUMAN_DELAY_MIN_MS,
+	MAX_ALLOWED_PAGES,
+	clearSyncCircuitBreaker,
+	getCollectionItem,
+	getSyncStatus,
+	ingestCollectionPage,
+	listCollectionFolders,
+	parseInterceptedCollectionResponse,
+	queryCollectionItems,
+	recordSyncFailure,
+	sanitizeCoverUrl,
+	sanitizeFolderUrl,
+	syncBilibiliCollections,
+	updateCollectionItemNotes,
+} from './collections.mjs';
 
 const unique = (xs) => [...new Set(xs)];
 function memberships(a = [], b = []) {
@@ -1033,8 +1063,11 @@ export async function listLibraryTasks(options = {}) {
 	}
 }
 export async function searchLibrary(filters = {}, options = {}) {
-	const ctx = await openLibrary(options);
+	const ctx =
+		options.readOnly === true ? await openLibraryReadOnly(options) : await openLibrary(options);
+	if (!ctx) return [];
 	try {
+		if (options.readOnly === true && !hasTable(ctx.db, 'works')) return [];
 		const q = String(filters.query ?? '').toLocaleLowerCase();
 		return ctx.db
 			.prepare('SELECT record FROM works ORDER BY rowid DESC')

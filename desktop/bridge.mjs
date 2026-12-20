@@ -93,6 +93,12 @@ async function readStdin(limit) {
 	return payload;
 }
 
+async function readOptionalJsonStdin(limit) {
+	if (process.stdin.isTTY) return {};
+	const raw = (await readStdin(limit)).trim();
+	return raw ? JSON.parse(raw) : {};
+}
+
 try {
 	const [command, ...args] = process.argv.slice(2);
 	let result;
@@ -257,6 +263,82 @@ try {
 					rpc(method, params, {timeoutMs: 15 * 60_000}),
 				);
 			}
+			break;
+		}
+		case 'collections-list':
+			result = await rpc('collectionsList', await readOptionalJsonStdin(64 * 1024));
+			break;
+		case 'collections-query': {
+			const body = await readOptionalJsonStdin(256 * 1024);
+			const [query, platform, folderKey, kind, scope, offset, limit, sort] = args;
+			const parsedOffset = Number(offset);
+			const parsedLimit = Number(limit);
+			result = await rpc('collectionsQuery', {
+				...(query !== undefined && query !== '' ? {query} : {}),
+				...(platform !== undefined && platform !== '' ? {platform} : {}),
+				...(folderKey !== undefined && folderKey !== '' ? {folderKey} : {}),
+				...(kind !== undefined && kind !== '' ? {kind} : {}),
+				...(scope !== undefined && scope !== '' ? {scope} : {}),
+				...(Number.isFinite(parsedOffset) && parsedOffset >= 0 ? {offset: parsedOffset} : {}),
+				...(Number.isFinite(parsedLimit) && parsedLimit > 0 ? {limit: parsedLimit} : {}),
+				...(sort !== undefined && sort !== '' ? {sort} : {}),
+				...body,
+			});
+			break;
+		}
+		case 'collections-get': {
+			const body = await readOptionalJsonStdin(64 * 1024);
+			result = await rpc('collectionsGet', {key: args[0] || body.key});
+			break;
+		}
+		case 'collections-notes': {
+			const body = await readOptionalJsonStdin(1024 * 1024);
+			result = await rpc('collectionsUpdateNotes', {
+				...body,
+				...(args[0] ? {key: args[0]} : {}),
+			});
+			break;
+		}
+		case 'collections-sync-bilibili': {
+			const body = await readOptionalJsonStdin(64 * 1024);
+			result = await rpc(
+				'collectionsSyncBilibili',
+				{
+					...body,
+					...(args.includes('--force') ? {force: true} : {}),
+				},
+				{timeoutMs: 5 * 60_000},
+			);
+			break;
+		}
+		case 'collections-ingest':
+			result = await rpc('collectionsIngestPage', JSON.parse(await readStdin(16 * 1024 * 1024)));
+			break;
+		case 'collections-status':
+			result = await rpc('collectionsSyncStatus', await readOptionalJsonStdin(64 * 1024));
+			break;
+		case 'collections-fail': {
+			const body = await readOptionalJsonStdin(64 * 1024);
+			result = await rpc('collectionsRecordFailure', {
+				...body,
+				...(args[0] ? {platform: args[0]} : {}),
+				...(args[1] ? {reason: args[1]} : {}),
+				...(args[2] ? {message: args[2]} : {}),
+			});
+			break;
+		}
+		case 'collections-reset': {
+			const body = await readOptionalJsonStdin(64 * 1024);
+			result = await rpc('collectionsResetStatus', {
+				platform: args[0] || body.platform,
+			});
+			break;
+		}
+		case 'collections-download': {
+			const body = await readOptionalJsonStdin(64 * 1024);
+			result = await rpc('collectionsDownloadItem', {
+				key: args[0] || body.key,
+			});
 			break;
 		}
 		default:
