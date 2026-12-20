@@ -33,12 +33,14 @@ function mediaUrl(raw, platform, loopback) {
 	u.hash = '';
 	return u.href;
 }
-const mediaFor =
-	(loopback) =>
-	(kind, raw, platform, alt = '') => {
+const mediaFor = (loopback) => {
+	const fn = (kind, raw, platform, alt = '') => {
 		const url = mediaUrl(raw, platform, loopback);
 		return url ? {kind, url, alt} : {kind, missing: true, alt};
 	};
+	fn.resolve = (raw, platform) => mediaUrl(raw, platform, loopback);
+	return fn;
+};
 
 // Some sites serialise their state as a JavaScript literal with bare `undefined`,
 // `NaN`/`Infinity`, or constructors like `new Map([])` / `new Set([])`.
@@ -169,6 +171,173 @@ function entry(platform, id, sourceUrl, fields) {
 	};
 }
 
+function nonNegativeNumber(value) {
+	if ((typeof value !== 'number' && typeof value !== 'string') || value === '') return null;
+	const n = Number(value);
+	return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function xhsAudioCodecState(value) {
+	if (typeof value !== 'string') return 'unknown';
+	const cleaned = value.trim();
+	if (!cleaned || /^(?:none|no|null|mute|muted|silent)$/i.test(cleaned)) return 'absent';
+	return 'present';
+}
+
+function xhsStreamAudioScore(item, family) {
+	let hasExplicitNo = false;
+	let hasExplicitYes = false;
+
+	if (
+		item.hasAudio === false ||
+		item.videoOnly === true ||
+		item.noAudio === true ||
+		item.mute === true ||
+		item.muted === true ||
+		item.audio === false ||
+		item.audioStream === false ||
+		(item.audioFileId !== undefined && item.audioFileId !== null && item.audioFileId !== '')
+	) {
+		hasExplicitNo = true;
+	}
+	if (item.hasAudio === true || item.audio === true || item.audioStream === true) {
+		hasExplicitYes = true;
+	}
+
+	const codecState = xhsAudioCodecState(item.audioCodec);
+	if (codecState === 'absent') hasExplicitNo = true;
+	else if (codecState === 'present') hasExplicitYes = true;
+
+	const audioBitrate = nonNegativeNumber(item.audioBitrate);
+	if (audioBitrate === 0) hasExplicitNo = true;
+	else if (audioBitrate !== null && audioBitrate > 0) hasExplicitYes = true;
+
+	const audioChannels = nonNegativeNumber(item.audioChannels);
+	if (audioChannels === 0) hasExplicitNo = true;
+	else if (audioChannels !== null && audioChannels > 0) hasExplicitYes = true;
+
+	for (const nested of [item.audio, item.audioStream]) {
+		if (typeof nested === 'string') {
+			const trimmed = nested.trim();
+			if (/^https?:\/\//i.test(trimmed) || /^(?:none|no|null|false)$/i.test(trimmed)) {
+				hasExplicitNo = true;
+			} else if (trimmed) {
+				hasExplicitYes = true;
+			}
+		} else if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+			if (
+				(typeof nested.masterUrl === 'string' && nested.masterUrl) ||
+				(typeof nested.url === 'string' && nested.url) ||
+				(typeof nested.src === 'string' && nested.src)
+			) {
+				hasExplicitNo = true;
+			} else {
+				const nestedCodec = xhsAudioCodecState(nested.codec ?? nested.audioCodec);
+				if (nestedCodec === 'absent') hasExplicitNo = true;
+				else if (nestedCodec === 'present') hasExplicitYes = true;
+				const nestedBitrate = nonNegativeNumber(nested.bitrate ?? nested.audioBitrate);
+				if (nestedBitrate === 0) hasExplicitNo = true;
+				else if (nestedBitrate !== null && nestedBitrate > 0) hasExplicitYes = true;
+				const nestedChannels = nonNegativeNumber(nested.channels ?? nested.audioChannels);
+				if (nestedChannels === 0) hasExplicitNo = true;
+				else if (nestedChannels !== null && nestedChannels > 0) hasExplicitYes = true;
+			}
+		}
+	}
+
+	const codecList = [item.codecs, item.codec, item.mimeType].find(
+		(v) => typeof v === 'string' && v,
+	);
+	if (codecList) {
+		if (/\b(?:mp4a(?:\.[\da-f.]+)?|aac|opus|mp3|vorbis|flac|ac-?3|ec-?3)\b/i.test(codecList)) {
+			hasExplicitYes = true;
+		} else if (/\b(?:avc1|hvc1|hev1|av01|vp0?9)\b/i.test(codecList) && !codecList.includes(',')) {
+			hasExplicitNo = true;
+		}
+	}
+
+	const streamType = typeof item.streamType === 'string' ? item.streamType : '';
+	const format = typeof item.format === 'string' ? item.format : '';
+	const streamDesc = typeof item.streamDesc === 'string' ? item.streamDesc : '';
+	const familyName = typeof family === 'string' ? family : '';
+	const videoOnlyRe = /(?:video[_-]?only|no[_-]?audio|silent|mute|pure[_-]?video|dash[_-]?video)/i;
+	if (
+		(streamType && (videoOnlyRe.test(streamType) || /^video$/i.test(streamType.trim()))) ||
+		(format && videoOnlyRe.test(format)) ||
+		(streamDesc && /(?:video[_-]?only|no[_-]?audio|无音|静音)/i.test(streamDesc)) ||
+		(familyName && videoOnlyRe.test(familyName))
+	) {
+		hasExplicitNo = true;
+	} else if (streamType && /(?:mux|audio[_-]?video|^av$)/i.test(streamType.trim())) {
+		hasExplicitYes = true;
+	}
+	if (
+		!hasExplicitYes &&
+		((format && /^dash$/i.test(format.trim())) || (streamType && /^dash$/i.test(streamType.trim())))
+	) {
+		hasExplicitNo = true;
+	}
+
+	if (hasExplicitNo) return 0;
+	if (hasExplicitYes) return 2;
+	return 1;
+}
+
+function xhsVideoCodecScore(value) {
+	if (typeof value !== 'string') return 0;
+	if (/^(?:h264|avc|ef4)$/i.test(value.trim())) return 2;
+	if (/^(?:h265|hevc)$/i.test(value.trim())) return 1;
+	return 0;
+}
+
+function extractXhsVideoCandidates(note, resolveUrl) {
+	const streams = note.video?.media?.stream;
+	if (!streams || typeof streams !== 'object' || Array.isArray(streams)) return [];
+	const ranked = [];
+	for (const [family, items] of Object.entries(streams)) {
+		if (!Array.isArray(items)) continue;
+		for (const item of items) {
+			if (!item || typeof item !== 'object') continue;
+			const rawUrls = [item.masterUrl, ...(Array.isArray(item.backupUrls) ? item.backupUrls : [])];
+			const urls = [];
+			for (const raw of rawUrls) {
+				const resolved = resolveUrl(raw);
+				if (resolved && !urls.includes(resolved)) urls.push(resolved);
+			}
+			if (!urls.length) continue;
+			const width = Number(item.width);
+			const height = Number(item.height);
+			const area = width > 0 && height > 0 ? width * height : 0;
+			const fps = Number(item.fps) > 0 ? Number(item.fps) : 0;
+			const bitrate =
+				Number(item.avgBitrate ?? item.bitRate) > 0 ? Number(item.avgBitrate ?? item.bitRate) : 0;
+			ranked.push({
+				audioScore: xhsStreamAudioScore(item, family),
+				area,
+				fps,
+				vcodecScore: xhsVideoCodecScore(item.videoCodec),
+				bitrate,
+				urls,
+			});
+		}
+	}
+	ranked.sort(
+		(a, b) =>
+			b.audioScore - a.audioScore ||
+			b.area - a.area ||
+			b.fps - a.fps ||
+			b.vcodecScore - a.vcodecScore ||
+			b.bitrate - a.bitrate,
+	);
+	const candidates = [];
+	for (const stream of ranked) {
+		for (const u of stream.urls) {
+			if (!candidates.includes(u)) candidates.push(u);
+		}
+	}
+	return candidates;
+}
+
 function xiaohongshu(id, html, sourceUrl, media) {
 	const raw = scriptAfter(html, 'window.__INITIAL_STATE__=');
 	if (!raw) return null;
@@ -182,11 +351,21 @@ function xiaohongshu(id, html, sourceUrl, media) {
 	if (!note || note.noteId !== id) return null;
 	const attachments = [];
 	if (note.type === 'video') {
-		const streams = Object.values(note.video?.media?.stream || {})
-			.flat()
-			.filter((v) => v?.masterUrl);
-		streams.sort((a, b) => Number(b.width) * Number(b.height) - Number(a.width) * Number(a.height));
-		attachments.push(media('video', streams[0]?.masterUrl, 'xiaohongshu'));
+		const candidates = extractXhsVideoCandidates(note, (rawUrl) =>
+			media.resolve(rawUrl, 'xiaohongshu'),
+		);
+		if (candidates.length) {
+			attachments.push({
+				kind: 'video',
+				url: candidates[0],
+				alt: '',
+				candidates,
+				fallbackUrls: candidates.slice(1),
+				expectAudio: true,
+			});
+		} else {
+			attachments.push({kind: 'video', missing: true, alt: ''});
+		}
 	} else {
 		for (const img of Array.isArray(note.imageList) ? note.imageList : []) {
 			const original =

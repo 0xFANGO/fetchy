@@ -105,6 +105,8 @@ test(
 			mode: 'copy',
 			videoCodec: 'h264',
 			audioCodec: 'aac',
+			hasAudio: true,
+			audioChannels: 1,
 		});
 		assert.deepEqual(await readdir(directory), ['ready.mp4']);
 		const copied = await ensureCompatibleMp4(source, {
@@ -282,7 +284,21 @@ test(
 		const silent = await synthetic(directory, 'silent.mkv', {acodec: null});
 		const silentResult = await ensureCompatibleMp4(silent);
 		assert.equal(silentResult.audioCodec, null);
+		assert.equal(silentResult.hasAudio, false);
+		assert.equal(silentResult.audioChannels, 0);
+		assert.equal(silentResult.warning, 'missing_audio');
 		await assertCompatible(silentResult.filepath, {audio: false});
+		await assert.rejects(
+			ensureCompatibleMp4(silent, {
+				requireAudio: true,
+				outputPath: path.join(directory, 'silent-strict.mp4'),
+			}),
+			{code: 'output_invalid', reason: 'missing_audio'},
+		);
+		await assert.rejects(ensureCompatibleMp4(silentResult.filepath, {requireAudio: true}), {
+			code: 'output_invalid',
+			reason: 'missing_audio',
+		});
 	},
 );
 

@@ -482,10 +482,12 @@ async function fillDetails(ctx, item, details, options) {
 				options.signal?.throwIfAborted();
 				const i = nextAttachment++;
 				const a = read.attachments[i];
-				const url = details.attachments[i]?.url;
+				const detail = details.attachments[i];
+				const url = detail?.url;
 				delete a.missing;
 				try {
-					if (typeof url !== 'string') throw problem('source_unavailable', 'No media address.');
+					if (typeof url !== 'string' && !detail?.candidates?.length)
+						throw problem('source_unavailable', 'No media address.');
 					a.path = await downloadAttachment(ctx.root, url, a.kind, {
 						signal: options.signal,
 						localOrigin: options.localOrigin,
@@ -493,6 +495,16 @@ async function fillDetails(ctx, item, details, options) {
 						ffprobePath: options.ffprobePath,
 						referer,
 						headers,
+						candidates: detail?.candidates,
+						fallbackUrls: detail?.fallbackUrls,
+						expectAudio:
+							detail?.expectAudio === true ||
+							(item.platform === 'xiaohongshu' && a.kind === 'video'),
+						onVerified: (info) => {
+							if (typeof info?.hasAudio === 'boolean') a.hasAudio = info.hasAudio;
+							if (Number.isFinite(info?.audioChannels)) a.audioChannels = info.audioChannels;
+							if (info?.warning) a.warning = info.warning;
+						},
 						onProgress: ({downloadedBytes, totalBytes}) => {
 							attachmentBytes[i] = downloadedBytes;
 							attachmentTotals[i] = totalBytes;
@@ -504,6 +516,7 @@ async function fillDetails(ctx, item, details, options) {
 					a.missing = true;
 					a.needsSource = true;
 					a.error = errorCode(e);
+					if (e?.warning || e?.code === 'missing_audio') a.warning = e.warning ?? 'missing_audio';
 				} finally {
 					completedAttachments++;
 					emitAttachmentProgress();

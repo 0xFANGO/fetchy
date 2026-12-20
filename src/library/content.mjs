@@ -17,6 +17,7 @@ import {Readable, Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {problem} from './storage.mjs';
+import {inspectProbeData} from '../mp4.mjs';
 import {runProcess} from '../process.mjs';
 import {bundledBinary, findExecutable, managedBinary} from '../dependencies.mjs';
 import {saveWebFile} from '../public-http.mjs';
@@ -126,6 +127,69 @@ function matchesMediaHeader(bytes, ext) {
 			return false;
 	}
 }
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm']);
+
+async function probeStashedMedia(filepath, ext, options = {}) {
+	const probe = await runProcess(
+		options?.ffprobePath ??
+			bundledBinary('ffprobe') ??
+			findExecutable('ffprobe') ??
+			managedBinary('ffprobe') ??
+			'ffprobe',
+		[
+			'-v',
+			'error',
+			'-protocol_whitelist',
+			'file,pipe',
+			'-show_entries',
+			'stream=codec_type,codec_name,width,height,channels:stream_disposition=attached_pic:format=duration',
+			'-of',
+			'json',
+			filepath,
+		],
+		{timeoutMs: 20_000, maxOutputBytes: 32_768},
+	);
+	let metadata;
+	try {
+		metadata = JSON.parse(probe.stdout);
+	} catch {
+		/* an invalid attachment has no usable stream */
+	}
+	const info = inspectProbeData(metadata, probe.code);
+	const isVideo = VIDEO_EXTS.has(ext);
+	const hasRequiredTrack = ext === '.m4a' ? info.hasAudio : info.hasVideo;
+	const needsDuration = isVideo || ext === '.m4a';
+	if (
+		probe.code !== 0 ||
+		!hasRequiredTrack ||
+		(needsDuration && !(Number.isFinite(info.duration) && info.duration > 0))
+	)
+		throw problem('invalid_attachment', 'Media could not be verified.');
+	if (isVideo && options.requireAudio === true && !info.hasAudio) {
+		const error = problem('missing_audio', 'Video attachment has no valid audio track.');
+		error.warning = 'missing_audio';
+		error.details = {
+			video: true,
+			audio: false,
+			hasAudio: false,
+			audioChannels: 0,
+			durationSeconds: info.duration,
+		};
+		throw error;
+	}
+	const summary = {
+		hasVideo: info.hasVideo,
+		hasAudio: info.hasAudio,
+		audioChannels: info.audioChannels,
+		videoCodec: info.videoCodec,
+		audioCodec: info.audioCodec,
+		durationSeconds: Number.isFinite(info.duration) ? info.duration : null,
+		warning: isVideo && !info.hasAudio ? 'missing_audio' : null,
+	};
+	options.onProbe?.(summary);
+	return summary;
+}
+
 async function stash(root, stream, ext, options = {}) {
 	const hash = createHash('sha256');
 	const dir = path.join(root, 'media');
@@ -150,49 +214,20 @@ async function stash(root, stream, ext, options = {}) {
 		if (head.length < 8 || !matchesMediaHeader(head, ext))
 			throw problem('invalid_attachment', 'Media header differs from its declared type.');
 		const relative = path.join('media', hash.digest('hex') + ext);
+		const existingPath = path.join(root, relative);
+		const isVideo = VIDEO_EXTS.has(ext);
 		try {
-			await stat(path.join(root, relative));
+			await stat(existingPath);
+			if (isVideo && (options.requireAudio === true || typeof options.onProbe === 'function')) {
+				await probeStashedMedia(existingPath, ext, options);
+			}
 			return relative;
 		} catch (e) {
 			if (e.code !== 'ENOENT') throw e;
 		}
-		const probe = await runProcess(
-			options?.ffprobePath ??
-				bundledBinary('ffprobe') ??
-				findExecutable('ffprobe') ??
-				managedBinary('ffprobe') ??
-				'ffprobe',
-			[
-				'-v',
-				'error',
-				'-protocol_whitelist',
-				'file,pipe',
-				'-show_entries',
-				'stream=codec_type,width,height:format=duration',
-				'-of',
-				'json',
-				tmp,
-			],
-			{timeoutMs: 20_000, maxOutputBytes: 32_768},
-		);
-		let metadata;
+		await probeStashedMedia(tmp, ext, options);
 		try {
-			metadata = JSON.parse(probe.stdout);
-		} catch {
-			/* an invalid attachment has no usable stream */
-		}
-		if (
-			probe.code !== 0 ||
-			!metadata?.streams?.some((v) =>
-				ext === '.m4a'
-					? v.codec_type === 'audio'
-					: v.codec_type === 'video' && v.width > 0 && v.height > 0,
-			) ||
-			(['.mp4', '.mov', '.webm', '.m4a'].includes(ext) && !(Number(metadata.format?.duration) > 0))
-		)
-			throw problem('invalid_attachment', 'Media could not be verified.');
-		try {
-			await link(tmp, path.join(root, relative));
+			await link(tmp, existingPath);
 		} catch (e) {
 			if (e.code !== 'EEXIST') throw e;
 		}
@@ -234,16 +269,10 @@ async function sniffMime(file, kind) {
 const retryable = (e) =>
 	e.code === 'timeout' ||
 	(e.code === 'network_error' && (!e.httpStatus || e.httpStatus === 429 || e.httpStatus >= 500));
-/**
- * Download one attachment from its media URL into the library. The page that
- * listed it is sent as Referer; no site cookies are sent to media hosts.
- * Throws an error with a stable code; transient network failures are retried.
- */
-export async function downloadAttachment(root, url, kind, options = {}) {
+async function downloadCandidate(root, url, kind, options = {}) {
 	const attempts = options.attempts ?? 3;
 	const headers = {...options.headers};
 	if (options.referer) headers.referer = options.referer;
-	await mkdir(root, {recursive: true, mode: 0o700});
 	for (let attempt = 0; ; attempt++) {
 		const dir = await mkdtemp(path.join(root, '.download-' + process.pid + '-'));
 		const file = path.join(dir, 'media');
@@ -277,6 +306,78 @@ export async function downloadAttachment(root, url, kind, options = {}) {
 			await rm(dir, {recursive: true, force: true});
 		}
 	}
+}
+
+/**
+ * Download one attachment from its media URL (or ordered candidate stream URLs) into the library.
+ * The page that listed it is sent as Referer; no site cookies are sent to media hosts.
+ * Throws an error with a stable code; transient network failures are retried.
+ */
+export async function downloadAttachment(root, url, kind, options = {}) {
+	const candidateUrls = [];
+	const addUrl = (value) => {
+		if (typeof value === 'string' && value && !candidateUrls.includes(value))
+			candidateUrls.push(value);
+	};
+	if (Array.isArray(url)) url.forEach(addUrl);
+	else addUrl(url);
+	if (Array.isArray(options.candidates)) options.candidates.forEach(addUrl);
+	if (Array.isArray(options.fallbackUrls)) options.fallbackUrls.forEach(addUrl);
+	if (!candidateUrls.length) throw problem('source_unavailable', 'No media address.');
+
+	await mkdir(root, {recursive: true, mode: 0o700});
+	const requireAudio =
+		kind === 'video' &&
+		(options.requireAudio === true ||
+			options.expectAudio === true ||
+			(candidateUrls.length > 1 && options.requireAudio !== false));
+
+	let lastError = null;
+	let missingAudioError = null;
+	let missingAudioCandidates = 0;
+	for (let index = 0; index < candidateUrls.length; index++) {
+		options.signal?.throwIfAborted();
+		let probeInfo = null;
+		try {
+			const saved = await downloadCandidate(root, candidateUrls[index], kind, {
+				...options,
+				requireAudio,
+				onProbe: (info) => {
+					probeInfo = info;
+					options.onProbe?.(info);
+				},
+			});
+			options.onVerified?.({
+				path: saved,
+				candidateIndex: index,
+				attemptedCandidates: index + 1,
+				skippedSilentCandidates: missingAudioCandidates,
+				...probeInfo,
+			});
+			return saved;
+		} catch (error) {
+			options.signal?.throwIfAborted();
+			if (error?.code === 'missing_audio') {
+				missingAudioCandidates++;
+				missingAudioError ??= error;
+			}
+			lastError = error;
+		}
+	}
+	if (missingAudioError) {
+		const error = problem('missing_audio', 'All video stream candidates lack an audio track.');
+		error.warning = 'missing_audio';
+		error.details = {
+			video: true,
+			audio: false,
+			hasAudio: false,
+			audioChannels: 0,
+			attemptedCandidates: candidateUrls.length,
+			missingAudioCandidates,
+		};
+		throw error;
+	}
+	throw lastError ?? problem('source_unavailable', 'No media address.');
 }
 export async function normalizeEntry(raw, folder, root, options = {}) {
 	if (!raw || typeof raw !== 'object') throw problem('invalid_entry', 'Expected an item object.');
