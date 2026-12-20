@@ -18,6 +18,18 @@ import {
 	runLibraryTask,
 	searchLibrary,
 } from '../src/library/index.mjs';
+import {
+	clearSyncCircuitBreaker,
+	getCollectionItem,
+	getSyncStatus,
+	ingestCollectionPage,
+	listCollectionFolders,
+	parseInterceptedCollectionResponse,
+	queryCollectionItems,
+	recordSyncFailure,
+	syncBilibiliCollections,
+	updateCollectionItemNotes,
+} from '../src/library/collections.mjs';
 import {openLibrary} from '../src/library/storage.mjs';
 import {downloadAttachment, entryIdentity} from '../src/library/content.mjs';
 import {
@@ -274,7 +286,10 @@ function primaryFileFor(root, work) {
 const STATE_PUSH_INTERVAL_MS = 200;
 
 export class LibraryBridge {
-	constructor(directory, {session, getOutputDir, readOutputDir, engineOptions, onState} = {}) {
+	constructor(
+		directory,
+		{session, getOutputDir, readOutputDir, engineOptions, onState, onCollectionsState} = {},
+	) {
 		this.directory = directory;
 		this.engineOptions = engineOptions ?? {};
 		this.options = {
@@ -284,6 +299,7 @@ export class LibraryBridge {
 		this.getOutputDir = getOutputDir ?? null;
 		this.readOutputDir = readOutputDir ?? null;
 		this.onState = typeof onState === 'function' ? onState : null;
+		this.onCollectionsState = typeof onCollectionsState === 'function' ? onCollectionsState : null;
 		this.active = new Map();
 		this.preparing = 0;
 		this.uploads = new LibraryUploads();
@@ -544,6 +560,13 @@ export class LibraryBridge {
 				this.scheduleStatePush();
 			}
 		}
+	}
+	async emitCollectionsState() {
+		if (!this.onCollectionsState || this.closed) return;
+		try {
+			const state = await listCollectionFolders(this.options);
+			if (!this.closed) this.onCollectionsState(state);
+		} catch {}
 	}
 	close() {
 		this.closed = true;
@@ -845,6 +868,7 @@ export class LibraryBridge {
 				this.urlDownloads.delete(id);
 				this.markDirty();
 				this.scheduleStatePush({immediate: true});
+				void this.emitCollectionsState();
 			}
 		};
 		void run();
@@ -1219,6 +1243,137 @@ export class LibraryBridge {
 				} finally {
 					this.preparing--;
 				}
+			}
+			case 'collectionsList':
+				return listCollectionFolders(this.options);
+			case 'collectionsQuery': {
+				const filters =
+					params.filters && typeof params.filters === 'object'
+						? {...params.filters, ...params}
+						: params;
+				return queryCollectionItems(filters, this.options);
+			}
+			case 'collectionsGet': {
+				if (typeof params.key !== 'string' || !params.key.trim()) fail();
+				return getCollectionItem(params.key, this.options);
+			}
+			case 'collectionsUpdateNotes': {
+				if (typeof params.key !== 'string' || !params.key.trim()) fail();
+				const updated = await updateCollectionItemNotes(
+					params.key,
+					{userNotes: params.userNotes, userTags: params.userTags},
+					this.options,
+				);
+				void this.emitCollectionsState();
+				return updated;
+			}
+			case 'collectionsSyncBilibili': {
+				const runSync = (cookiesFile) =>
+					syncBilibiliCollections({
+						...this.options,
+						...(cookiesFile ? {cookiesFile} : {}),
+						force: params.force === true,
+						mode: params.mode === 'backfill' ? 'backfill' : 'incremental',
+						...(typeof params.folderId === 'string' && params.folderId.trim()
+							? {folderId: params.folderId.trim()}
+							: {}),
+						...(Number.isSafeInteger(params.maxPages) && params.maxPages > 0
+							? {maxPages: params.maxPages}
+							: {}),
+					});
+				let syncResult;
+				if (
+					this.options.cookiesFile ||
+					this.options.discoverFolders ||
+					this.options.readPage ||
+					this.options.fetchImpl
+				) {
+					syncResult = await runSync(this.options.cookiesFile);
+				} else {
+					const session = await this.session();
+					syncResult = await session.withCookies('https://www.bilibili.com/', runSync);
+				}
+				void this.emitCollectionsState();
+				return syncResult;
+			}
+			case 'collectionsIngestPage': {
+				let ingestPayload = params;
+				if (typeof params.rawBody === 'string' && !Array.isArray(params.items)) {
+					const parsed = parseInterceptedCollectionResponse(
+						params.platform,
+						typeof params.rawUrl === 'string' ? params.rawUrl : '',
+						params.rawBody,
+						{status: params.httpStatus},
+					);
+					if (!parsed.ok) {
+						const failure = await recordSyncFailure(
+							params.platform,
+							{reason: parsed.risk, message: parsed.message},
+							this.options,
+						);
+						void this.emitCollectionsState();
+						return {
+							ok: false,
+							circuitBroken: true,
+							anomaly: parsed.risk,
+							reason: failure.reason,
+							status: failure.status,
+							message: failure.message,
+							cooldownUntil: failure.cooldownUntil,
+							added: 0,
+							updated: 0,
+							skipped: 0,
+							hitAnchor: false,
+							shouldContinue: false,
+							nextCursor: null,
+						};
+					}
+					ingestPayload = {
+						platform: params.platform,
+						folder: params.folder ?? parsed.folder,
+						items: parsed.items,
+						cursor: params.cursor,
+						nextCursor: params.nextCursor ?? parsed.nextCursor,
+						mode: params.mode,
+						pageIndex: params.pageIndex,
+						maxPages: params.maxPages,
+					};
+				}
+				const res = await ingestCollectionPage(ingestPayload, this.options);
+				void this.emitCollectionsState();
+				return res;
+			}
+			case 'collectionsSyncStatus':
+				return getSyncStatus(this.options);
+			case 'collectionsRecordFailure': {
+				if (typeof params.platform !== 'string' || !params.platform.trim()) fail();
+				const res = await recordSyncFailure(
+					params.platform,
+					{
+						reason: params.reason,
+						message: params.message,
+						cooldownMs: params.cooldownMs,
+					},
+					this.options,
+				);
+				void this.emitCollectionsState();
+				return res;
+			}
+			case 'collectionsResetStatus': {
+				if (typeof params.platform !== 'string' || !params.platform.trim()) fail();
+				const res = await clearSyncCircuitBreaker(params.platform, this.options);
+				void this.emitCollectionsState();
+				return res;
+			}
+			case 'collectionsDownloadItem': {
+				if (typeof params.key !== 'string' || !params.key.trim()) fail();
+				const item = await getCollectionItem(params.key, this.options);
+				if (!item) throw new EngineError('not_found', '找不到该收藏条目。');
+				return this.startUrlDownload({
+					url: item.sourceUrl,
+					title: item.title || undefined,
+					kind: item.kind === 'audio' ? 'audio' : 'video',
+				});
 			}
 			default:
 				fail();

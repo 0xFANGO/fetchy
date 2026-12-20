@@ -45,7 +45,62 @@ export async function openLibrary(options) {
 			CREATE TABLE IF NOT EXISTS items (task TEXT, key TEXT, input TEXT, status TEXT DEFAULT 'pending',
 				reason TEXT, PRIMARY KEY(task,key));
 			CREATE TABLE IF NOT EXISTS folder_members (task TEXT, folder TEXT, key TEXT, PRIMARY KEY(task,folder,key));
-			CREATE INDEX IF NOT EXISTS items_progress ON items(task,status);`);
+			CREATE INDEX IF NOT EXISTS items_progress ON items(task,status);
+			CREATE TABLE IF NOT EXISTS collection_folders (
+				key TEXT PRIMARY KEY,
+				platform TEXT NOT NULL,
+				folder_id TEXT NOT NULL,
+				name TEXT NOT NULL,
+				url TEXT,
+				total INTEGER,
+				item_count INTEGER DEFAULT 0,
+				anchor_id TEXT,
+				backfill_cursor TEXT,
+				backfill_complete INTEGER DEFAULT 0,
+				last_synced_at TEXT,
+				updated_at TEXT NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS collection_items (
+				key TEXT PRIMARY KEY,
+				platform TEXT NOT NULL,
+				item_id TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				title TEXT DEFAULT '',
+				author TEXT DEFAULT '',
+				summary TEXT DEFAULT '',
+				cover_url TEXT,
+				cover_path TEXT,
+				source_url TEXT NOT NULL,
+				collected_at TEXT,
+				first_seen_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				user_notes TEXT DEFAULT '',
+				user_tags TEXT DEFAULT '[]',
+				raw_meta TEXT DEFAULT '{}'
+			);
+			CREATE TABLE IF NOT EXISTS collection_folder_items (
+				folder_key TEXT NOT NULL,
+				item_key TEXT NOT NULL,
+				position INTEGER DEFAULT 0,
+				collected_at TEXT,
+				PRIMARY KEY(folder_key, item_key)
+			);
+			CREATE TABLE IF NOT EXISTS collection_sync_state (
+				platform TEXT PRIMARY KEY,
+				status TEXT NOT NULL DEFAULT 'idle',
+				reason TEXT,
+				message TEXT DEFAULT '',
+				last_sync_at TEXT,
+				last_success_at TEXT,
+				cooldown_until TEXT,
+				last_added INTEGER DEFAULT 0,
+				last_pages INTEGER DEFAULT 0,
+				circuit_broken INTEGER DEFAULT 0,
+				updated_at TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS collection_items_platform_updated ON collection_items(platform, updated_at);
+			CREATE INDEX IF NOT EXISTS collection_folder_items_item ON collection_folder_items(item_key);
+			CREATE INDEX IF NOT EXISTS collection_folders_platform ON collection_folders(platform, updated_at);`);
 		return {root, db};
 	} catch (err) {
 		db.close();

@@ -44,22 +44,32 @@ async function api(path, params, options) {
 		if (options.signal?.aborted) throw e;
 		throw problem('network_error', 'Bilibili collection request failed.');
 	}
-	if (!r.ok)
-		throw problem(
-			r.status === 401 || r.status === 403 ? 'access_restricted' : 'network_error',
+	if (!r.ok) {
+		const err = problem(
+			r.status === 401 || r.status === 403
+				? 'access_restricted'
+				: r.status === 429
+					? 'rate_limited'
+					: 'network_error',
 			'Bilibili did not return this collection.',
 		);
+		err.httpStatus = r.status;
+		throw err;
+	}
 	let data;
 	try {
 		data = await r.json();
 	} catch {
 		throw problem('network_error', 'Invalid Bilibili collection response.');
 	}
-	if (data.code !== 0 || !data.data)
-		throw problem(
+	if (data.code !== 0 || !data.data) {
+		const err = problem(
 			[-101, -403, -352, 7201002].includes(data.code) ? 'access_restricted' : 'unavailable',
 			'Bilibili could not return the requested data.',
 		);
+		err.apiCode = data.code;
+		throw err;
+	}
 	return data.data;
 }
 export function bilibiliFolderId(input) {
@@ -104,6 +114,10 @@ export async function readBilibiliPage(id, page, options = {}) {
 				title: m.title,
 				coverage: 'unavailable_resource',
 			};
+		const rawCover = typeof m.cover === 'string' ? m.cover.trim() : '';
+		const coverUrl = rawCover
+			? rawCover.replace(/^http:\/\/([a-z0-9.-]+\.hdslb\.com\/)/i, 'https://$1')
+			: null;
 		return {
 			platform: 'bilibili',
 			id,
@@ -111,6 +125,8 @@ export async function readBilibiliPage(id, page, options = {}) {
 			sourceUrl: 'https://www.bilibili.com/video/' + id + '/',
 			title: m.title,
 			author: m.upper?.name,
+			...(coverUrl ? {coverUrl} : {}),
+			...(typeof m.intro === 'string' && m.intro.trim() ? {summary: m.intro.trim()} : {}),
 			savedAt:
 				Number.isSafeInteger(m.fav_time) && m.fav_time > 0
 					? new Date(m.fav_time * 1000).toISOString()

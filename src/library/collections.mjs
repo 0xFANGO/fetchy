@@ -1,0 +1,1756 @@
+import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {discoverBilibiliFolders, readBilibiliPage} from './bilibili.mjs';
+import {displayTitle, keyFor, publicUrl, workFile} from './content.mjs';
+import {openLibrary, problem, transaction} from './storage.mjs';
+
+export const DEFAULT_SYNC_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_MAX_INCREMENTAL_PAGES = 5;
+export const DEFAULT_MAX_BACKFILL_PAGES = 3;
+export const HUMAN_DELAY_MIN_MS = 2000;
+export const HUMAN_DELAY_MAX_MS = 5000;
+
+const RECENT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const VALID_KINDS = new Set(['video', 'audio', 'post', 'article', 'text']);
+const AUTH_FAILURE_REASONS = new Set([
+	'login_expired',
+	'auth_required',
+	'verification_required',
+	'forbidden',
+	'access_restricted',
+]);
+const SENSITIVE_QUERY_PARAM_RE =
+	/^(?:.*token.*|auth.*|sig(?:nature)?|sign|secret|cookie|session|credential|api[_-]?key|access[_-]?key|x-amz-.*|ossaccesskeyid|policy|ticket|pwd|password)$/i;
+const SENSITIVE_META_KEY_RE = /token|cookie|auth|secret|sig|password|session|credential|header/i;
+
+export const COLLECTION_PLATFORMS = Object.freeze([
+	Object.freeze({
+		platform: 'bilibili',
+		label: 'B站',
+		englishLabel: 'Bilibili',
+		syncMode: 'api',
+		collectionsUrl: 'https://www.bilibili.com/',
+	}),
+	Object.freeze({
+		platform: 'xiaohongshu',
+		label: '小红书',
+		englishLabel: 'Xiaohongshu',
+		syncMode: 'browser_intercept',
+		collectionsUrl: 'https://www.xiaohongshu.com/user/profile/me',
+	}),
+	Object.freeze({
+		platform: 'x',
+		label: 'X',
+		englishLabel: 'X',
+		syncMode: 'browser_intercept',
+		collectionsUrl: 'https://x.com/i/bookmarks',
+	}),
+]);
+
+const PLATFORM_META = new Map(COLLECTION_PLATFORMS.map((p) => [p.platform, p]));
+
+function nowTimestamp(options) {
+	const raw = typeof options?.now === 'function' ? options.now() : options?.now;
+	const ms = typeof raw === 'number' && Number.isFinite(raw) ? raw : Date.now();
+	return {ms, iso: new Date(ms).toISOString()};
+}
+
+function validatePlatform(platform) {
+	if (typeof platform !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,60}$/i.test(platform.trim())) {
+		throw problem('invalid_options', 'Collection platform must be a valid platform identifier.');
+	}
+	return platform.trim().toLowerCase();
+}
+
+function platformLabel(platform) {
+	return PLATFORM_META.get(platform)?.label ?? platform;
+}
+
+function boundedText(value, max = 4096) {
+	return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+function finiteNonNegInt(value) {
+	const n = Number(value);
+	return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function parseIsoDate(value) {
+	if (value === null || value === undefined || value === '') return null;
+	if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+		const ms = value < 1e12 ? value * 1000 : value;
+		const d = new Date(ms);
+		return Number.isNaN(d.getTime()) ? null : d.toISOString();
+	}
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (!trimmed) return null;
+		const ms = Date.parse(trimmed);
+		if (!Number.isNaN(ms)) return new Date(ms).toISOString();
+	}
+	return null;
+}
+
+export function sanitizeCoverUrl(raw) {
+	if (typeof raw !== 'string') return null;
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 4096) return null;
+	let u;
+	try {
+		u = new URL(trimmed);
+	} catch {
+		return null;
+	}
+	if (u.protocol !== 'https:') return null;
+	u.username = '';
+	u.password = '';
+	u.hash = '';
+	const paramKeys = Array.from(u.searchParams.keys());
+	for (const key of paramKeys) {
+		if (SENSITIVE_QUERY_PARAM_RE.test(key)) u.searchParams.delete(key);
+	}
+	const href = u.href;
+	return href.length <= 4096 ? href : null;
+}
+
+function sanitizeFolderUrl(raw) {
+	if (typeof raw !== 'string' || !raw.trim()) return null;
+	const cleaned = publicUrl(raw.trim());
+	if (!cleaned || !cleaned.startsWith('https://')) return null;
+	return cleaned;
+}
+
+function defaultSourceUrl(platform, itemId) {
+	const encoded = encodeURIComponent(itemId);
+	if (platform === 'bilibili') return `https://www.bilibili.com/video/${encoded}/`;
+	if (platform === 'xiaohongshu') return `https://www.xiaohongshu.com/explore/${encoded}`;
+	if (platform === 'x') return `https://x.com/i/status/${encoded}`;
+	return '';
+}
+
+function sanitizeSourceUrl(raw, platform, itemId) {
+	if (typeof raw === 'string' && raw.trim()) {
+		const cleaned = publicUrl(raw.trim());
+		if (cleaned) return cleaned;
+	}
+	const fallback = defaultSourceUrl(platform, itemId);
+	if (!fallback) throw problem('invalid_entry', 'Each collection item requires a valid sourceUrl.');
+	return fallback;
+}
+
+function sanitizeRawMeta(meta) {
+	if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
+	const out = {};
+	for (const [k, v] of Object.entries(meta)) {
+		if (SENSITIVE_META_KEY_RE.test(k)) continue;
+		if (typeof v === 'string') out[k] = v.slice(0, 512);
+		else if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+		else if (typeof v === 'boolean' || v === null) out[k] = v;
+	}
+	const json = JSON.stringify(out);
+	return json.length <= 4096 ? out : {};
+}
+
+function parseJsonArray(raw) {
+	if (typeof raw !== 'string' || !raw) return [];
+	try {
+		const parsed = JSON.parse(raw);
+		return Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string') : [];
+	} catch {
+		return [];
+	}
+}
+
+function parseJsonObject(raw) {
+	if (typeof raw !== 'string' || !raw) return {};
+	try {
+		const parsed = JSON.parse(raw);
+		return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+function isEmptyPartialShell(work) {
+	return (
+		work?.status === 'partial' &&
+		!work.body &&
+		!(work.attachments ?? []).some((a) => typeof a.path === 'string' && a.path)
+	);
+}
+
+function workFiles(root, work) {
+	if (Array.isArray(work.savedFiles) && work.savedFiles.length) return work.savedFiles;
+	return (work.attachments ?? []).filter((a) => a.path).map((a) => path.join(root, a.path));
+}
+
+function primaryFileFor(root, work) {
+	if (typeof work.savedDir === 'string' && work.savedDir) return work.savedDir;
+	if (Array.isArray(work.savedFiles) && work.savedFiles.length) return work.savedFiles[0];
+	const media = (work.attachments ?? []).find((a) => a.path);
+	if (media) return path.join(root, media.path);
+	return workFile(root, work);
+}
+
+function formatSyncState(platform, row, nowMs) {
+	const cooldownUntil = row?.cooldown_until ?? null;
+	const cooldownMs = cooldownUntil ? Date.parse(cooldownUntil) : Number.NaN;
+	const inCooldown = Number.isFinite(cooldownMs) && cooldownMs > nowMs;
+	return {
+		platform,
+		label: platformLabel(platform),
+		status: row?.status ?? 'idle',
+		reason: row?.reason ?? null,
+		message: row?.message ?? '',
+		lastSyncAt: row?.last_sync_at ?? null,
+		lastSuccessAt: row?.last_success_at ?? null,
+		cooldownUntil,
+		inCooldown,
+		lastAdded: Number(row?.last_added ?? 0),
+		lastPages: Number(row?.last_pages ?? 0),
+		circuitBroken: Boolean(row?.circuit_broken),
+		updatedAt: row?.updated_at ?? null,
+	};
+}
+
+function writeSyncFailure(db, platform, {reason, message, cooldownMs}, now) {
+	const safeReason = boundedText(reason || 'rate_limited', 128) || 'rate_limited';
+	const status = AUTH_FAILURE_REASONS.has(safeReason) ? 'needs_auth' : 'cooldown';
+	const safeMessage = boundedText(message || '', 1024);
+	const duration =
+		typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) && cooldownMs > 0
+			? cooldownMs
+			: DEFAULT_SYNC_COOLDOWN_MS;
+	const cooldownUntil = new Date(now.ms + duration).toISOString();
+	db.prepare(
+		`INSERT INTO collection_sync_state (
+			platform, status, reason, message, last_sync_at, last_success_at,
+			cooldown_until, last_added, last_pages, circuit_broken, updated_at
+		) VALUES (?, ?, ?, ?, ?, NULL, ?, 0, 0, 1, ?)
+		ON CONFLICT(platform) DO UPDATE SET
+			status = excluded.status,
+			reason = excluded.reason,
+			message = excluded.message,
+			last_sync_at = excluded.last_sync_at,
+			cooldown_until = excluded.cooldown_until,
+			circuit_broken = 1,
+			updated_at = excluded.updated_at`,
+	).run(platform, status, safeReason, safeMessage, now.iso, cooldownUntil, now.iso);
+	const row = db.prepare('SELECT * FROM collection_sync_state WHERE platform = ?').get(platform);
+	return formatSyncState(platform, row, now.ms);
+}
+
+function writeSyncSuccess(db, platform, {added, pages, cooldownMs}, now) {
+	const duration =
+		typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) && cooldownMs > 0
+			? cooldownMs
+			: DEFAULT_SYNC_COOLDOWN_MS;
+	const cooldownUntil = new Date(now.ms + duration).toISOString();
+	db.prepare(
+		`INSERT INTO collection_sync_state (
+			platform, status, reason, message, last_sync_at, last_success_at,
+			cooldown_until, last_added, last_pages, circuit_broken, updated_at
+		) VALUES (?, 'ok', NULL, '', ?, ?, ?, ?, ?, 0, ?)
+		ON CONFLICT(platform) DO UPDATE SET
+			status = 'ok',
+			reason = NULL,
+			message = '',
+			last_sync_at = excluded.last_sync_at,
+			last_success_at = excluded.last_success_at,
+			cooldown_until = excluded.cooldown_until,
+			last_added = excluded.last_added,
+			last_pages = excluded.last_pages,
+			circuit_broken = 0,
+			updated_at = excluded.updated_at`,
+	).run(platform, now.iso, now.iso, cooldownUntil, added, pages, now.iso);
+	return cooldownUntil;
+}
+
+function hydrateItem(root, row, folderList, {detailed = false} = {}) {
+	let work = null;
+	if (row.work_record) {
+		try {
+			const parsed = JSON.parse(row.work_record);
+			if (parsed && !isEmptyPartialShell(parsed)) work = parsed;
+		} catch {}
+	}
+	const coverUrl = row.cover_url ?? null;
+	const coverPath = row.cover_path ?? null;
+	const kind = row.kind || 'post';
+	const archived = Boolean(work);
+	const item = {
+		key: row.key,
+		platform: row.platform,
+		itemId: row.item_id,
+		kind,
+		title: row.title ?? '',
+		author: row.author ?? '',
+		summary: row.summary ?? '',
+		coverUrl,
+		coverPath,
+		sourceUrl: row.source_url,
+		collectedAt: row.collected_at ?? null,
+		firstSeenAt: row.first_seen_at,
+		updatedAt: row.updated_at,
+		userNotes: row.user_notes ?? '',
+		userTags: parseJsonArray(row.user_tags),
+		isTextOnly: !coverUrl && !coverPath && (kind === 'text' || kind === 'post'),
+		folders: folderList,
+		archived,
+		archivedFilepath: work ? workFile(root, work) : null,
+		archivedPrimaryFile: work ? primaryFileFor(root, work) : null,
+		archivedSavedDir: typeof work?.savedDir === 'string' && work.savedDir ? work.savedDir : null,
+		archivedFiles: work ? workFiles(root, work) : [],
+	};
+	if (detailed) {
+		item.archivedBody = typeof work?.body === 'string' ? work.body : null;
+		item.archivedTitle = work ? displayTitle(work) : null;
+		item.archivedAuthor = typeof work?.author === 'string' ? work.author : null;
+		item.archivedAttachments = work
+			? (work.attachments ?? []).map((a) => ({
+					...a,
+					fullPath: a.path ? path.join(root, a.path) : null,
+				}))
+			: [];
+		item.rawMeta = parseJsonObject(row.raw_meta);
+	}
+	return item;
+}
+
+function loadItemFoldersMap(db, keys) {
+	const map = new Map();
+	if (!keys.length) return map;
+	const placeholders = keys.map(() => '?').join(',');
+	const rows = db
+		.prepare(
+			`SELECT cfi.item_key, cf.key AS folder_key, cf.name AS folder_name
+			 FROM collection_folder_items cfi
+			 JOIN collection_folders cf ON cf.key = cfi.folder_key
+			 WHERE cfi.item_key IN (${placeholders})
+			 ORDER BY cf.name ASC, cf.key ASC`,
+		)
+		.all(...keys);
+	for (const r of rows) {
+		let list = map.get(r.item_key);
+		if (!list) {
+			list = [];
+			map.set(r.item_key, list);
+		}
+		list.push({key: r.folder_key, name: r.folder_name});
+	}
+	return map;
+}
+
+function isRecentRow(row, cutoffIso) {
+	if (row.first_seen_at && row.first_seen_at >= cutoffIso) return true;
+	if (row.collected_at && row.collected_at >= cutoffIso) return true;
+	return false;
+}
+
+export async function listCollectionFolders(options = {}) {
+	const now = nowTimestamp(options);
+	const cutoffIso = new Date(now.ms - RECENT_WINDOW_MS).toISOString();
+	const ctx = await openLibrary(options);
+	try {
+		const syncRows = ctx.db.prepare('SELECT * FROM collection_sync_state').all();
+		const syncByPlatform = new Map(syncRows.map((r) => [r.platform, r]));
+
+		const folderRows = ctx.db
+			.prepare('SELECT * FROM collection_folders ORDER BY platform ASC, name ASC, folder_id ASC')
+			.all();
+		const foldersByPlatform = new Map();
+		for (const f of folderRows) {
+			let list = foldersByPlatform.get(f.platform);
+			if (!list) {
+				list = [];
+				foldersByPlatform.set(f.platform, list);
+			}
+			list.push({
+				key: f.key,
+				platform: f.platform,
+				folderId: f.folder_id,
+				name: f.name,
+				url: f.url ?? null,
+				total: f.total ?? null,
+				itemCount: Number(f.item_count ?? 0),
+				anchorId: f.anchor_id ?? null,
+				backfillCursor: f.backfill_cursor ?? null,
+				backfillComplete: Boolean(f.backfill_complete),
+				lastSyncedAt: f.last_synced_at ?? null,
+			});
+		}
+
+		const countRows = ctx.db
+			.prepare('SELECT platform, COUNT(*) AS n FROM collection_items GROUP BY platform')
+			.all();
+		const countsByPlatform = new Map(countRows.map((r) => [r.platform, Number(r.n)]));
+
+		const orderedPlatforms = COLLECTION_PLATFORMS.map((p) => p.platform);
+		const seen = new Set(orderedPlatforms);
+		for (const p of [
+			...syncByPlatform.keys(),
+			...foldersByPlatform.keys(),
+			...countsByPlatform.keys(),
+		]) {
+			if (!seen.has(p)) {
+				seen.add(p);
+				orderedPlatforms.push(p);
+			}
+		}
+
+		const platforms = orderedPlatforms.map((platform) => {
+			const state = formatSyncState(platform, syncByPlatform.get(platform), now.ms);
+			return {
+				platform: state.platform,
+				label: state.label,
+				status: state.status,
+				reason: state.reason,
+				message: state.message,
+				lastSyncAt: state.lastSyncAt,
+				lastSuccessAt: state.lastSuccessAt,
+				cooldownUntil: state.cooldownUntil,
+				inCooldown: state.inCooldown,
+				circuitBroken: state.circuitBroken,
+				totalItems: countsByPlatform.get(platform) ?? 0,
+				folders: foldersByPlatform.get(platform) ?? [],
+			};
+		});
+
+		const totalItems = Number(
+			ctx.db.prepare('SELECT COUNT(*) AS n FROM collection_items').get()?.n ?? 0,
+		);
+		const recentCount = Number(
+			ctx.db
+				.prepare(
+					'SELECT COUNT(*) AS n FROM collection_items WHERE first_seen_at >= ? OR (collected_at IS NOT NULL AND collected_at >= ?)',
+				)
+				.get(cutoffIso, cutoffIso)?.n ?? 0,
+		);
+
+		return {platforms, totalItems, recentCount};
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function queryCollectionItems(filters = {}, options = {}) {
+	const now = nowTimestamp(options);
+	const cutoffIso = new Date(now.ms - RECENT_WINDOW_MS).toISOString();
+	const ctx = await openLibrary(options);
+	try {
+		const rawQuery = typeof filters.query === 'string' ? filters.query.trim().toLowerCase() : '';
+		const platform =
+			typeof filters.platform === 'string' && filters.platform.trim() && filters.platform !== 'all'
+				? filters.platform.trim().toLowerCase()
+				: null;
+		const folderKey =
+			typeof filters.folderKey === 'string' && filters.folderKey.trim()
+				? filters.folderKey.trim()
+				: null;
+		const folder =
+			typeof filters.folder === 'string' && filters.folder.trim() ? filters.folder.trim() : null;
+		const kind =
+			typeof filters.kind === 'string' && filters.kind.trim() && filters.kind !== 'all'
+				? filters.kind.trim().toLowerCase()
+				: null;
+		const scope =
+			typeof filters.scope === 'string' && filters.scope.trim() && filters.scope !== 'all'
+				? filters.scope.trim().toLowerCase()
+				: null;
+		const archivedOnly =
+			filters.archivedOnly === true || filters.archivedOnly === 'true' || scope === 'archived';
+		const unarchivedOnly = scope === 'unarchived';
+		const tag =
+			typeof filters.tag === 'string' && filters.tag.trim()
+				? filters.tag.trim().toLowerCase()
+				: null;
+		const sort =
+			typeof filters.sort === 'string' && filters.sort.trim()
+				? filters.sort.trim().toLowerCase()
+				: 'newest';
+		const rawOffset = Number(filters.offset);
+		const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+		const rawLimit = Number(filters.limit);
+		const limit =
+			Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 50;
+
+		const where = [];
+		const params = [];
+		let joinFolder = '';
+		let selectPosition = 'NULL AS folder_position';
+
+		if (folderKey) {
+			joinFolder =
+				'JOIN collection_folder_items cfi_filter ON cfi_filter.item_key = ci.key AND cfi_filter.folder_key = ?';
+			params.push(folderKey);
+			selectPosition = 'cfi_filter.position AS folder_position';
+		} else if (folder) {
+			joinFolder = `JOIN collection_folder_items cfi_filter ON cfi_filter.item_key = ci.key
+				JOIN collection_folders cf_filter ON cf_filter.key = cfi_filter.folder_key
+					AND (cf_filter.key = ? OR cf_filter.folder_id = ? OR cf_filter.name = ?)`;
+			params.push(folder, folder, folder);
+			selectPosition = 'cfi_filter.position AS folder_position';
+		}
+
+		if (platform) {
+			where.push('ci.platform = ?');
+			params.push(platform);
+		}
+		if (kind) {
+			if (kind === 'post') {
+				where.push("ci.kind IN ('post', 'text')");
+			} else {
+				where.push('ci.kind = ?');
+				params.push(kind);
+			}
+		}
+
+		const sql = `SELECT DISTINCT ci.*, w.record AS work_record, ${selectPosition}
+			FROM collection_items ci
+			${joinFolder}
+			LEFT JOIN works w ON w.key = ci.key
+			${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+			ORDER BY COALESCE(ci.collected_at, ci.first_seen_at, ci.updated_at) DESC, ci.updated_at DESC, ci.rowid DESC`;
+
+		const rows = ctx.db.prepare(sql).all(...params);
+
+		// Deduplicate in case a folder name matched multiple folders for the same item.
+		const deduped = [];
+		const seenKeys = new Set();
+		for (const row of rows) {
+			if (seenKeys.has(row.key)) continue;
+			seenKeys.add(row.key);
+			if (scope === 'recent' && !isRecentRow(row, cutoffIso)) continue;
+			const tags = parseJsonArray(row.user_tags);
+			if (tag && !tags.some((t) => t.toLowerCase() === tag)) continue;
+			if (rawQuery) {
+				const haystack = [row.title, row.summary, row.author, row.user_notes, ...tags];
+				if (
+					!haystack.some((v) =>
+						String(v ?? '')
+							.toLowerCase()
+							.includes(rawQuery),
+					)
+				)
+					continue;
+			}
+			let hasArchivedWork = false;
+			if (row.work_record) {
+				try {
+					const parsed = JSON.parse(row.work_record);
+					hasArchivedWork = Boolean(parsed && !isEmptyPartialShell(parsed));
+				} catch {}
+			}
+			if (archivedOnly && !hasArchivedWork) continue;
+			if (unarchivedOnly && hasArchivedWork) continue;
+			deduped.push(row);
+		}
+
+		if (sort === 'oldest') {
+			deduped.reverse();
+		} else if (sort === 'updated') {
+			deduped.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+		} else if (sort === 'title') {
+			deduped.sort((a, b) =>
+				String(a.title || a.summary || a.item_id).localeCompare(
+					String(b.title || b.summary || b.item_id),
+					'zh-CN',
+					{numeric: true, sensitivity: 'base'},
+				),
+			);
+		} else if (sort === 'platform') {
+			deduped.sort(
+				(a, b) =>
+					String(a.platform).localeCompare(String(b.platform)) ||
+					String(a.title || '').localeCompare(String(b.title || ''), 'zh-CN', {
+						numeric: true,
+						sensitivity: 'base',
+					}),
+			);
+		} else if (sort === 'position' && (folderKey || folder)) {
+			deduped.sort((a, b) => Number(a.folder_position ?? 0) - Number(b.folder_position ?? 0));
+		}
+
+		const total = deduped.length;
+		const slice = deduped.slice(offset, offset + limit);
+		const foldersMap = loadItemFoldersMap(
+			ctx.db,
+			slice.map((r) => r.key),
+		);
+		const items = slice.map((r) => hydrateItem(ctx.root, r, foldersMap.get(r.key) ?? []));
+		return {total, offset, limit, items};
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function getCollectionItem(key, options = {}) {
+	if (typeof key !== 'string' || !key.trim()) return null;
+	const ctx = await openLibrary(options);
+	try {
+		const row = ctx.db
+			.prepare(
+				`SELECT ci.*, w.record AS work_record
+				 FROM collection_items ci
+				 LEFT JOIN works w ON w.key = ci.key
+				 WHERE ci.key = ?`,
+			)
+			.get(key.trim());
+		if (!row) return null;
+		const foldersMap = loadItemFoldersMap(ctx.db, [row.key]);
+		return hydrateItem(ctx.root, row, foldersMap.get(row.key) ?? [], {detailed: true});
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function updateCollectionItemNotes(key, patch = {}, options = {}) {
+	if (typeof key !== 'string' || !key.trim()) {
+		throw problem('invalid_options', 'Collection item key is required.');
+	}
+	const {userNotes, userTags} = patch ?? {};
+	if (userNotes !== undefined && typeof userNotes !== 'string') {
+		throw problem('invalid_options', 'userNotes must be a string.');
+	}
+	if (userNotes !== undefined && userNotes.length > 65536) {
+		throw problem('invalid_options', 'userNotes exceeds maximum length of 65536 characters.');
+	}
+	let cleanedTags;
+	if (userTags !== undefined) {
+		if (!Array.isArray(userTags) || userTags.some((t) => typeof t !== 'string')) {
+			throw problem('invalid_options', 'userTags must be an array of strings.');
+		}
+		const seen = new Set();
+		cleanedTags = [];
+		for (const rawTag of userTags) {
+			const trimmed = rawTag.trim().slice(0, 128);
+			if (!trimmed) continue;
+			const lower = trimmed.toLowerCase();
+			if (seen.has(lower)) continue;
+			seen.add(lower);
+			cleanedTags.push(trimmed);
+			if (cleanedTags.length >= 100) break;
+		}
+	}
+
+	const now = nowTimestamp(options);
+	const trimmedKey = key.trim();
+	const ctx = await openLibrary(options);
+	try {
+		const existing = ctx.db
+			.prepare('SELECT key FROM collection_items WHERE key = ?')
+			.get(trimmedKey);
+		if (!existing) throw problem('not_found', 'Collection item not found.');
+		transaction(ctx.db, () => {
+			if (userNotes !== undefined && cleanedTags !== undefined) {
+				ctx.db
+					.prepare(
+						'UPDATE collection_items SET user_notes = ?, user_tags = ?, updated_at = ? WHERE key = ?',
+					)
+					.run(userNotes, JSON.stringify(cleanedTags), now.iso, trimmedKey);
+			} else if (userNotes !== undefined) {
+				ctx.db
+					.prepare('UPDATE collection_items SET user_notes = ?, updated_at = ? WHERE key = ?')
+					.run(userNotes, now.iso, trimmedKey);
+			} else if (cleanedTags !== undefined) {
+				ctx.db
+					.prepare('UPDATE collection_items SET user_tags = ?, updated_at = ? WHERE key = ?')
+					.run(JSON.stringify(cleanedTags), now.iso, trimmedKey);
+			}
+		});
+		const row = ctx.db
+			.prepare(
+				`SELECT ci.*, w.record AS work_record
+				 FROM collection_items ci
+				 LEFT JOIN works w ON w.key = ci.key
+				 WHERE ci.key = ?`,
+			)
+			.get(trimmedKey);
+		const foldersMap = loadItemFoldersMap(ctx.db, [row.key]);
+		return hydrateItem(ctx.root, row, foldersMap.get(row.key) ?? [], {detailed: true});
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function recordSyncFailure(platformInput, failure = {}, options = {}) {
+	const platform = validatePlatform(platformInput);
+	const now = nowTimestamp(options);
+	const ctx = await openLibrary(options);
+	try {
+		return transaction(ctx.db, () => writeSyncFailure(ctx.db, platform, failure, now));
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function clearSyncCircuitBreaker(platformInput, options = {}) {
+	const platform = validatePlatform(platformInput);
+	const now = nowTimestamp(options);
+	const ctx = await openLibrary(options);
+	try {
+		transaction(ctx.db, () => {
+			ctx.db
+				.prepare(
+					`INSERT INTO collection_sync_state (
+						platform, status, reason, message, last_sync_at, last_success_at,
+						cooldown_until, last_added, last_pages, circuit_broken, updated_at
+					) VALUES (?, 'idle', NULL, '', NULL, NULL, NULL, 0, 0, 0, ?)
+					ON CONFLICT(platform) DO UPDATE SET
+						status = 'idle',
+						reason = NULL,
+						message = '',
+						cooldown_until = NULL,
+						circuit_broken = 0,
+						updated_at = excluded.updated_at`,
+				)
+				.run(platform, now.iso);
+		});
+		const row = ctx.db
+			.prepare('SELECT * FROM collection_sync_state WHERE platform = ?')
+			.get(platform);
+		return formatSyncState(platform, row, now.ms);
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function getSyncStatus(options = {}) {
+	const now = nowTimestamp(options);
+	const ctx = await openLibrary(options);
+	try {
+		const rows = ctx.db.prepare('SELECT * FROM collection_sync_state').all();
+		const byPlatformRow = new Map(rows.map((r) => [r.platform, r]));
+		const ordered = COLLECTION_PLATFORMS.map((p) => p.platform);
+		const seen = new Set(ordered);
+		for (const p of byPlatformRow.keys()) {
+			if (!seen.has(p)) {
+				seen.add(p);
+				ordered.push(p);
+			}
+		}
+		const platforms = ordered.map((p) => formatSyncState(p, byPlatformRow.get(p), now.ms));
+		const byPlatform = Object.fromEntries(platforms.map((s) => [s.platform, s]));
+		return {platforms, byPlatform};
+	} finally {
+		ctx.db.close();
+	}
+}
+
+function normalizeCollectionItem(platform, raw) {
+	if (!raw || typeof raw !== 'object') return null;
+	const itemIdRaw = raw.itemId ?? raw.id;
+	if (typeof itemIdRaw !== 'string' || !itemIdRaw.trim()) return null;
+	const itemId = itemIdRaw.trim();
+	const key = keyFor(platform, itemId);
+	const rawKind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : '';
+	const kind = VALID_KINDS.has(rawKind) ? rawKind : platform === 'bilibili' ? 'video' : 'post';
+	const coverUrl = sanitizeCoverUrl(raw.coverUrl ?? raw.cover ?? null);
+	const sourceUrl = sanitizeSourceUrl(raw.sourceUrl ?? raw.url ?? '', platform, itemId);
+	return {
+		key,
+		platform,
+		itemId,
+		kind,
+		title: boundedText(raw.title ?? '', 1024),
+		author: boundedText(raw.author ?? '', 512),
+		summary: boundedText(raw.summary ?? raw.desc ?? '', 4096),
+		coverUrl,
+		sourceUrl,
+		collectedAt: parseIsoDate(raw.collectedAt ?? raw.savedAt ?? null),
+		rawMeta: sanitizeRawMeta(raw.rawMeta),
+	};
+}
+
+export async function ingestCollectionPage(payload, options = {}) {
+	if (!payload || typeof payload !== 'object') {
+		throw problem('invalid_options', 'Collection page payload is required.');
+	}
+	const platform = validatePlatform(payload.platform);
+	const rawFolder = payload.folder;
+	if (
+		!rawFolder ||
+		typeof rawFolder !== 'object' ||
+		typeof rawFolder.id !== 'string' ||
+		!rawFolder.id.trim()
+	) {
+		throw problem('invalid_folder', 'Collection folder must supply a non-empty string id.');
+	}
+	if (!Array.isArray(payload.items)) {
+		throw problem('invalid_options', 'Collection page items must be an array.');
+	}
+
+	const folderId = rawFolder.id.trim().slice(0, 256);
+	const folderKey = `${platform}:${folderId}`;
+	const folderName = boundedText(rawFolder.name || folderId, 512) || folderId;
+	const folderUrl = sanitizeFolderUrl(rawFolder.url);
+	const declaredTotal = finiteNonNegInt(rawFolder.total);
+	const mode = payload.mode === 'backfill' ? 'backfill' : 'incremental';
+	const pageIndex = finiteNonNegInt(payload.pageIndex) ?? 0;
+	const defaultMaxPages =
+		mode === 'backfill' ? DEFAULT_MAX_BACKFILL_PAGES : DEFAULT_MAX_INCREMENTAL_PAGES;
+	const maxPages =
+		Number.isSafeInteger(payload.maxPages) && payload.maxPages > 0
+			? payload.maxPages
+			: defaultMaxPages;
+	const hasNextCursor =
+		payload.nextCursor !== null &&
+		payload.nextCursor !== undefined &&
+		String(payload.nextCursor).trim() !== '';
+	const nextCursor = hasNextCursor ? String(payload.nextCursor).trim() : null;
+
+	const now = nowTimestamp(options);
+	const ctx = await openLibrary(options);
+	try {
+		return transaction(ctx.db, () => {
+			const existingFolder = ctx.db
+				.prepare('SELECT * FROM collection_folders WHERE key = ?')
+				.get(folderKey);
+			const existingMemberCount = Number(
+				ctx.db
+					.prepare('SELECT COUNT(*) AS n FROM collection_folder_items WHERE folder_key = ?')
+					.get(folderKey)?.n ?? 0,
+			);
+			const previousItemCount = Math.max(
+				Number(existingFolder?.item_count ?? 0),
+				existingMemberCount,
+			);
+			const expectedTotal = declaredTotal ?? finiteNonNegInt(existingFolder?.total) ?? 0;
+
+			if (
+				pageIndex === 0 &&
+				payload.items.length === 0 &&
+				(previousItemCount > 0 || expectedTotal > 0)
+			) {
+				const failureState = writeSyncFailure(
+					ctx.db,
+					platform,
+					{
+						reason: 'empty_anomaly',
+						message: `Unexpected empty collection page for ${folderKey} (expected ${Math.max(previousItemCount, expectedTotal)} items).`,
+						cooldownMs: options.cooldownMs,
+					},
+					now,
+				);
+				return {
+					ok: false,
+					anomaly: 'empty_anomaly',
+					circuitBroken: true,
+					platform,
+					folderKey,
+					mode,
+					pageIndex,
+					maxPages,
+					added: 0,
+					updated: 0,
+					skipped: 0,
+					hitAnchor: false,
+					reachedPageCap: false,
+					shouldContinue: false,
+					nextCursor: null,
+					cooldownUntil: failureState.cooldownUntil,
+					message: failureState.message,
+				};
+			}
+
+			const normalizedItems = [];
+			let skipped = 0;
+			for (const raw of payload.items) {
+				try {
+					const norm = normalizeCollectionItem(platform, raw);
+					if (!norm) {
+						skipped++;
+						continue;
+					}
+					normalizedItems.push(norm);
+				} catch {
+					skipped++;
+				}
+			}
+
+			const existingMemberStmt = ctx.db.prepare(
+				'SELECT 1 FROM collection_folder_items WHERE folder_key = ? AND item_key = ?',
+			);
+			const existingAnchor = existingFolder?.anchor_id ?? null;
+			let hitAnchor = false;
+			if (mode === 'incremental') {
+				for (const item of normalizedItems) {
+					if (
+						(existingAnchor && (item.itemId === existingAnchor || item.key === existingAnchor)) ||
+						existingMemberStmt.get(folderKey, item.key)
+					) {
+						hitAnchor = true;
+						break;
+					}
+				}
+			}
+
+			const upsertItemStmt = ctx.db.prepare(
+				`INSERT INTO collection_items (
+					key, platform, item_id, kind, title, author, summary,
+					cover_url, cover_path, source_url, collected_at,
+					first_seen_at, updated_at, user_notes, user_tags, raw_meta
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '', '[]', ?)
+				ON CONFLICT(key) DO UPDATE SET
+					kind = excluded.kind,
+					title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE collection_items.title END,
+					author = CASE WHEN excluded.author <> '' THEN excluded.author ELSE collection_items.author END,
+					summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE collection_items.summary END,
+					cover_url = COALESCE(excluded.cover_url, collection_items.cover_url),
+					source_url = excluded.source_url,
+					collected_at = COALESCE(excluded.collected_at, collection_items.collected_at),
+					updated_at = excluded.updated_at,
+					raw_meta = CASE WHEN excluded.raw_meta <> '{}' THEN excluded.raw_meta ELSE collection_items.raw_meta END`,
+			);
+			const upsertMemberStmt = ctx.db.prepare(
+				`INSERT INTO collection_folder_items (folder_key, item_key, position, collected_at)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(folder_key, item_key) DO UPDATE SET
+					position = excluded.position,
+					collected_at = COALESCE(excluded.collected_at, collection_folder_items.collected_at)`,
+			);
+
+			const maxPosRow = ctx.db
+				.prepare('SELECT MAX(position) AS maxPos FROM collection_folder_items WHERE folder_key = ?')
+				.get(folderKey);
+			const basePosition =
+				mode === 'backfill' ? Number(maxPosRow?.maxPos ?? -1) + 1 : pageIndex * 100;
+
+			let added = 0;
+			let updated = 0;
+			for (const [idx, item] of normalizedItems.entries()) {
+				const alreadyInFolder = Boolean(existingMemberStmt.get(folderKey, item.key));
+				upsertItemStmt.run(
+					item.key,
+					item.platform,
+					item.itemId,
+					item.kind,
+					item.title,
+					item.author,
+					item.summary,
+					item.coverUrl,
+					item.sourceUrl,
+					item.collectedAt,
+					now.iso,
+					now.iso,
+					JSON.stringify(item.rawMeta),
+				);
+				upsertMemberStmt.run(folderKey, item.key, basePosition + idx, item.collectedAt);
+				if (alreadyInFolder) updated++;
+				else added++;
+			}
+
+			let anchorId = existingAnchor;
+			if (pageIndex === 0 && normalizedItems.length > 0) {
+				if (mode === 'incremental' || !anchorId) {
+					anchorId = normalizedItems[0].itemId;
+				}
+			}
+
+			const reachedPageCap = pageIndex + 1 >= maxPages;
+			const shouldContinue =
+				!(mode === 'incremental' && hitAnchor) &&
+				!reachedPageCap &&
+				Boolean(nextCursor) &&
+				normalizedItems.length > 0;
+
+			let backfillCursor = existingFolder?.backfill_cursor ?? null;
+			let backfillComplete = existingFolder?.backfill_complete ? 1 : 0;
+
+			if (!nextCursor) {
+				if (mode === 'backfill' || !hitAnchor) {
+					backfillCursor = null;
+					backfillComplete = 1;
+				}
+			} else if (mode === 'backfill') {
+				backfillCursor = nextCursor;
+				backfillComplete = 0;
+			} else if (!hitAnchor) {
+				backfillCursor = nextCursor;
+				backfillComplete = 0;
+			}
+
+			const itemCount = Number(
+				ctx.db
+					.prepare('SELECT COUNT(*) AS n FROM collection_folder_items WHERE folder_key = ?')
+					.get(folderKey)?.n ?? 0,
+			);
+			const effectiveTotal = declaredTotal ?? existingFolder?.total ?? null;
+
+			ctx.db
+				.prepare(
+					`INSERT INTO collection_folders (
+						key, platform, folder_id, name, url, total, item_count,
+						anchor_id, backfill_cursor, backfill_complete, last_synced_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(key) DO UPDATE SET
+						name = excluded.name,
+						url = COALESCE(excluded.url, collection_folders.url),
+						total = COALESCE(excluded.total, collection_folders.total),
+						item_count = excluded.item_count,
+						anchor_id = COALESCE(excluded.anchor_id, collection_folders.anchor_id),
+						backfill_cursor = excluded.backfill_cursor,
+						backfill_complete = excluded.backfill_complete,
+						last_synced_at = excluded.last_synced_at,
+						updated_at = excluded.updated_at`,
+				)
+				.run(
+					folderKey,
+					platform,
+					folderId,
+					folderName,
+					folderUrl,
+					effectiveTotal,
+					itemCount,
+					anchorId,
+					backfillCursor,
+					backfillComplete,
+					now.iso,
+					now.iso,
+				);
+
+			const cooldownUntil = writeSyncSuccess(
+				ctx.db,
+				platform,
+				{added, pages: pageIndex + 1, cooldownMs: options.cooldownMs},
+				now,
+			);
+
+			return {
+				ok: true,
+				anomaly: null,
+				circuitBroken: false,
+				platform,
+				folderKey,
+				mode,
+				pageIndex,
+				maxPages,
+				added,
+				updated,
+				skipped,
+				itemCount,
+				hitAnchor,
+				reachedPageCap,
+				shouldContinue,
+				nextCursor,
+				backfillCursor,
+				backfillComplete: Boolean(backfillComplete),
+				anchorId,
+				cooldownUntil,
+			};
+		});
+	} finally {
+		ctx.db.close();
+	}
+}
+
+function classifyBilibiliError(error) {
+	const code = typeof error?.code === 'string' ? error.code : '';
+	const httpStatus = Number(error?.httpStatus ?? error?.status ?? 0);
+	const apiCode = Number(error?.apiCode ?? NaN);
+	const msg = String(error?.message ?? '');
+
+	if (
+		httpStatus === 429 ||
+		code === 'rate_limited' ||
+		/\b429\b|rate.?limit|too many requests|频繁/i.test(msg)
+	) {
+		return 'rate_limited';
+	}
+	if (
+		apiCode === -101 ||
+		httpStatus === 401 ||
+		code === 'login_expired' ||
+		code === 'auth_required' ||
+		/-101|sign in|login|未登录|过期/i.test(msg)
+	) {
+		return 'login_expired';
+	}
+	if (
+		apiCode === -352 ||
+		code === 'verification_required' ||
+		/-352|captcha|verify|风控/i.test(msg)
+	) {
+		return 'verification_required';
+	}
+	if (
+		httpStatus === 403 ||
+		apiCode === -403 ||
+		code === 'forbidden' ||
+		code === 'access_restricted' ||
+		/\b403\b|-403|forbidden|access_restricted/i.test(msg)
+	) {
+		return 'forbidden';
+	}
+	if (code === 'empty_anomaly') return 'empty_anomaly';
+	return code && !code.startsWith('ERR_') ? code : 'rate_limited';
+}
+
+export async function syncBilibiliCollections(options = {}) {
+	const now = nowTimestamp(options);
+	const force = options.force === true;
+	const mode = options.mode === 'backfill' ? 'backfill' : 'incremental';
+	const targetFolderId =
+		typeof options.folderId === 'string' && options.folderId.trim()
+			? options.folderId.trim()
+			: null;
+	const maxPages =
+		Number.isSafeInteger(options.maxPages) && options.maxPages > 0
+			? options.maxPages
+			: mode === 'backfill'
+				? DEFAULT_MAX_BACKFILL_PAGES
+				: DEFAULT_MAX_INCREMENTAL_PAGES;
+	const discoverFolders = options.discoverFolders ?? discoverBilibiliFolders;
+	const readPage = options.readPage ?? readBilibiliPage;
+	const delayFn =
+		options.delayFn ?? ((ms, signal) => delay(ms, undefined, signal ? {signal} : undefined));
+	const randomFn = typeof options.randomFn === 'function' ? options.randomFn : Math.random;
+
+	const statusSnapshot = await getSyncStatus(options);
+	const currentState = statusSnapshot.byPlatform.bilibili;
+	if (!force && (currentState.circuitBroken || currentState.inCooldown)) {
+		return {
+			ok: false,
+			skipped: true,
+			platform: 'bilibili',
+			mode,
+			reason: currentState.circuitBroken ? currentState.reason || 'circuit_broken' : 'cooldown',
+			status: currentState.status,
+			circuitBroken: currentState.circuitBroken,
+			inCooldown: currentState.inCooldown,
+			cooldownUntil: currentState.cooldownUntil,
+			pagesRead: 0,
+			added: 0,
+			updated: 0,
+			folders: [],
+		};
+	}
+
+	const apiOptions = {
+		...(options.cookiesFile ? {cookiesFile: options.cookiesFile} : {}),
+		...(options.fetchImpl ? {fetchImpl: options.fetchImpl} : {}),
+		...(options.signal ? {signal: options.signal} : {}),
+	};
+
+	const loadFolderRows = async () => {
+		const ctx = await openLibrary(options);
+		try {
+			const rows = ctx.db
+				.prepare('SELECT * FROM collection_folders WHERE platform = ?')
+				.all('bilibili');
+			return new Map(rows.map((r) => [r.folder_id, r]));
+		} finally {
+			ctx.db.close();
+		}
+	};
+
+	const existingFolders = await loadFolderRows();
+	let targetFolders = [];
+
+	if (mode === 'backfill' && targetFolderId) {
+		const row = existingFolders.get(targetFolderId);
+		if (!row || row.backfill_complete || !row.backfill_cursor) {
+			return {
+				ok: true,
+				skipped: false,
+				platform: 'bilibili',
+				mode,
+				circuitBroken: false,
+				pagesRead: 0,
+				added: 0,
+				updated: 0,
+				folders: [],
+			};
+		}
+		targetFolders = [{id: targetFolderId, name: row.name, total: row.total}];
+	} else {
+		let discovered;
+		try {
+			discovered = await discoverFolders(apiOptions);
+		} catch (error) {
+			if (options.signal?.aborted) throw error;
+			const reason = classifyBilibiliError(error);
+			const failure = await recordSyncFailure(
+				'bilibili',
+				{
+					reason,
+					message: error?.message || 'Bilibili folder discovery failed.',
+					cooldownMs: options.cooldownMs,
+				},
+				options,
+			);
+			return {
+				ok: false,
+				skipped: false,
+				platform: 'bilibili',
+				mode,
+				circuitBroken: true,
+				reason: failure.reason,
+				status: failure.status,
+				message: failure.message,
+				cooldownUntil: failure.cooldownUntil,
+				pagesRead: 0,
+				added: 0,
+				updated: 0,
+				folders: [],
+			};
+		}
+		targetFolders = Array.isArray(discovered?.folders) ? discovered.folders : [];
+		if (targetFolderId) {
+			targetFolders = targetFolders.filter((f) => String(f.id) === targetFolderId);
+		}
+	}
+
+	let totalPagesRead = 0;
+	let totalAdded = 0;
+	let totalUpdated = 0;
+	let requestsMade = 0;
+	const folderResults = [];
+
+	for (const folder of targetFolders) {
+		const fid = String(folder.id);
+		const existingRow = existingFolders.get(fid);
+		let startPage = 1;
+		if (mode === 'backfill') {
+			if (!existingRow || existingRow.backfill_complete || !existingRow.backfill_cursor) continue;
+			const parsed = Number(existingRow.backfill_cursor);
+			if (!Number.isSafeInteger(parsed) || parsed < 1) continue;
+			startPage = parsed;
+		}
+
+		let folderPages = 0;
+		let folderAdded = 0;
+		let folderUpdated = 0;
+		let hitAnchor = false;
+		let backfillCursor = existingRow?.backfill_cursor ?? null;
+		let backfillComplete = Boolean(existingRow?.backfill_complete);
+
+		for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+			options.signal?.throwIfAborted();
+			if (requestsMade > 0) {
+				const jitter =
+					HUMAN_DELAY_MIN_MS +
+					Math.floor(
+						Math.max(0, Math.min(0.999999, Number(randomFn()) || 0)) *
+							(HUMAN_DELAY_MAX_MS - HUMAN_DELAY_MIN_MS + 1),
+					);
+				await delayFn(jitter, options.signal);
+			}
+			requestsMade++;
+			const pageNo = startPage + pageIndex;
+			let page;
+			try {
+				page = await readPage(fid, pageNo, apiOptions);
+			} catch (error) {
+				if (options.signal?.aborted) throw error;
+				const reason = classifyBilibiliError(error);
+				const failure = await recordSyncFailure(
+					'bilibili',
+					{
+						reason,
+						message:
+							error?.message || `Bilibili page read failed for folder ${fid} page ${pageNo}.`,
+						cooldownMs: options.cooldownMs,
+					},
+					options,
+				);
+				return {
+					ok: false,
+					skipped: false,
+					platform: 'bilibili',
+					mode,
+					circuitBroken: true,
+					reason: failure.reason,
+					status: failure.status,
+					message: failure.message,
+					cooldownUntil: failure.cooldownUntil,
+					pagesRead: totalPagesRead,
+					added: totalAdded,
+					updated: totalUpdated,
+					folders: folderResults,
+				};
+			}
+
+			const ingested = await ingestCollectionPage(
+				{
+					platform: 'bilibili',
+					folder: {
+						id: fid,
+						name: page.name || folder.name || fid,
+						url: `https://www.bilibili.com/list/ml${fid}`,
+						total: page.total ?? folder.total ?? null,
+					},
+					items: (page.items ?? []).map((item) => ({
+						id: item.id,
+						kind: item.kind || 'video',
+						title: item.title || '',
+						author: item.author || '',
+						summary: item.summary || '',
+						coverUrl: item.coverUrl || item.cover || null,
+						sourceUrl: item.sourceUrl || `https://www.bilibili.com/video/${item.id}/`,
+						collectedAt: item.savedAt ?? item.collectedAt ?? null,
+						rawMeta: item.coverage ? {coverage: item.coverage} : {},
+					})),
+					cursor: String(pageNo),
+					nextCursor: page.next !== null && page.next !== undefined ? String(page.next) : null,
+					mode,
+					pageIndex,
+					maxPages,
+				},
+				options,
+			);
+
+			folderPages++;
+			totalPagesRead++;
+
+			if (ingested.anomaly === 'empty_anomaly') {
+				return {
+					ok: false,
+					skipped: false,
+					platform: 'bilibili',
+					mode,
+					circuitBroken: true,
+					anomaly: 'empty_anomaly',
+					reason: 'empty_anomaly',
+					status: 'cooldown',
+					message: ingested.message,
+					cooldownUntil: ingested.cooldownUntil,
+					pagesRead: totalPagesRead,
+					added: totalAdded,
+					updated: totalUpdated,
+					folders: folderResults,
+				};
+			}
+
+			folderAdded += ingested.added;
+			folderUpdated += ingested.updated;
+			totalAdded += ingested.added;
+			totalUpdated += ingested.updated;
+			hitAnchor = ingested.hitAnchor;
+			backfillCursor = ingested.backfillCursor;
+			backfillComplete = ingested.backfillComplete;
+
+			if (!ingested.shouldContinue) break;
+		}
+
+		folderResults.push({
+			folderId: fid,
+			folderKey: `bilibili:${fid}`,
+			name: folder.name || fid,
+			pagesRead: folderPages,
+			added: folderAdded,
+			updated: folderUpdated,
+			hitAnchor,
+			backfillCursor,
+			backfillComplete,
+		});
+	}
+
+	const ctx = await openLibrary(options);
+	let cooldownUntil;
+	try {
+		cooldownUntil = transaction(ctx.db, () =>
+			writeSyncSuccess(
+				ctx.db,
+				'bilibili',
+				{added: totalAdded, pages: totalPagesRead, cooldownMs: options.cooldownMs},
+				now,
+			),
+		);
+	} finally {
+		ctx.db.close();
+	}
+
+	return {
+		ok: true,
+		skipped: false,
+		platform: 'bilibili',
+		mode,
+		circuitBroken: false,
+		pagesRead: totalPagesRead,
+		added: totalAdded,
+		updated: totalUpdated,
+		cooldownUntil,
+		folders: folderResults,
+	};
+}
+
+function upgradeXhsCoverUrl(raw) {
+	if (typeof raw !== 'string') return null;
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	const upgraded = trimmed
+		.replace(/^\/\//, 'https://')
+		.replace(/^http:\/\/([a-z0-9.-]+\.(?:xhscdn\.com|xiaohongshu\.com)\/)/i, 'https://$1');
+	return sanitizeCoverUrl(upgraded);
+}
+
+function parseXiaohongshuIntercepted(url, data) {
+	const code = typeof data.code === 'number' ? data.code : null;
+	const msg = String(data.msg ?? data.message ?? '');
+	if (
+		code === -100 ||
+		code === -101 ||
+		code === 401 ||
+		/登录|login|session|过期|expired|unauth/i.test(msg)
+	) {
+		return {ok: false, risk: 'login_expired', code, message: msg || 'Xiaohongshu login expired.'};
+	}
+	if (
+		[300011, 300012, 300013, 300015, 461, 471].includes(code) ||
+		/验证|captcha|verify|slider|滑块|风控|risk|异常/i.test(msg)
+	) {
+		return {
+			ok: false,
+			risk: 'verification_required',
+			code,
+			message: msg || 'Xiaohongshu verification required.',
+		};
+	}
+	if (code === 429 || code === 300014 || /频繁|rate.?limit|too many/i.test(msg)) {
+		return {ok: false, risk: 'rate_limited', code, message: msg || 'Xiaohongshu rate limited.'};
+	}
+	if (
+		code === 403 ||
+		code === -104 ||
+		/forbidden|无权限|禁止访问/i.test(msg) ||
+		data.success === false ||
+		(code !== null && code !== 0)
+	) {
+		return {ok: false, risk: 'forbidden', code, message: msg || 'Xiaohongshu access forbidden.'};
+	}
+
+	const payload = data.data && typeof data.data === 'object' ? data.data : data;
+	let boardId = payload.board?.id ?? payload.board_info?.id ?? payload.board_id ?? null;
+	let parsedUrl = null;
+	try {
+		parsedUrl = new URL(url);
+		if (!boardId) {
+			boardId =
+				parsedUrl.searchParams.get('board_id') ||
+				/\/board\/([A-Za-z0-9_-]+)/.exec(parsedUrl.pathname)?.[1] ||
+				null;
+		}
+	} catch {}
+
+	const boardName = payload.board?.name ?? payload.board_info?.name ?? payload.board_name ?? null;
+	const folder = boardId
+		? {
+				id: String(boardId),
+				name: boundedText(boardName || '专辑', 256) || '专辑',
+				url: `https://www.xiaohongshu.com/board/${encodeURIComponent(String(boardId))}`,
+				total: finiteNonNegInt(
+					payload.board?.note_count ?? payload.board_info?.note_count ?? payload.total,
+				),
+			}
+		: {
+				id: 'collected',
+				name: '全部收藏',
+				url: 'https://www.xiaohongshu.com/user/profile/me',
+				total: finiteNonNegInt(payload.total ?? payload.count),
+			};
+
+	const rawNotes = Array.isArray(payload.notes)
+		? payload.notes
+		: Array.isArray(payload.note_list)
+			? payload.note_list
+			: Array.isArray(payload.items)
+				? payload.items
+				: [];
+
+	const items = [];
+	for (const note of rawNotes) {
+		if (!note || typeof note !== 'object') continue;
+		const noteId = String(note.note_id ?? note.id ?? '').trim();
+		if (!noteId) continue;
+		const noteType = String(note.type ?? note.note_type ?? '').toLowerCase();
+		const kind = noteType === 'video' ? 'video' : 'post';
+		const rawCover =
+			note.cover?.url_default ??
+			note.cover?.url_pre ??
+			note.cover?.url ??
+			note.image_list?.[0]?.url_default ??
+			note.image_list?.[0]?.url ??
+			null;
+		const title = boundedText(note.display_title ?? note.title ?? '', 1024);
+		const desc = boundedText(note.desc ?? note.content ?? '', 4096);
+		items.push({
+			id: noteId,
+			kind,
+			title: title || desc.slice(0, 120),
+			author: boundedText(
+				note.user?.nickname ?? note.user?.nick_name ?? note.author?.nickname ?? '',
+				512,
+			),
+			summary: desc,
+			coverUrl: upgradeXhsCoverUrl(rawCover),
+			sourceUrl: `https://www.xiaohongshu.com/explore/${encodeURIComponent(noteId)}`,
+			collectedAt: parseIsoDate(note.collect_time ?? note.time ?? note.last_update_time ?? null),
+			rawMeta: {
+				noteType: noteType || 'normal',
+				likedCount: note.interact_info?.liked_count ?? null,
+			},
+		});
+	}
+
+	const hasMore = Boolean(payload.has_more ?? payload.hasMore);
+	const rawCursor = payload.cursor ?? payload.next_cursor ?? null;
+	const nextCursor =
+		hasMore && rawCursor !== null && rawCursor !== undefined && String(rawCursor).trim() !== ''
+			? String(rawCursor).trim()
+			: null;
+
+	return {
+		ok: true,
+		platform: 'xiaohongshu',
+		folder,
+		items,
+		nextCursor,
+		hasMore,
+	};
+}
+
+function unwrapTweetResult(raw) {
+	if (!raw || typeof raw !== 'object') return null;
+	if (raw.__typename === 'TweetWithVisibilityResults' && raw.tweet) return raw.tweet;
+	if (raw.__typename === 'TweetTombstone' || raw.__typename === 'TweetUnavailable') return null;
+	return raw;
+}
+
+function parseXIntercepted(url, data) {
+	if (Array.isArray(data.errors) && data.errors.length > 0) {
+		for (const err of data.errors) {
+			const code = Number(err?.code ?? 0);
+			const msg = String(err?.message ?? '');
+			if (code === 88 || code === 429 || /rate.?limit|too many requests/i.test(msg)) {
+				return {ok: false, risk: 'rate_limited', code, message: msg || 'X rate limited.'};
+			}
+			if (code === 326 || /locked|challenge|verify|captcha|arkose/i.test(msg)) {
+				return {
+					ok: false,
+					risk: 'verification_required',
+					code,
+					message: msg || 'X verification required.',
+				};
+			}
+			if (
+				code === 32 ||
+				code === 64 ||
+				code === 239 ||
+				code === 401 ||
+				/authenticate|login|expired/i.test(msg)
+			) {
+				return {ok: false, risk: 'login_expired', code, message: msg || 'X login expired.'};
+			}
+			if (code === 403 || code === 220 || code === 37 || /forbidden|not authorized/i.test(msg)) {
+				return {ok: false, risk: 'forbidden', code, message: msg || 'X access forbidden.'};
+			}
+		}
+	}
+
+	const rootData = data.data ?? {};
+	const timelineObj =
+		rootData.bookmark_timeline_v2?.timeline ??
+		rootData.bookmark_timeline?.timeline ??
+		rootData.bookmark_collection_timeline?.timeline ??
+		rootData.bookmark_folder_timeline?.timeline ??
+		null;
+
+	if (!timelineObj) {
+		if (Array.isArray(data.errors) && data.errors.length > 0) {
+			return {
+				ok: false,
+				risk: 'forbidden',
+				message: String(data.errors[0]?.message || 'X GraphQL error.'),
+			};
+		}
+		return {ok: false, risk: 'invalid_response', message: 'No X bookmarks timeline found.'};
+	}
+
+	let folderId = null;
+	const folderName =
+		rootData.bookmark_collection_timeline?.name ?? rootData.bookmark_folder_timeline?.name ?? null;
+	try {
+		const parsedUrl = new URL(url);
+		const varsRaw = parsedUrl.searchParams.get('variables');
+		if (varsRaw) {
+			const vars = JSON.parse(varsRaw);
+			if (vars?.bookmark_collection_id) folderId = String(vars.bookmark_collection_id);
+			else if (vars?.folder_id) folderId = String(vars.folder_id);
+		}
+	} catch {}
+
+	const folder = folderId
+		? {
+				id: folderId,
+				name: boundedText(folderName || `Folder ${folderId}`, 256),
+				url: `https://x.com/i/bookmarks/${encodeURIComponent(folderId)}`,
+				total: null,
+			}
+		: {
+				id: 'bookmarks',
+				name: 'Bookmarks',
+				url: 'https://x.com/i/bookmarks',
+				total: null,
+			};
+
+	const instructions = Array.isArray(timelineObj.instructions) ? timelineObj.instructions : [];
+	const entries = [];
+	for (const inst of instructions) {
+		if (Array.isArray(inst?.entries)) entries.push(...inst.entries);
+		if (inst?.entry) entries.push(inst.entry);
+		if (Array.isArray(inst?.moduleItems)) entries.push(...inst.moduleItems);
+	}
+
+	const items = [];
+	let bottomCursor = null;
+
+	for (const entry of entries) {
+		const content = entry?.content ?? entry?.item ?? {};
+		if (
+			content.entryType === 'TimelineTimelineCursor' ||
+			content.cursorType === 'Bottom' ||
+			(typeof entry?.entryId === 'string' && entry.entryId.startsWith('cursor-bottom-'))
+		) {
+			if (content.cursorType === 'Bottom' || entry?.entryId?.startsWith('cursor-bottom-')) {
+				if (typeof content.value === 'string' && content.value.trim()) {
+					bottomCursor = content.value.trim();
+				}
+			}
+			continue;
+		}
+
+		const tweet = unwrapTweetResult(content?.itemContent?.tweet_results?.result);
+		if (!tweet) continue;
+		const legacy = tweet.legacy ?? {};
+		const tweetId = String(tweet.rest_id ?? legacy.id_str ?? '').trim();
+		if (!tweetId) continue;
+
+		const userRes = tweet.core?.user_results?.result ?? {};
+		const userLegacy = userRes.legacy ?? {};
+		const userCore = userRes.core ?? {};
+		const screenName = String(userLegacy.screen_name ?? userCore.screen_name ?? '').trim();
+		const displayName = String(userLegacy.name ?? userCore.name ?? '').trim();
+		const author =
+			displayName && screenName
+				? `${displayName} (@${screenName})`
+				: displayName || (screenName ? `@${screenName}` : '');
+
+		const article = tweet.article?.article_results?.result ?? null;
+		const articleTitle = boundedText(article?.title ?? '', 1024);
+		const noteText = tweet.note_tweet?.note_tweet_results?.result?.text ?? '';
+		const fullText = String(noteText || legacy.full_text || legacy.text || '').trim();
+		const mediaList = legacy.extended_entities?.media ?? legacy.entities?.media ?? [];
+		const hasVideo = mediaList.some((m) => m?.type === 'video' || m?.type === 'animated_gif');
+		const hasArticle = Boolean(articleTitle);
+
+		const rawCover =
+			article?.cover_media?.media_info?.original_img_url ?? mediaList[0]?.media_url_https ?? null;
+		const coverUrl = sanitizeCoverUrl(rawCover);
+
+		let kind = 'text';
+		if (hasArticle) kind = 'article';
+		else if (hasVideo) kind = 'video';
+		else if (mediaList.length > 0 || coverUrl) kind = 'post';
+
+		const firstLine = fullText.split(/\r?\n/)[0] ?? '';
+		const title = articleTitle || boundedText(firstLine, 140) || boundedText(fullText, 140);
+		const summary = boundedText(hasArticle ? article?.preview_text || fullText : fullText, 4096);
+		const sourceUrl = screenName
+			? `https://x.com/${encodeURIComponent(screenName)}/status/${encodeURIComponent(tweetId)}`
+			: `https://x.com/i/status/${encodeURIComponent(tweetId)}`;
+
+		items.push({
+			id: tweetId,
+			kind,
+			title,
+			author,
+			summary,
+			coverUrl,
+			sourceUrl,
+			collectedAt: parseIsoDate(legacy.created_at ?? null),
+			rawMeta: {
+				screenName: screenName || null,
+				hasVideo,
+				imageCount: mediaList.length,
+				isArticle: hasArticle,
+				favoriteCount: finiteNonNegInt(legacy.favorite_count),
+				bookmarkCount: finiteNonNegInt(legacy.bookmark_count),
+			},
+		});
+	}
+
+	const hasMore = Boolean(bottomCursor && items.length > 0);
+	return {
+		ok: true,
+		platform: 'x',
+		folder,
+		items,
+		nextCursor: hasMore ? bottomCursor : null,
+		hasMore,
+	};
+}
+
+export function parseInterceptedCollectionResponse(platformInput, url, bodyText, extra = {}) {
+	const platform = validatePlatform(platformInput);
+	const httpStatus = Number(extra?.status ?? extra?.httpStatus ?? 0);
+	if (httpStatus === 401) {
+		return {ok: false, risk: 'login_expired', message: 'HTTP 401 Unauthorized.'};
+	}
+	if (httpStatus === 403) {
+		return {ok: false, risk: 'forbidden', message: 'HTTP 403 Forbidden.'};
+	}
+	if (httpStatus === 429) {
+		return {ok: false, risk: 'rate_limited', message: 'HTTP 429 Too Many Requests.'};
+	}
+
+	let data;
+	if (bodyText && typeof bodyText === 'object') {
+		data = bodyText;
+	} else if (typeof bodyText === 'string') {
+		const trimmed = bodyText.trim();
+		if (!trimmed) {
+			return {ok: false, risk: 'invalid_response', message: 'Empty intercepted response body.'};
+		}
+		try {
+			data = JSON.parse(trimmed);
+		} catch {
+			if (/captcha|verify|slider|人机验证|安全验证|arkose/i.test(trimmed)) {
+				return {
+					ok: false,
+					risk: 'verification_required',
+					message: 'Intercepted non-JSON verification challenge.',
+				};
+			}
+			if (/rate.?limit|too many requests|429/i.test(trimmed)) {
+				return {ok: false, risk: 'rate_limited', message: 'Intercepted rate-limit response.'};
+			}
+			if (/403|forbidden|access denied/i.test(trimmed)) {
+				return {ok: false, risk: 'forbidden', message: 'Intercepted forbidden response.'};
+			}
+			if (/login|sign in|登录/i.test(trimmed)) {
+				return {ok: false, risk: 'login_expired', message: 'Intercepted login page.'};
+			}
+			return {ok: false, risk: 'invalid_response', message: 'Response body is not valid JSON.'};
+		}
+	} else {
+		return {ok: false, risk: 'invalid_response', message: 'Missing response body.'};
+	}
+
+	if (!data || typeof data !== 'object') {
+		return {ok: false, risk: 'invalid_response', message: 'Response JSON must be an object.'};
+	}
+	if (Number(data.status) === 429 || Number(data.statusCode) === 429) {
+		return {ok: false, risk: 'rate_limited', message: 'Rate limited.'};
+	}
+	if (Number(data.status) === 403 || Number(data.statusCode) === 403) {
+		return {ok: false, risk: 'forbidden', message: 'Forbidden.'};
+	}
+	if (Number(data.status) === 401 || Number(data.statusCode) === 401) {
+		return {ok: false, risk: 'login_expired', message: 'Login expired.'};
+	}
+
+	if (platform === 'xiaohongshu') return parseXiaohongshuIntercepted(url || '', data);
+	if (platform === 'x') return parseXIntercepted(url || '', data);
+	return {ok: false, risk: 'unsupported_platform', message: `Unsupported platform: ${platform}`};
+}

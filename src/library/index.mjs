@@ -21,6 +21,25 @@ import {bilibiliFolderId, readBilibiliPage} from './bilibili.mjs';
 import {libraryRoot, openLibrary, problem, transaction, withWorker} from './storage.mjs';
 export {libraryRoot};
 export {discoverBilibiliFolders, bilibiliFolderId, readBilibiliPage} from './bilibili.mjs';
+export {
+	COLLECTION_PLATFORMS,
+	DEFAULT_MAX_BACKFILL_PAGES,
+	DEFAULT_MAX_INCREMENTAL_PAGES,
+	DEFAULT_SYNC_COOLDOWN_MS,
+	HUMAN_DELAY_MAX_MS,
+	HUMAN_DELAY_MIN_MS,
+	clearSyncCircuitBreaker,
+	getCollectionItem,
+	getSyncStatus,
+	ingestCollectionPage,
+	listCollectionFolders,
+	parseInterceptedCollectionResponse,
+	queryCollectionItems,
+	recordSyncFailure,
+	sanitizeCoverUrl,
+	syncBilibiliCollections,
+	updateCollectionItemNotes,
+} from './collections.mjs';
 
 const unique = (xs) => [...new Set(xs)];
 function memberships(a = [], b = []) {

@@ -195,6 +195,10 @@ export class NativeController extends EventEmitter {
 		this.emit('libraryState', libraryState);
 		this.emit('state', {...this.snapshot(), libraryState});
 	}
+	broadcastCollections(collectionsState) {
+		this.emit('collectionsState', collectionsState);
+		this.emit('state', {...this.snapshot(), collectionsState});
+	}
 	async changed() {
 		await this.persist();
 		this.broadcast();
@@ -275,7 +279,10 @@ export class NativeController extends EventEmitter {
 	async request(method, params = {}) {
 		if (!params || typeof params !== 'object' || Array.isArray(params))
 			throw bridgeError('invalid_request');
-		if (typeof method === 'string' && method.startsWith('library')) {
+		if (
+			typeof method === 'string' &&
+			(method.startsWith('library') || method.startsWith('collections'))
+		) {
 			const {LibraryBridge} = await import('./library-bridge.mjs');
 			this.library ??= new LibraryBridge(this.directory, {
 				engineOptions: this.engineOptions,
@@ -286,6 +293,7 @@ export class NativeController extends EventEmitter {
 						defaultDirectory: this.defaultDirectory,
 					}),
 				onState: (libraryState) => this.broadcastLibrary(libraryState),
+				onCollectionsState: (collectionsState) => this.broadcastCollections(collectionsState),
 			});
 			return this.library.request(method, params);
 		}
@@ -299,7 +307,7 @@ export class NativeController extends EventEmitter {
 					scriptPath: this.scriptPath,
 					activeTasks: this.activeTasksCount(),
 					// Probing yt-dlp and FFmpeg takes seconds; clients ask separately.
-					capabilities: {archive: true, dependencies: true, libraryState: true},
+					capabilities: {archive: true, collections: true, dependencies: true, libraryState: true},
 					state: this.snapshot(),
 				};
 			case 'shutdown': {
