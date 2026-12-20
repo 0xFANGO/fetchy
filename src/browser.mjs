@@ -6,7 +6,8 @@ import {createWriteStream} from 'node:fs';
 import path from 'node:path';
 import {Readable, Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
-import {EngineError, fileWriteError, runProcess} from './process.mjs';
+import {EngineError, fileWriteError} from './process.mjs';
+import {probeMedia} from './mp4.mjs';
 import {publicThumbnailUrl} from './thumbnails.mjs';
 
 function emit(options, stage, extra = {}) {
@@ -94,18 +95,20 @@ export function publicBrowserMetadata(media) {
 	};
 }
 
-export function selectBrowserFormat(formats, {maxHeight} = {}) {
+export function rankBrowserFormats(formats, {maxHeight} = {}) {
 	const selected = formats.filter(
 		(f) =>
 			f.hasVideo &&
-			f.hasAudio &&
+			f.hasAudio !== false &&
 			f.width > 0 &&
 			f.height > 0 &&
 			(!maxHeight || f.height <= maxHeight),
 	);
 	const compatibility = (c) => (/264|avc/i.test(c ?? '') ? 2 : /265|hevc/i.test(c ?? '') ? 1 : 0);
+	const audioRank = (f) => (f.hasAudio === true ? 2 : f.hasAudio === null ? 1 : 0);
 	selected.sort(
 		(a, b) =>
+			audioRank(b) - audioRank(a) ||
 			b.width * b.height - a.width * a.height ||
 			(b.fps || 0) - (a.fps || 0) ||
 			compatibility(b.vcodec) - compatibility(a.vcodec) ||
@@ -113,7 +116,11 @@ export function selectBrowserFormat(formats, {maxHeight} = {}) {
 	);
 	if (!selected.length)
 		throw new EngineError('no_formats', '当前页面没有符合清晰度限制的合流视频。');
-	return selected[0];
+	return selected;
+}
+
+export function selectBrowserFormat(formats, options = {}) {
+	return rankBrowserFormats(formats, options)[0];
 }
 
 const positive = (value) =>
@@ -157,7 +164,7 @@ export function checkPageMedia(pageMedia, target) {
 				bitrate: positive(item.bitrate),
 				size: positive(item.size),
 				hasVideo: item.hasVideo === true,
-				hasAudio: item.hasAudio === true,
+				hasAudio: item.hasAudio === true ? true : item.hasAudio === false ? false : null,
 				urls,
 			};
 		})
@@ -250,7 +257,16 @@ export async function downloadWithBrowser(target, options = {}) {
 		successful = false;
 	try {
 		const {media, userAgent} = pageMediaFor(target, options);
-		const format = selectBrowserFormat(media.formats, options);
+		const rankedFormats = rankBrowserFormats(media.formats, options);
+		const candidates = [];
+		const seenUrls = new Set();
+		for (const format of rankedFormats) {
+			for (const raw of format.urls) {
+				if (seenUrls.has(raw)) continue;
+				seenUrls.add(raw);
+				candidates.push({format, raw});
+			}
+		}
 		const outputRoot = path.resolve(options.outputDir ?? 'downloads');
 		await mkdir(outputRoot, {recursive: true});
 		directory = await mkdtemp(path.join(outputRoot, '.fetchy-'));
@@ -260,12 +276,16 @@ export async function downloadWithBrowser(target, options = {}) {
 			...(userAgent ? {'user-agent': userAgent} : {}),
 			referer: page ? new URL(page.url).origin + '/' : `https://www.${target.platform}.com/`,
 		};
-		let bytes = 0,
-			lastError;
-		emit(options, 'downloading');
-		for (const raw of format.urls) {
-			bytes = 0;
+		let chosen = null,
+			lastError = null,
+			missingAudioError = null,
+			missingAudioAttempts = 0,
+			attemptedCandidates = 0;
+		for (const {format, raw} of candidates) {
+			let bytes = 0;
+			attemptedCandidates++;
 			try {
+				emit(options, 'downloading');
 				const response = await fetchMedia(raw, target, headers, signal);
 				const limit = options.maxBytes ?? 4 * 1024 * 1024 * 1024;
 				const count = new Transform({
@@ -286,56 +306,69 @@ export async function downloadWithBrowser(target, options = {}) {
 					(format.size > 0 && bytes !== format.size)
 				)
 					throw new EngineError('output_invalid', '媒体字节数与声明长度不一致。');
+				emit(options, 'validating');
+				const probeInfo = await probeMedia(temporary, {
+					ffprobePath: options.ffprobePath ?? 'ffprobe',
+					signal,
+					timeoutMs: 30000,
+					maxOutputBytes: 2 * 1024 * 1024,
+					throwOnError: false,
+				});
+				if (probeInfo.parseError) throw new EngineError('output_invalid', '下载文件无法识别。');
+				if (!probeInfo.mp4)
+					throw new EngineError('output_invalid', '下载文件不是支持的 MP4 容器。');
+				const video = probeInfo.hasVideo ? probeInfo.video : null;
+				const audio = probeInfo.hasAudio ? probeInfo.validAudio[0] : null;
+				const duration = probeInfo.duration;
+				const durationOk =
+					Number.isFinite(duration) &&
+					duration > 0 &&
+					duration >=
+						(media.durationSeconds || 0) - Math.max(3, (media.durationSeconds || 0) * 0.01);
+				if (probeInfo.probeExitCode !== 0 || !video || !audio || !durationOk) {
+					const missingAudioOnly =
+						probeInfo.probeExitCode === 0 && Boolean(video) && !audio && durationOk;
+					const error = new EngineError(
+						'output_invalid',
+						missingAudioOnly
+							? '下载文件缺少音轨，所有候选视频流均无有效音频。'
+							: '下载文件缺少音视频轨道或时长不完整。',
+					);
+					if (missingAudioOnly) {
+						error.reason = 'missing_audio';
+						error.warning = 'missing_audio';
+						missingAudioAttempts++;
+					}
+					error.details = {
+						video: !!video,
+						audio: !!audio,
+						durationSeconds: duration,
+						expectedDurationSeconds: media.durationSeconds,
+						probeExitCode: probeInfo.probeExitCode,
+					};
+					throw error;
+				}
+				chosen = {format, bytes, probeInfo};
 				lastError = null;
 				break;
 			} catch (error) {
-				lastError = error;
 				await rm(temporary, {force: true});
 				if (signal.aborted || ['invalid_media_url', 'size_limit'].includes(error.code)) throw error;
+				const storageError = fileWriteError(error);
+				if (storageError) throw storageError;
+				if (error.reason === 'missing_audio') missingAudioError ??= error;
+				lastError = error;
 			}
 		}
-		if (lastError || !bytes)
+		if (!chosen) {
+			if (missingAudioError) {
+				missingAudioError.attemptedCandidates = attemptedCandidates;
+				missingAudioError.missingAudioCandidates = missingAudioAttempts;
+				throw missingAudioError;
+			}
 			throw lastError ?? new EngineError('no_formats', '没有可下载的媒体地址。');
-		emit(options, 'validating');
-		const probe = await runProcess(
-			options.ffprobePath ?? 'ffprobe',
-			['-v', 'error', '-show_streams', '-show_format', '-of', 'json', temporary],
-			{signal, timeoutMs: 30000, maxOutputBytes: 2 * 1024 * 1024},
-		);
-		let info;
-		try {
-			info = JSON.parse(probe.stdout);
-		} catch {
-			throw new EngineError('output_invalid', '下载文件无法识别。');
 		}
-		const mp4 = String(info.format?.format_name ?? '')
-			.split(',')
-			.some((name) => name === 'mp4' || name === 'mov');
-		if (!mp4) throw new EngineError('output_invalid', '下载文件不是支持的 MP4 容器。');
-		const video = info.streams?.find(
-			(s) =>
-				s.codec_type === 'video' && !s.disposition?.attached_pic && s.width > 0 && s.height > 0,
-		);
-		const audio = info.streams?.find((s) => s.codec_type === 'audio' && s.channels > 0);
-		const duration = Number(info.format?.duration);
-		if (
-			probe.code !== 0 ||
-			!video ||
-			!audio ||
-			!Number.isFinite(duration) ||
-			duration <= 0 ||
-			duration < (media.durationSeconds || 0) - Math.max(3, (media.durationSeconds || 0) * 0.01)
-		) {
-			const error = new EngineError('output_invalid', '下载文件缺少音视频轨道或时长不完整。');
-			error.details = {
-				video: !!video,
-				audio: !!audio,
-				durationSeconds: duration,
-				expectedDurationSeconds: media.durationSeconds,
-				probeExitCode: probe.code,
-			};
-			throw error;
-		}
+		const {format, bytes, probeInfo} = chosen;
 		const result = {
 			platform: target.platform,
 			id: target.id,
@@ -343,18 +376,22 @@ export async function downloadWithBrowser(target, options = {}) {
 			bytes: (await stat(temporary)).size,
 			format: {
 				...publicBrowserMetadata({...media, formats: [format]}).formats[0],
-				vcodec: video.codec_name ?? null,
-				acodec: audio.codec_name ?? null,
+				vcodec: probeInfo.videoCodec,
+				acodec: probeInfo.audioCodec,
+				hasAudio: true,
 			},
 			validation: {
 				video: true,
 				audio: true,
-				durationSeconds: duration,
-				width: video.width,
-				height: video.height,
+				hasAudio: true,
+				audioChannels: probeInfo.audioChannels,
+				durationSeconds: probeInfo.duration,
+				width: probeInfo.video.width,
+				height: probeInfo.video.height,
 				method: 'ffprobe',
 				fullDecode: false,
 			},
+			...(missingAudioAttempts > 0 ? {skippedSilentCandidates: missingAudioAttempts} : {}),
 		};
 		const filepath = await publishVideoFile(temporary, {
 			title: media.title,

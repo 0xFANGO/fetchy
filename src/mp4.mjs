@@ -40,6 +40,9 @@ function checkOptions(filepath, options) {
 	) {
 		fail('invalid_options', 'signal 必须是 AbortSignal。');
 	}
+	if (options.requireAudio !== undefined && typeof options.requireAudio !== 'boolean') {
+		fail('invalid_options', 'requireAudio 必须是布尔值。');
+	}
 }
 
 export async function resolveMediaBinaries(options = {}) {
@@ -67,27 +70,119 @@ export async function resolveMediaBinaries(options = {}) {
 	return {ffmpeg, ffprobe};
 }
 
-async function probe(filepath, binary, settings) {
-	const result = await runProcess(
-		binary,
-		['-v', 'error', '-show_streams', '-show_format', '-of', 'json', filepath],
-		{
-			...settings,
-			maxOutputBytes: 2 * 1024 * 1024,
-		},
+export function inspectProbeData(data, probeExitCode = 0) {
+	const streams = Array.isArray(data?.streams) ? data.streams : [];
+	const allVideos = streams.filter((stream) => stream.codec_type === 'video');
+	const videos = allVideos.filter((stream) => !stream.disposition?.attached_pic);
+	const audio = streams.filter((stream) => stream.codec_type === 'audio');
+	const validAudio = audio.filter((stream) => Number(stream.channels) > 0);
+	const video =
+		videos.find(
+			(stream) =>
+				Number.isInteger(stream.width) &&
+				stream.width >= 1 &&
+				Number.isInteger(stream.height) &&
+				stream.height >= 1,
+		) ??
+		videos[0] ??
+		null;
+	const primaryVideo = allVideos[0] ?? null;
+	const duration = Number(data?.format?.duration);
+	const mp4 = String(data?.format?.format_name ?? '')
+		.split(',')
+		.some((name) => name === 'mp4' || name === 'mov');
+	const hasVideo = Boolean(
+		video &&
+		!video.disposition?.attached_pic &&
+		Number.isInteger(video.width) &&
+		video.width >= 1 &&
+		Number.isInteger(video.height) &&
+		video.height >= 1,
 	);
-	if (result.code !== 0) fail('output_invalid', '媒体文件无法通过 ffprobe 校验。');
-	let data;
+	const hasAudio = validAudio.length > 0;
+	const audioChannels = hasAudio ? Number(validAudio[0].channels) : 0;
+	return {
+		video,
+		primaryVideo,
+		videos,
+		allVideos,
+		audio,
+		validAudio,
+		hasVideo,
+		hasAudio,
+		audioChannels,
+		videoCodec: video?.codec_name ?? null,
+		audioCodec: hasAudio ? (validAudio[0].codec_name ?? null) : null,
+		duration,
+		mp4,
+		probeExitCode,
+		compatibleVideo:
+			allVideos.length > 0 &&
+			allVideos.every(
+				(stream) =>
+					!stream.disposition?.attached_pic &&
+					stream.codec_name === 'h264' &&
+					stream.pix_fmt === 'yuv420p',
+			),
+		compatibleAudio: audio.every(
+			(stream) => stream.codec_name === 'aac' && Number(stream.channels) > 0,
+		),
+	};
+}
+
+export async function probeMedia(filepath, options = {}) {
+	const binary =
+		options.ffprobePath ??
+		(
+			await resolveMediaBinaries({
+				ffmpegLocation: options.ffmpegLocation,
+				ffprobePath: options.ffprobePath,
+			})
+		).ffprobe;
+	const args = ['-v', 'error'];
+	if (options.protocolWhitelist) args.push('-protocol_whitelist', options.protocolWhitelist);
+	if (options.showEntries) args.push('-show_entries', options.showEntries);
+	else args.push('-show_streams', '-show_format');
+	args.push('-of', 'json', filepath);
+	const result = await runProcess(binary, args, {
+		signal: options.signal,
+		timeoutMs: options.timeoutMs ?? 30_000,
+		maxOutputBytes: options.maxOutputBytes ?? 2 * 1024 * 1024,
+	});
+	if (result.code !== 0 && options.throwOnError !== false)
+		fail('output_invalid', '媒体文件无法通过 ffprobe 校验。');
+	let data = null;
 	try {
 		data = JSON.parse(result.stdout);
 	} catch {
-		fail('output_invalid', '媒体校验工具未返回有效结果。');
+		if (options.throwOnError !== false) fail('output_invalid', '媒体校验工具未返回有效结果。');
+		return {...inspectProbeData(null, result.code), parseError: true};
 	}
-	const streams = Array.isArray(data?.streams) ? data.streams : [];
-	const videos = streams.filter((stream) => stream.codec_type === 'video');
-	const audio = streams.filter((stream) => stream.codec_type === 'audio');
-	const video = videos[0];
-	const duration = Number(data?.format?.duration);
+	return {...inspectProbeData(data, result.code), parseError: false};
+}
+
+function missingAudioError(info) {
+	const error = new EngineError('output_invalid', 'MP4 校验失败：缺少有效音轨。');
+	error.reason = 'missing_audio';
+	error.warning = 'missing_audio';
+	error.details = {
+		video: info.hasVideo,
+		audio: false,
+		hasAudio: false,
+		audioChannels: 0,
+		durationSeconds: info.duration,
+	};
+	return error;
+}
+
+async function probe(filepath, binary, settings) {
+	const info = await probeMedia(filepath, {
+		ffprobePath: binary,
+		signal: settings.signal,
+		timeoutMs: settings.timeoutMs,
+		maxOutputBytes: 2 * 1024 * 1024,
+	});
+	const video = info.primaryVideo;
 	if (
 		!video ||
 		video.disposition?.attached_pic ||
@@ -95,29 +190,15 @@ async function probe(filepath, binary, settings) {
 		video.width < 1 ||
 		!Number.isInteger(video.height) ||
 		video.height < 1 ||
-		!Number.isFinite(duration) ||
-		duration <= 0
+		!Number.isFinite(info.duration) ||
+		info.duration <= 0
 	) {
 		fail('output_invalid', '媒体缺少可用的主视频轨或有效时长。');
 	}
-	return {
-		video,
-		videos,
-		audio,
-		duration,
-		mp4: String(data.format?.format_name ?? '')
-			.split(',')
-			.some((name) => name === 'mp4' || name === 'mov'),
-		compatibleVideo: videos.every(
-			(stream) => stream.codec_name === 'h264' && stream.pix_fmt === 'yuv420p',
-		),
-		compatibleAudio: audio.every(
-			(stream) => stream.codec_name === 'aac' && Number(stream.channels) > 0,
-		),
-	};
+	return info;
 }
 
-function validateConverted(source, output, mode = 'copy') {
+function validateConverted(source, output, mode = 'copy', options = {}) {
 	const expectedWidth =
 		mode === 'transcode' && source.video.width >= 2
 			? Math.trunc(source.video.width / 2) * 2
@@ -131,6 +212,9 @@ function validateConverted(source, output, mode = 'copy') {
 				? 2
 				: source.video.height;
 	const tolerance = Math.max(0.5, Math.min(3, source.duration * 0.001));
+	if ((source.hasAudio || options.requireAudio === true) && !output.hasAudio) {
+		throw missingAudioError(output);
+	}
 	if (
 		!output.mp4 ||
 		!output.compatibleVideo ||
@@ -172,13 +256,19 @@ export async function ensureCompatibleMp4(filepath, options = {}) {
 	});
 	const sourceIsMp4 = path.extname(sourcePath).toLowerCase() === '.mp4' && source.mp4;
 	const compatible = source.compatibleVideo && source.compatibleAudio;
+	if (options.requireAudio === true && !source.hasAudio) {
+		throw missingAudioError(source);
+	}
 	if (compatible && sourceIsMp4 && options.outputPath === undefined) {
 		remaining();
 		return {
 			filepath: sourcePath,
 			mode: 'copy',
 			videoCodec: 'h264',
-			audioCodec: source.audio.length ? 'aac' : null,
+			audioCodec: source.hasAudio ? 'aac' : null,
+			hasAudio: source.hasAudio,
+			audioChannels: source.audioChannels,
+			...(source.hasAudio ? {} : {warning: 'missing_audio'}),
 		};
 	}
 	const basename = path.basename(sourcePath, path.extname(sourcePath));
@@ -297,7 +387,7 @@ export async function ensureCompatibleMp4(filepath, options = {}) {
 			signal: options.signal,
 			timeoutMs: remaining(),
 		});
-		validateConverted(source, output, mode);
+		validateConverted(source, output, mode, options);
 		remaining();
 		// Both paths exclusively create the output, including on volumes without hard links.
 		try {
@@ -327,7 +417,10 @@ export async function ensureCompatibleMp4(filepath, options = {}) {
 			filepath: finalPath,
 			mode,
 			videoCodec: 'h264',
-			audioCodec: output.audio.length ? 'aac' : null,
+			audioCodec: output.hasAudio ? 'aac' : null,
+			hasAudio: output.hasAudio,
+			audioChannels: output.audioChannels,
+			...(output.hasAudio ? {} : {warning: 'missing_audio'}),
 		};
 	} catch (error) {
 		if (ownedOutput)
