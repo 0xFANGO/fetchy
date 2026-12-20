@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
-import {mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import {chmod, mkdtemp, readdir, readFile, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {PassThrough} from 'node:stream';
@@ -9,6 +9,7 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {runCollectionsCommand} from '../bin/collections.mjs';
 import {importLibrary} from '../src/library/index.mjs';
+import {ingestCollectionPage, recordSyncFailure} from '../src/library/collections.mjs';
 import {
 	createMcpServer,
 	JSON_RPC_ERRORS,
@@ -698,7 +699,276 @@ test('fetchy collections CLI subcommands and fetchy mcp/collections --help dispa
 	assert.equal(JSON.parse(syncOut.text).force, true);
 	assert.equal(JSON.parse(syncOut.text).syncedItems, 1);
 
+	// Search defaults to limit 20 matching help text
+	await capture(['search', '--json']);
+	assert.equal(store.calls.queryCollectionItems.at(-1).filters.limit, 20);
+
+	// Failed sync (ok: false) sets non-zero exitCode and prints failure status
+	const prevExitCode = process.exitCode;
+	try {
+		const cooldownStore = {
+			...store,
+			async syncBilibiliCollections() {
+				return {
+					ok: false,
+					skipped: true,
+					platform: 'bilibili',
+					inCooldown: true,
+					reason: 'cooldown',
+					message: 'In cooldown window',
+				};
+			},
+		};
+		const lines = [];
+		const failedSync = await runCollectionsCommand(['sync', 'bilibili', '--json'], {
+			store: cooldownStore,
+			write: (l) => lines.push(l),
+		});
+		assert.equal(failedSync.ok, false);
+		assert.equal(process.exitCode, 1);
+		assert.equal(JSON.parse(lines.join('\n')).reason, 'cooldown');
+	} finally {
+		process.exitCode = prevExitCode;
+	}
+
 	await assert.rejects(() => capture(['sync', 'unknownsite']), {code: 'unsupported_platform'});
+});
+
+test('MCP read-only tools create zero files on missing dir and mutate nothing on read-only DB dir', async (t) => {
+	// 1. Non-existent root directory: must NOT create dir or sqlite file
+	const parentDir = await mkdtemp(path.join(tmpdir(), 'fy-mcp-ro-missing-'));
+	t.after(() => rm(parentDir, {recursive: true, force: true}));
+	const missingRoot = path.join(parentDir, 'does-not-exist');
+	const missingServer = createMcpServer({root: missingRoot});
+
+	for (const [name, args] of [
+		['list_collections', {}],
+		['search_collections', {query: 'anything'}],
+		['get_collection_item', {key: 'x:1'}],
+		['search_library', {query: 'anything'}],
+	]) {
+		const res = await missingServer.handleMessage({
+			jsonrpc: '2.0',
+			id: name,
+			method: 'tools/call',
+			params: {name, arguments: args},
+		});
+		assert.equal(res.error, undefined, `tool ${name} should not RPC-error on missing root`);
+	}
+	assert.equal(existsSync(missingRoot), false, 'MCP reads must never create missing root dir');
+
+	// 2. Immutable / read-only DB directory: zero new files, zero mtime/mode mutations
+	const roRoot = await mkdtemp(path.join(tmpdir(), 'fy-mcp-ro-immutable-'));
+	t.after(async () => {
+		await chmod(roRoot, 0o700).catch(() => {});
+		await chmod(path.join(roRoot, 'library.sqlite'), 0o600).catch(() => {});
+		await rm(roRoot, {recursive: true, force: true});
+	});
+
+	await ingestCollectionPage(
+		{
+			platform: 'x',
+			folder: {id: 'bookmarks', name: 'Bookmarks'},
+			items: [
+				{
+					id: 'ro1',
+					kind: 'text',
+					title: 'Read Only Note',
+					summary: 'Immutable check',
+					sourceUrl: 'https://x.com/ro/status/ro1',
+					coverUrl:
+						'https://cdn.example.com/a.jpg?X-Goog-Signature=bad&wsSecret=bad&wsTime=1&SESSDATA=bad',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root: roRoot},
+	);
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'x',
+					id: 'ro1',
+					sourceUrl: 'https://x.com/ro/status/ro1',
+					title: 'Read Only Note',
+					body: 'Offline immutable text',
+					bodyComplete: true,
+					attachments: [],
+				},
+			],
+		},
+		{root: roRoot},
+	);
+
+	const dbFile = path.join(roRoot, 'library.sqlite');
+	await chmod(dbFile, 0o400);
+	await chmod(roRoot, 0o500);
+
+	const beforeDirEntries = (await readdir(roRoot)).sort();
+	const beforeDbStat = await stat(dbFile, {bigint: true});
+
+	const roServer = createMcpServer({root: roRoot});
+	const listRes = await roServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 1,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {}},
+	});
+	assert.equal(listRes.result.structuredContent.totalItems, 1);
+
+	const searchRes = await roServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 2,
+		method: 'tools/call',
+		params: {name: 'search_collections', arguments: {query: 'Read Only'}},
+	});
+	assert.equal(searchRes.result.structuredContent.total, 1);
+
+	const itemRes = await roServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 3,
+		method: 'tools/call',
+		params: {name: 'get_collection_item', arguments: {key: 'x:ro1'}},
+	});
+	assert.equal(itemRes.result.structuredContent.key, 'x:ro1');
+	const itemJson = JSON.stringify(itemRes.result.structuredContent);
+	assert.doesNotMatch(itemJson, /X-Goog-Signature|wsSecret|wsTime|SESSDATA/);
+
+	const libRes = await roServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 4,
+		method: 'tools/call',
+		params: {name: 'search_library', arguments: {query: 'immutable'}},
+	});
+	assert.equal(libRes.result.structuredContent.total, 1);
+
+	const afterDirEntries = (await readdir(roRoot)).sort();
+	const afterDbStat = await stat(dbFile, {bigint: true});
+	assert.deepEqual(afterDirEntries, beforeDirEntries);
+	assert.equal(afterDbStat.mtimeNs, beforeDbStat.mtimeNs);
+	assert.equal(afterDbStat.mode, beforeDbStat.mode);
+});
+
+test('MCP JSON-RPC 2.0 batches, filtered recentCount, and CLI failed sync exit status 1', async (t) => {
+	// JSON-RPC 2.0 batch support
+	const input = new PassThrough();
+	const output = new PassThrough();
+	const chunks = [];
+	output.on('data', (c) => chunks.push(c));
+
+	const store = makeMockStore();
+	const done = startMcpServer({store, version: '0.5.0-batch', input, output});
+
+	// Empty batch -> -32600
+	input.write(JSON.stringify([]) + '\n');
+	// Notification-only batch -> zero output
+	input.write(
+		JSON.stringify([
+			{jsonrpc: '2.0', method: 'notifications/initialized'},
+			{jsonrpc: '2.0', method: 'notifications/cancelled'},
+		]) + '\n',
+	);
+	// Mixed batch -> array of responses for requests only
+	input.write(
+		JSON.stringify([
+			{jsonrpc: '2.0', method: 'notifications/initialized'},
+			{jsonrpc: '2.0', id: 'b1', method: 'ping'},
+			{jsonrpc: '2.0', id: 'b2', method: 'tools/list'},
+			{jsonrpc: '1.0', id: 'b3', method: 'ping'},
+		]) + '\n',
+	);
+	input.end();
+	const server = await done;
+	assert.equal(server.initialized, true);
+
+	const outLines = Buffer.concat(chunks)
+		.toString('utf8')
+		.trim()
+		.split('\n')
+		.map((l) => JSON.parse(l));
+	assert.equal(outLines.length, 2);
+	assert.equal(outLines[0].error.code, JSON_RPC_ERRORS.INVALID_REQUEST);
+	assert.ok(Array.isArray(outLines[1]));
+	assert.equal(outLines[1].length, 3);
+	assert.deepEqual(outLines[1][0], {jsonrpc: '2.0', id: 'b1', result: {}});
+	assert.equal(outLines[1][1].id, 'b2');
+	assert.equal(outLines[1][1].result.tools.length, 4);
+	assert.equal(outLines[1][2].id, 'b3');
+	assert.equal(outLines[1][2].error.code, JSON_RPC_ERRORS.INVALID_REQUEST);
+
+	// Filtered recentCount scoped to platform against real SQLite store
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-mcp-recent-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+	const now = Date.now();
+	const old = now - 30 * 24 * 60 * 60 * 1000;
+
+	await ingestCollectionPage(
+		{
+			platform: 'bilibili',
+			folder: {id: '1', name: 'Bili'},
+			items: [
+				{
+					id: 'BV1recent0001',
+					kind: 'video',
+					title: 'Recent Bili',
+					collectedAt: new Date(now - 60_000).toISOString(),
+				},
+			],
+			pageIndex: 0,
+		},
+		{root: dir, now},
+	);
+	await ingestCollectionPage(
+		{
+			platform: 'x',
+			folder: {id: 'bookmarks', name: 'Bookmarks'},
+			items: [
+				{
+					id: 'oldtweet1',
+					kind: 'text',
+					title: 'Old X',
+					collectedAt: new Date(old).toISOString(),
+				},
+			],
+			pageIndex: 0,
+		},
+		{root: dir, now: old},
+	);
+
+	const realServer = createMcpServer({root: dir});
+	const biliList = await realServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 1,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {platform: 'bilibili'}},
+	});
+	assert.equal(biliList.result.structuredContent.totalItems, 1);
+	assert.equal(biliList.result.structuredContent.recentCount, 1);
+
+	const xList = await realServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 2,
+		method: 'tools/call',
+		params: {name: 'list_collections', arguments: {platform: 'x'}},
+	});
+	assert.equal(xList.result.structuredContent.totalItems, 1);
+	assert.equal(xList.result.structuredContent.recentCount, 0);
+
+	// Real CLI subprocess exits with code 1 when bilibili sync is in cooldown/circuitBroken
+	await recordSyncFailure('bilibili', {reason: 'rate_limited', message: 'HTTP 429'}, {root: dir});
+	const syncProc = await runSubprocess(CLI_ENTRY, [
+		'collections',
+		'sync',
+		'bilibili',
+		'--root',
+		dir,
+		'--json',
+	]);
+	assert.equal(syncProc.code, 1, `expected exit code 1, got ${syncProc.code}: ${syncProc.stdout}`);
+	assert.equal(JSON.parse(syncProc.stdout).ok, false);
+	assert.equal(JSON.parse(syncProc.stdout).circuitBroken, true);
 });
 
 test('Agent Skill, Claude plugin manifests, package.json files, and zero-dependency invariants', async () => {

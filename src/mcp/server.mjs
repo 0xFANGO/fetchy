@@ -319,7 +319,7 @@ export function createMcpServer({
 } = {}) {
 	const store = resolveStore(customStore);
 	const resolvedRoot = root ? libraryRoot({root}) : undefined;
-	const storeOptions = () => (resolvedRoot ? {root: resolvedRoot} : {});
+	const storeOptions = () => ({...(resolvedRoot ? {root: resolvedRoot} : {}), readOnly: true});
 
 	let initialized = false;
 	let rl = null;
@@ -351,10 +351,18 @@ export function createMcpServer({
 			const totalItems = platform
 				? filtered.reduce((sum, p) => sum + (Number(p?.totalItems) || 0), 0)
 				: (raw?.totalItems ?? filtered.reduce((sum, p) => sum + (Number(p?.totalItems) || 0), 0));
+			const hasPerPlatformRecent = filtered.every((p) => Number.isFinite(p?.recentCount));
+			const recentCount = platform
+				? hasPerPlatformRecent
+					? filtered.reduce((sum, p) => sum + Number(p.recentCount), 0)
+					: allPlatforms.length === filtered.length
+						? (raw?.recentCount ?? 0)
+						: 0
+				: (raw?.recentCount ?? 0);
 			return {
 				platforms: filtered,
 				totalItems,
-				recentCount: raw?.recentCount ?? 0,
+				recentCount,
 			};
 		},
 
@@ -644,6 +652,25 @@ export function createMcpServer({
 		}
 	}
 
+	async function handleMessage(msg) {
+		if (Array.isArray(msg)) {
+			if (msg.length === 0) {
+				return {
+					jsonrpc: '2.0',
+					id: null,
+					error: {code: JSON_RPC_ERRORS.INVALID_REQUEST, message: 'Invalid Request'},
+				};
+			}
+			const responses = [];
+			for (const entry of msg) {
+				const res = await handleRequest(entry);
+				if (res !== null) responses.push(res);
+			}
+			return responses.length > 0 ? responses : null;
+		}
+		return handleRequest(msg);
+	}
+
 	async function handleLine(line) {
 		const trimmed = String(line ?? '').trim();
 		if (!trimmed) return null;
@@ -657,7 +684,7 @@ export function createMcpServer({
 				error: {code: JSON_RPC_ERRORS.PARSE_ERROR, message: 'Parse error'},
 			};
 		}
-		return handleRequest(parsed);
+		return handleMessage(parsed);
 	}
 
 	function finish() {
@@ -699,7 +726,7 @@ export function createMcpServer({
 		start,
 		close,
 		closed: closedPromise,
-		handleMessage: handleRequest,
+		handleMessage,
 		handleLine,
 		get initialized() {
 			return initialized;

@@ -682,13 +682,18 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
   private let targetFolderUrl: String?
   private let targetFolderName: String?
   private let targetFolderId: String?
+  private let initialBackfillCursor: String?
   private let commands: LocalCommands
 
   private var webView: WKWebView?
   private var offscreenWindow: NSWindow?
   private var pendingPayloads: [InterceptedCollectionPayload] = []
   private var payloadWaiter: CheckedContinuation<InterceptedCollectionPayload?, Never>?
+  private var payloadWaitToken: UUID?
+  private var payloadTimeoutTask: Task<Void, Never>?
   private var navContinuation: CheckedContinuation<Result<Void, FetchyFailure>, Never>?
+  private var navToken: UUID?
+  private var navTimeoutTask: Task<Void, Never>?
   private var trippedRisk: (reason: String, message: String)?
   private var cleanedUp = false
 
@@ -699,6 +704,7 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
     folderUrl: String? = nil,
     folderId: String? = nil,
     folderName: String? = nil,
+    backfillCursor: String? = nil,
     commands: LocalCommands
   ) {
     self.platform = platform
@@ -707,6 +713,7 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
     self.targetFolderUrl = folderUrl
     self.targetFolderId = folderId
     self.targetFolderName = folderName
+    self.initialBackfillCursor = backfillCursor.flatMap { $0.isEmpty ? nil : $0 }
     self.commands = commands
     super.init()
   }
@@ -719,6 +726,10 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
 
   func run() async -> SyncRunOutcome {
     defer { cleanup() }
+
+    let isoFormatter = ISO8601DateFormatter()
+    isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let syncStartedAt = isoFormatter.string(from: Date())
 
     setupOffscreenWebView()
     guard let startURL = initialURL() else {
@@ -759,110 +770,183 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
 
     var totalAdded = 0
     var pagesIngested = 0
+    var capturedPages = 0
+    var scrollStep = 0
     var useDomFallback = false
     var seenDomKeys = Set<String>()
-    var previousCursor: String? = nil
+    let resumeBackfillCursor = (mode == "backfill") ? initialBackfillCursor : nil
+    var previousCursor: String? = resumeBackfillCursor
+    var passedBackfillCursor = (resumeBackfillCursor == nil)
+    let maxScrollSteps = (resumeBackfillCursor != nil) ? (maxPages + 12) : maxPages
 
-    for pageIndex in 0..<maxPages {
+    while capturedPages < maxPages && scrollStep < maxScrollSteps {
       if Task.isCancelled { return .cancelled }
       if let risk = trippedRisk {
         return await tripCircuitBreaker(reason: risk.reason, message: risk.message)
       }
 
-      if pageIndex > 0 {
+      if scrollStep > 0 {
         // Gentle random 2.0–5.0s human pacing between scrolls
         let delaySec = Double.random(in: 2.0...5.0)
         try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
         if Task.isCancelled { return .cancelled }
+        if let risk = trippedRisk {
+          return await tripCircuitBreaker(reason: risk.reason, message: risk.message)
+        }
         if let domRisk = await checkDOMRiskSignals() {
           return await tripCircuitBreaker(reason: domRisk.reason, message: domRisk.message)
+        }
+        if let risk = trippedRisk {
+          return await tripCircuitBreaker(reason: risk.reason, message: risk.message)
         }
         pendingPayloads.removeAll()
         await performGentleScroll(usePageToolsAdvance: useDomFallback)
       }
 
-      var batch: ParsedCollectionBatch? = nil
+      var ingestResult: [String: Any]? = nil
+      var batchHasMore = true
 
       if !useDomFallback {
-        let waitSec: TimeInterval = pageIndex == 0 ? 9.0 : 8.0
+        let waitSec: TimeInterval = scrollStep == 0 ? 9.0 : 8.0
         let deadline = Date().addingTimeInterval(waitSec)
-        while batch == nil {
+        while ingestResult == nil {
           let remaining = deadline.timeIntervalSinceNow
           if remaining <= 0 { break }
           guard let intercepted = await waitForInterceptedPayload(timeoutSeconds: remaining) else {
             break
           }
-          if intercepted.status == 401 || intercepted.status == 403 {
-            return await tripCircuitBreaker(
-              reason: "forbidden", message: "平台拒绝访问（HTTP \(intercepted.status)），已暂停同步")
+          // Guard against exceeding the 512 KiB native socket frame limit.
+          if intercepted.body.utf8.count > 440 * 1024 {
+            useDomFallback = true
+            break
           }
-          if intercepted.status == 429 {
-            return await tripCircuitBreaker(
-              reason: "rate_limited", message: "触发平台频率限制（HTTP 429），已暂停同步")
+
+          var rawIngestPayload: [String: Any] = [
+            "platform": platform,
+            "rawBody": intercepted.body,
+            "interceptedUrl": intercepted.url,
+            "httpStatus": intercepted.status,
+            "mode": mode,
+            "pageIndex": capturedPages,
+            "maxPages": maxPages,
+            "syncStartedAt": syncStartedAt,
+            "force": true,
+          ]
+          if let pageUrl = webView?.url?.absoluteString, pageUrl.hasPrefix("https://") {
+            rawIngestPayload["pageUrl"] = pageUrl
           }
-          switch parseInterceptedJSON(intercepted) {
-          case .success(let parsed):
-            if let parsed {
-              batch = parsed
-            }
-          case .failure(let failure):
-            return await tripCircuitBreaker(
-              reason: failure.code ?? "auth_required", message: failure.text)
+          if let targetFolderId, !targetFolderId.isEmpty {
+            rawIngestPayload["folder"] = defaultFolderPayload()
           }
+          if let prev = previousCursor { rawIngestPayload["cursor"] = prev }
+          if let resume = resumeBackfillCursor, !passedBackfillCursor {
+            rawIngestPayload["resumeCursor"] = resume
+          }
+
+          guard let payloadData = try? JSONSerialization.data(withJSONObject: rawIngestPayload),
+            let result = try? await commands.run(
+              ["collections-ingest"], bridge: true, payload: payloadData) as? [String: Any]
+          else {
+            break
+          }
+
+          if (result["ignored"] as? Bool) == true {
+            continue
+          }
+
+          ingestResult = result
+          batchHasMore = (result["nextCursor"] as? String).map { !$0.isEmpty } ?? false
         }
-        if batch == nil && pageIndex == 0 {
+
+        if ingestResult == nil && scrollStep == 0 && !useDomFallback {
           // No intercepted JSON arrived on page 0 -> fall back cleanly to DOM capture via page-tools.js
           useDomFallback = true
         }
       }
 
-      if useDomFallback {
-        switch await captureViaDOMFallback(seenKeys: &seenDomKeys) {
-        case .success(let parsed):
-          batch = parsed
+      if useDomFallback && ingestResult == nil {
+        switch await captureViaDOMFallback(seenKeys: &seenDomKeys, pageIndex: scrollStep) {
+        case .success(let pageBatch):
+          batchHasMore = pageBatch.hasMore
+          var domIngestPayload: [String: Any] = [
+            "platform": platform,
+            "folder": pageBatch.folder,
+            "items": pageBatch.items,
+            "hasMore": pageBatch.hasMore,
+            "mode": mode,
+            "pageIndex": capturedPages,
+            "maxPages": maxPages,
+            "syncStartedAt": syncStartedAt,
+            "force": true,
+          ]
+          if let prev = previousCursor { domIngestPayload["cursor"] = prev }
+          if let resume = resumeBackfillCursor, !passedBackfillCursor {
+            domIngestPayload["resumeCursor"] = resume
+          }
+          if let next = pageBatch.nextCursor { domIngestPayload["nextCursor"] = next }
+
+          guard let payloadData = try? JSONSerialization.data(withJSONObject: domIngestPayload),
+            let result = try? await commands.run(
+              ["collections-ingest"], bridge: true, payload: payloadData) as? [String: Any]
+          else {
+            break
+          }
+          ingestResult = result
         case .failure(let failure):
           return await tripCircuitBreaker(
             reason: failure.code ?? "auth_required", message: failure.text)
         }
       }
 
-      guard let pageBatch = batch else {
+      guard let result = ingestResult else {
         break
       }
 
-      var ingestPayload: [String: Any] = [
-        "platform": platform,
-        "folder": pageBatch.folder,
-        "items": pageBatch.items,
-        "mode": mode,
-        "pageIndex": pageIndex,
-        "maxPages": maxPages,
-      ]
-      if let prev = previousCursor { ingestPayload["cursor"] = prev }
-      if let next = pageBatch.nextCursor { ingestPayload["nextCursor"] = next }
-
-      guard let payloadData = try? JSONSerialization.data(withJSONObject: ingestPayload),
-        let result = try? await commands.run(
-          ["collections-ingest"], bridge: true, payload: payloadData) as? [String: Any]
-      else {
-        break
+      let ok = (result["ok"] as? Bool) ?? true
+      let broken = (result["circuitBroken"] as? Bool) ?? false
+      if !ok || broken {
+        let reason =
+          (result["anomaly"] as? String) ?? (result["reason"] as? String) ?? "auth_required"
+        let msg =
+          (result["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+          ?? "同步检测到风控或异常响应，已暂停同步以保护本地索引"
+        return .tripped(reason: reason, message: msg)
       }
 
-      pagesIngested += 1
-      totalAdded += (result["added"] as? NSNumber)?.intValue ?? 0
-
-      if let anomaly = result["anomaly"] as? String, !anomaly.isEmpty {
-        return .tripped(reason: anomaly, message: "检测到异常空列表，已暂停同步以保护本地索引")
-      }
-
+      let added = (result["added"] as? NSNumber)?.intValue ?? 0
+      let updated = (result["updated"] as? NSNumber)?.intValue ?? 0
       let hitAnchor = (result["hitAnchor"] as? Bool) ?? false
       let shouldContinue = (result["shouldContinue"] as? Bool) ?? false
-      previousCursor = (result["nextCursor"] as? String) ?? pageBatch.nextCursor
+      let resNextCursor = (result["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      totalAdded += added
+
+      if let resume = resumeBackfillCursor, !passedBackfillCursor {
+        if added > 0 {
+          passedBackfillCursor = true
+          capturedPages += 1
+          pagesIngested += 1
+        } else if resNextCursor == resume {
+          // Reached the saved backfill cursor; next scroll will capture new historical pages.
+          passedBackfillCursor = true
+        } else if updated == 0 {
+          capturedPages += 1
+          pagesIngested += 1
+        }
+      } else {
+        capturedPages += 1
+        pagesIngested += 1
+      }
+
+      if let resNextCursor {
+        previousCursor = resNextCursor
+      }
 
       // Anchor hit or backend says stop -> stop immediately with 0 extra scrolls!
-      if hitAnchor || !shouldContinue || !pageBatch.hasMore {
+      if hitAnchor || !shouldContinue || !batchHasMore || resNextCursor == nil {
         break
       }
+
+      scrollStep += 1
     }
 
     return .synced(added: totalAdded, pages: pagesIngested)
@@ -919,10 +1003,16 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
   private func cleanup() {
     guard !cleanedUp else { return }
     cleanedUp = true
+    payloadTimeoutTask?.cancel()
+    payloadTimeoutTask = nil
+    payloadWaitToken = nil
     if let waiter = payloadWaiter {
       payloadWaiter = nil
       waiter.resume(returning: nil)
     }
+    navTimeoutTask?.cancel()
+    navTimeoutTask = nil
+    navToken = nil
     if let nav = navContinuation {
       navContinuation = nil
       nav.resume(returning: .failure(FetchyFailure(text: "同步已结束", code: "cancelled")))
@@ -958,12 +1048,19 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
 
   private func loadURL(_ url: URL, timeoutSeconds: TimeInterval) async -> FetchyFailure? {
     guard let webView else { return FetchyFailure(text: "内置浏览器未就绪", code: "browser_unavailable") }
+    navTimeoutTask?.cancel()
+    let token = UUID()
     let result: Result<Void, FetchyFailure> = await withCheckedContinuation { continuation in
+      self.navToken = token
       self.navContinuation = continuation
       webView.load(URLRequest(url: url))
-      Task { @MainActor [weak self] in
+      self.navTimeoutTask = Task { @MainActor [weak self] in
         try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-        guard let self, let pending = self.navContinuation else { return }
+        guard !Task.isCancelled, let self, self.navToken == token,
+          let pending = self.navContinuation
+        else { return }
+        self.navToken = nil
+        self.navTimeoutTask = nil
         self.navContinuation = nil
         pending.resume(returning: .failure(FetchyFailure(text: "页面加载超时", code: "timeout")))
       }
@@ -988,6 +1085,9 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
       trippedRisk = ("rate_limited", "触发平台访问频率限制（HTTP 429），已暂停同步")
     }
     if let waiter = payloadWaiter {
+      payloadTimeoutTask?.cancel()
+      payloadTimeoutTask = nil
+      payloadWaitToken = nil
       payloadWaiter = nil
       waiter.resume(returning: payload)
     } else {
@@ -1001,11 +1101,18 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
     if !pendingPayloads.isEmpty {
       return pendingPayloads.removeFirst()
     }
+    payloadTimeoutTask?.cancel()
+    let token = UUID()
     return await withCheckedContinuation { continuation in
+      self.payloadWaitToken = token
       self.payloadWaiter = continuation
-      Task { @MainActor [weak self] in
+      self.payloadTimeoutTask = Task { @MainActor [weak self] in
         try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-        guard let self, let waiter = self.payloadWaiter else { return }
+        guard !Task.isCancelled, let self, self.payloadWaitToken == token,
+          let waiter = self.payloadWaiter
+        else { return }
+        self.payloadWaitToken = nil
+        self.payloadTimeoutTask = nil
         self.payloadWaiter = nil
         waiter.resume(returning: nil)
       }
@@ -1110,6 +1217,9 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
   }
 
   private func finishNavigation(_ result: Result<Void, FetchyFailure>) {
+    navTimeoutTask?.cancel()
+    navTimeoutTask = nil
+    navToken = nil
     guard let cont = navContinuation else { return }
     navContinuation = nil
     cont.resume(returning: result)
@@ -1224,7 +1334,7 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
     return try JSONSerialization.jsonObject(with: data)
   }
 
-  private func captureViaDOMFallback(seenKeys: inout Set<String>) async -> Result<
+  private func captureViaDOMFallback(seenKeys: inout Set<String>, pageIndex: Int) async -> Result<
     ParsedCollectionBatch, FetchyFailure
   > {
     guard let raw = try? await runPageTools(action: "capture") as? [String: Any] else {
@@ -1246,11 +1356,11 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
     let folderId =
       (rawFolder["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       ?? targetFolderId
-      ?? (platform == "x" ? "bookmarks" : "fav")
+      ?? (platform == "x" ? "bookmarks" : "collected")
     let folderName =
       (rawFolder["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       ?? targetFolderName
-      ?? (platform == "x" ? "书签" : "收藏笔记")
+      ?? (platform == "x" ? "Bookmarks" : "全部收藏")
     var folder: [String: Any] = [
       "id": folderId,
       "name": folderName,
@@ -1291,256 +1401,20 @@ private final class WebKitCollectionSyncRunner: NSObject, WKNavigationDelegate {
 
     let complete = (raw["complete"] as? Bool) ?? false
     let hasMore = !complete && !normalized.isEmpty
+    let syntheticCursor = hasMore ? "dom:page-\(pageIndex + 1)" : nil
     return .success(
-      ParsedCollectionBatch(folder: folder, items: normalized, nextCursor: nil, hasMore: hasMore))
+      ParsedCollectionBatch(
+        folder: folder, items: normalized, nextCursor: syntheticCursor, hasMore: hasMore))
   }
 
-  // MARK: Intercepted JSON Parsing (Xiaohongshu & X GraphQL)
-
   private func defaultFolderPayload() -> [String: Any] {
-    let defaultId = targetFolderId ?? (platform == "x" ? "bookmarks" : "fav")
-    let defaultName = targetFolderName ?? (platform == "x" ? "书签" : "收藏笔记")
+    let defaultId = targetFolderId ?? (platform == "x" ? "bookmarks" : "collected")
+    let defaultName = targetFolderName ?? (platform == "x" ? "Bookmarks" : "全部收藏")
     return [
       "id": defaultId,
       "name": defaultName,
       "url": webView?.url?.absoluteString ?? targetFolderUrl ?? "",
     ]
-  }
-
-  private func parseInterceptedJSON(_ payload: InterceptedCollectionPayload) -> Result<
-    ParsedCollectionBatch?, FetchyFailure
-  > {
-    guard let data = payload.body.data(using: .utf8),
-      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else {
-      return .failure(FetchyFailure(text: "收藏响应解析失败", code: "source_unavailable"))
-    }
-    if platform == "xiaohongshu" {
-      return parseXiaohongshuJSON(json, url: payload.url)
-    }
-    if platform == "x" {
-      return parseXGraphQLJSON(json, url: payload.url)
-    }
-    return .failure(FetchyFailure(text: "暂不支持此平台", code: "unsupported_url"))
-  }
-
-  private func parseXiaohongshuJSON(_ json: [String: Any], url: String) -> Result<
-    ParsedCollectionBatch?, FetchyFailure
-  > {
-    let code = (json["code"] as? NSNumber)?.intValue ?? 0
-    let success = (json["success"] as? Bool) ?? (code == 0)
-    let msg = (json["msg"] as? String) ?? ""
-    if code == -100 || (!success && msg.contains("登录")) {
-      return .failure(FetchyFailure(text: "小红书登录状态已失效", code: "login_expired"))
-    }
-    if code == 300012 || code == 300015 || code == 461 || msg.contains("验证") || msg.contains("安全") {
-      return .failure(FetchyFailure(text: "小红书触发安全验证，已暂停同步", code: "verification_required"))
-    }
-    if code == 429 || msg.contains("频繁") {
-      return .failure(FetchyFailure(text: "小红书访问频率受限，已暂停同步", code: "rate_limited"))
-    }
-    guard success, let data = json["data"] as? [String: Any] else {
-      return .failure(
-        FetchyFailure(text: msg.isEmpty ? "小红书返回异常响应" : msg, code: "auth_required"))
-    }
-
-    // Ignore board-list metadata responses that don't carry a notes array so they don't falsely trip empty_anomaly.
-    guard let rawNotes = data["notes"] as? [[String: Any]] else {
-      return .success(nil)
-    }
-    var folder = defaultFolderPayload()
-    if url.contains("/api/sns/web/v1/board/") {
-      if let boardInfo = data["board"] as? [String: Any] {
-        if let bid = boardInfo["id"] as? String, !bid.isEmpty { folder["id"] = bid }
-        if let bname = boardInfo["name"] as? String, !bname.isEmpty { folder["name"] = bname }
-        if let total = boardInfo["total"] as? NSNumber { folder["total"] = total }
-      }
-    } else if let total = data["total"] as? NSNumber {
-      folder["total"] = total
-    }
-
-    var items: [[String: Any]] = []
-    for note in rawNotes {
-      let noteId = (note["note_id"] as? String) ?? (note["id"] as? String) ?? ""
-      guard !noteId.isEmpty else { continue }
-      let title = (note["display_title"] as? String) ?? (note["title"] as? String) ?? ""
-      let user = note["user"] as? [String: Any] ?? [:]
-      let author = (user["nickname"] as? String) ?? (user["nick_name"] as? String) ?? ""
-      let type = (note["type"] as? String)?.lowercased() ?? "normal"
-      let kind = type == "video" ? "video" : "post"
-      let cover = note["cover"] as? [String: Any] ?? [:]
-      let rawCover =
-        (cover["url_default"] as? String)
-        ?? (cover["url_pre"] as? String)
-        ?? (cover["url"] as? String)
-        ?? ""
-      let safeCover = rawCover.hasPrefix("http://")
-        ? "https://" + rawCover.dropFirst("http://".count)
-        : rawCover
-      var item: [String: Any] = [
-        "id": noteId,
-        "kind": kind,
-        "title": title,
-        "author": author,
-        "summary": (note["desc"] as? String) ?? title,
-        "sourceUrl": "https://www.xiaohongshu.com/explore/\(noteId)",
-      ]
-      if safeCover.hasPrefix("https://") {
-        item["coverUrl"] = safeCover
-      }
-      items.append(item)
-    }
-
-    let nextCursor = (data["cursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-    let hasMore = (data["has_more"] as? Bool) ?? false
-    return .success(
-      ParsedCollectionBatch(folder: folder, items: items, nextCursor: nextCursor, hasMore: hasMore))
-  }
-
-  private func parseXGraphQLJSON(_ json: [String: Any], url: String) -> Result<
-    ParsedCollectionBatch?, FetchyFailure
-  > {
-    if let errors = json["errors"] as? [[String: Any]], !errors.isEmpty {
-      for err in errors {
-        let code = (err["code"] as? NSNumber)?.intValue ?? 0
-        let msg = (err["message"] as? String) ?? ""
-        if code == 88 || msg.lowercased().contains("rate limit") {
-          return .failure(FetchyFailure(text: "X 触发访问频率限制，已暂停同步", code: "rate_limited"))
-        }
-        if code == 326 || code == 64 {
-          return .failure(FetchyFailure(text: "X 账号需要安全验证", code: "verification_required"))
-        }
-        if code == 32 || code == 239 || msg.lowercased().contains("authenticate") {
-          return .failure(FetchyFailure(text: "X 登录状态已失效", code: "login_expired"))
-        }
-      }
-    }
-
-    let data = json["data"] as? [String: Any] ?? [:]
-    let timeline =
-      ((data["bookmark_timeline_v2"] as? [String: Any])?["timeline"] as? [String: Any])
-      ?? ((data["bookmark_collection_timeline"] as? [String: Any])?["timeline"] as? [String: Any])
-      ?? ((data["bookmark_timeline"] as? [String: Any])?["timeline"] as? [String: Any])
-      ?? [:]
-    let instructions = (timeline["instructions"] as? [[String: Any]]) ?? []
-
-    var items: [[String: Any]] = []
-    var nextCursor: String? = nil
-
-    for instruction in instructions {
-      let entries = (instruction["entries"] as? [[String: Any]]) ?? []
-      for entry in entries {
-        let entryId = (entry["entryId"] as? String) ?? ""
-        let content = entry["content"] as? [String: Any] ?? [:]
-
-        if entryId.hasPrefix("cursor-bottom-")
-          || (content["cursorType"] as? String) == "Bottom"
-        {
-          if let val = content["value"] as? String, !val.isEmpty {
-            nextCursor = val
-          }
-          continue
-        }
-
-        guard let itemContent = content["itemContent"] as? [String: Any],
-          let tweetResults = itemContent["tweet_results"] as? [String: Any],
-          var result = tweetResults["result"] as? [String: Any]
-        else { continue }
-
-        if let inner = result["tweet"] as? [String: Any] {
-          result = inner
-        }
-
-        let restId = (result["rest_id"] as? String) ?? ""
-        guard !restId.isEmpty else { continue }
-
-        let legacy = result["legacy"] as? [String: Any] ?? [:]
-        let coreUser =
-          (((result["core"] as? [String: Any])?["user_results"] as? [String: Any])?["result"]
-          as? [String: Any]) ?? [:]
-        let userLegacy = coreUser["legacy"] as? [String: Any] ?? [:]
-        let userCore = coreUser["core"] as? [String: Any] ?? [:]
-        let screenName =
-          (userLegacy["screen_name"] as? String) ?? (userCore["screen_name"] as? String) ?? ""
-        let displayName = (userLegacy["name"] as? String) ?? (userCore["name"] as? String) ?? ""
-        let author = !displayName.isEmpty
-          ? (screenName.isEmpty ? displayName : "\(displayName) @\(screenName)")
-          : (screenName.isEmpty ? "" : "@\(screenName)")
-
-        let noteTweetText =
-          ((((result["note_tweet"] as? [String: Any])?["note_tweet_results"] as? [String: Any])?[
-            "result"] as? [String: Any])?["text"] as? String) ?? ""
-        let fullText =
-          !noteTweetText.isEmpty ? noteTweetText : ((legacy["full_text"] as? String) ?? "")
-
-        let articleResult =
-          (((result["article"] as? [String: Any])?["article_results"] as? [String: Any])?[
-            "result"] as? [String: Any])
-        let articleTitle = (articleResult?["title"] as? String) ?? ""
-        let articlePreview = (articleResult?["preview_text"] as? String) ?? ""
-        let articleCover =
-          (((articleResult?["cover_media"] as? [String: Any])?["media_info"] as? [String: Any])?[
-            "original_img_url"] as? String)
-
-        let extEntities = legacy["extended_entities"] as? [String: Any] ?? [:]
-        let media = (extEntities["media"] as? [[String: Any]]) ?? []
-        let hasVideo = media.contains {
-          let t = ($0["type"] as? String)?.lowercased() ?? ""
-          return t == "video" || t == "animated_gif"
-        }
-        let mediaCover = media.first?["media_url_https"] as? String
-        let coverUrl = articleCover ?? mediaCover
-
-        let kind: String
-        if !articleTitle.isEmpty {
-          kind = "article"
-        } else if hasVideo {
-          kind = "video"
-        } else if coverUrl != nil {
-          kind = "post"
-        } else {
-          kind = "text"
-        }
-
-        let summary = !articlePreview.isEmpty ? articlePreview : fullText
-        let title: String
-        if !articleTitle.isEmpty {
-          title = articleTitle
-        } else {
-          let firstLine = fullText
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first(where: { !$0.isEmpty }) ?? ""
-          title = String(firstLine.prefix(120))
-        }
-
-        let sourceUrl =
-          screenName.isEmpty
-          ? "https://x.com/i/status/\(restId)"
-          : "https://x.com/\(screenName)/status/\(restId)"
-
-        var item: [String: Any] = [
-          "id": restId,
-          "kind": kind,
-          "title": title,
-          "author": author,
-          "summary": String(summary.prefix(1500)),
-          "sourceUrl": sourceUrl,
-        ]
-        if let coverUrl, coverUrl.hasPrefix("https://") {
-          item["coverUrl"] = coverUrl
-        }
-        if let createdAt = legacy["created_at"] as? String, !createdAt.isEmpty {
-          item["collectedAt"] = createdAt
-        }
-        items.append(item)
-      }
-    }
-
-    let folder = defaultFolderPayload()
-    let hasMore = nextCursor != nil && !items.isEmpty
-    return .success(
-      ParsedCollectionBatch(folder: folder, items: items, nextCursor: nextCursor, hasMore: hasMore))
   }
 }
 
@@ -1590,6 +1464,9 @@ final class CollectionsModel: ObservableObject {
 
   private let commands = LocalCommands()
   private let pageSize = 60
+  private var nextQueryOffset = 0
+  private var queuingDownloadURLs: [String: String] = [:]
+  private var queuingDownloadStartedAt: [String: Date] = [:]
   private var started = false
   private var queryTask: Task<Void, Never>?
   private var searchDebounceTask: Task<Void, Never>?
@@ -1766,8 +1643,9 @@ final class CollectionsModel: ObservableObject {
 
   func reloadItems(reset: Bool, keepSelection: Bool = false) async {
     queryTask?.cancel()
-    let offset = reset ? 0 : items.count
+    let offset = reset ? 0 : max(nextQueryOffset, items.count)
     if reset {
+      nextQueryOffset = 0
       loadingItems = true
     } else {
       loadingMore = true
@@ -1813,6 +1691,11 @@ final class CollectionsModel: ObservableObject {
       guard !Task.isCancelled else { return }
       let fetched = (res["items"] as? [[String: Any]] ?? []).compactMap(CollectionItem.init)
       self.totalMatchingItems = (res["total"] as? NSNumber)?.intValue ?? fetched.count
+      if let nextOff = (res["nextOffset"] as? NSNumber)?.intValue {
+        self.nextQueryOffset = nextOff
+      } else {
+        self.nextQueryOffset = offset + fetched.count
+      }
 
       if reset {
         self.items = fetched
@@ -1820,6 +1703,12 @@ final class CollectionsModel: ObservableObject {
         let existing = Set(self.items.map(\.key))
         let unique = fetched.filter { !existing.contains($0.key) }
         self.items.append(contentsOf: unique)
+      }
+
+      for fetchedItem in fetched where fetchedItem.archived {
+        self.queuingDownloadKeys.remove(fetchedItem.key)
+        self.queuingDownloadURLs.removeValue(forKey: fetchedItem.key)
+        self.queuingDownloadStartedAt.removeValue(forKey: fetchedItem.key)
       }
 
       if !keepSelection, let currentKey = self.selectedItemKey,
@@ -1831,6 +1720,8 @@ final class CollectionsModel: ObservableObject {
         updated.archived
       {
         self.queuingDownloadKeys.remove(currentKey)
+        self.queuingDownloadURLs.removeValue(forKey: currentKey)
+        self.queuingDownloadStartedAt.removeValue(forKey: currentKey)
       }
     }
     queryTask = task
@@ -2030,6 +1921,8 @@ final class CollectionsModel: ObservableObject {
   func downloadOriginal(_ item: CollectionItem) async {
     guard !item.archived, !queuingDownloadKeys.contains(item.key) else { return }
     queuingDownloadKeys.insert(item.key)
+    queuingDownloadURLs[item.key] = item.sourceUrl
+    queuingDownloadStartedAt[item.key] = Date()
     do {
       let data = try JSONSerialization.data(withJSONObject: ["key": item.key])
       _ = try await commands.run(["collections-download"], bridge: true, payload: data)
@@ -2037,7 +1930,37 @@ final class CollectionsModel: ObservableObject {
       onToast?("已加入下载队列", .success, nil, nil)
     } catch {
       queuingDownloadKeys.remove(item.key)
+      queuingDownloadURLs.removeValue(forKey: item.key)
+      queuingDownloadStartedAt.removeValue(forKey: item.key)
       onToast?(error.localizedDescription, .error, nil, nil)
+    }
+  }
+
+  func reconcileDownloads(active: [ActiveDownloadItem], failed: [FailedDownloadItem]) {
+    guard !queuingDownloadKeys.isEmpty else { return }
+    let activeKeys = Set(active.map(\.key))
+    let activeUrls = Set(active.compactMap { $0.sourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines) })
+    let failedKeys = Set(failed.map(\.key))
+    let failedUrls = Set(failed.compactMap { $0.sourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines) })
+    let now = Date()
+
+    for key in Array(queuingDownloadKeys) {
+      let item = items.first(where: { $0.key == key })
+        ?? (selectedDetail?.key == key ? selectedDetail : nil)
+      let url = (queuingDownloadURLs[key] ?? item?.sourceUrl ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let isArchived = item?.archived ?? false
+      let isFailed = failedKeys.contains(key) || (!url.isEmpty && failedUrls.contains(url))
+      let isActive = activeKeys.contains(key) || (!url.isEmpty && activeUrls.contains(url))
+      let startedAt = queuingDownloadStartedAt[key]
+      let expiredWithoutActive =
+        !isActive && (startedAt.map { now.timeIntervalSince($0) > 2.5 } ?? true)
+
+      if isArchived || isFailed || expiredWithoutActive {
+        queuingDownloadKeys.remove(key)
+        queuingDownloadURLs.removeValue(forKey: key)
+        queuingDownloadStartedAt.removeValue(forKey: key)
+      }
     }
   }
 
@@ -2191,6 +2114,7 @@ final class CollectionsModel: ObservableObject {
       folderUrl: folder?.url,
       folderId: folder?.folderId,
       folderName: folder?.name,
+      backfillCursor: folder?.backfillCursor,
       commands: commands)
     activeRunner = runner
     let outcome = await runner.run()
@@ -2223,7 +2147,10 @@ final class CollectionsModel: ObservableObject {
         return .tripped(reason: reason, message: msg)
       }
       let added = (res["added"] as? NSNumber)?.intValue ?? 0
-      let pages = (res["pages"] as? NSNumber)?.intValue ?? 0
+      let pages =
+        (res["pagesRead"] as? NSNumber)?.intValue
+        ?? (res["pages"] as? NSNumber)?.intValue
+        ?? 0
       return .synced(added: added, pages: pages)
     } catch {
       let failure = error as? FetchyFailure
@@ -2284,21 +2211,21 @@ struct CollectionsView: View {
         Task { await model.loadDirectory() }
       }
     }
+    .onChange(of: app.downloads.revision) { _, _ in
+      model.reconcileDownloads(active: app.downloads.active, failed: app.downloads.failed)
+    }
     .onChange(of: app.focusSearchToken) { _, _ in
-      if app.pane == .collections {
-        searchFocused = true
-      }
+      guard app.pane == .collections else { return }
+      searchFocused = true
     }
     .onChange(of: app.quickLookToken) { _, _ in
-      if app.pane == .collections {
-        model.handleQuickLookShortcut()
-      }
+      guard app.pane == .collections else { return }
+      model.handleQuickLookShortcut()
     }
     .onChange(of: app.toggleInspectorToken) { _, _ in
-      if app.pane == .collections {
-        withAnimation(.snappy(duration: 0.2)) {
-          model.toggleInspectorFromShortcut()
-        }
+      guard app.pane == .collections else { return }
+      withAnimation(.snappy(duration: 0.2)) {
+        model.toggleInspectorFromShortcut()
       }
     }
     .sheet(item: $model.quickPreviewItem) { item in

@@ -239,6 +239,7 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 
 	const store = resolveStore(customStore);
 	const storeOpts = values.root ? {root: values.root} : {};
+	const readStoreOpts = {...storeOpts, readOnly: true};
 	const human = isHumanOutput(values.json);
 
 	switch (sub) {
@@ -246,7 +247,7 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 			if (arg1) throw problem('invalid_arguments', 'fetchy collections list 不接受位置参数。');
 			const platform = values.platform?.trim() || undefined;
 			const raw = await store.listCollectionFolders({
-				...storeOpts,
+				...readStoreOpts,
 				...(platform ? {platform} : {}),
 			});
 			const platforms = Array.isArray(raw?.platforms) ? raw.platforms : [];
@@ -255,19 +256,27 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 						(p) => String(p?.platform ?? '').toLowerCase() === platform.toLowerCase(),
 					)
 				: platforms;
+			const hasPerPlatformRecent = filtered.every((p) => Number.isFinite(p?.recentCount));
+			const recentCount = platform
+				? hasPerPlatformRecent
+					? filtered.reduce((sum, p) => sum + Number(p.recentCount), 0)
+					: platforms.length === filtered.length
+						? (raw?.recentCount ?? 0)
+						: 0
+				: (raw?.recentCount ?? 0);
 			const output = {
 				platforms: filtered,
 				totalItems: platform
 					? filtered.reduce((sum, p) => sum + (Number(p?.totalItems) || 0), 0)
 					: (raw?.totalItems ?? filtered.reduce((sum, p) => sum + (Number(p?.totalItems) || 0), 0)),
-				recentCount: raw?.recentCount ?? 0,
+				recentCount,
 			};
 			emit(human ? formatCollectionsList(output) : JSON.stringify(output, null, 2));
 			return output;
 		}
 
 		case 'search': {
-			const limit = parseOptionalInt(values.limit, 'limit', {min: 1, max: 500});
+			const limit = parseOptionalInt(values.limit, 'limit', {min: 1, max: 500}) ?? 20;
 			const offset = parseOptionalInt(values.offset, 'offset', {min: 0, max: 100_000});
 			const filters = {
 				...(arg1 ? {query: arg1} : {}),
@@ -278,10 +287,10 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 				...(values.tag ? {tag: values.tag.trim()} : {}),
 				...(values.recent ? {scope: 'recent'} : {}),
 				...(values.archived ? {archivedOnly: true} : {}),
-				...(limit !== undefined ? {limit} : {}),
+				limit,
 				...(offset !== undefined ? {offset} : {}),
 			};
-			const output = await store.queryCollectionItems(filters, storeOpts);
+			const output = await store.queryCollectionItems(filters, readStoreOpts);
 			emit(human ? formatCollectionsSearch(output) : JSON.stringify(output, null, 2));
 			return output;
 		}
@@ -290,7 +299,7 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 			if (!arg1) {
 				throw problem('invalid_arguments', '用法: fetchy collections show <platform:id> [--json]');
 			}
-			const item = await store.getCollectionItem(arg1, storeOpts);
+			const item = await store.getCollectionItem(arg1, readStoreOpts);
 			if (!item) throw problem('not_found', `未找到收藏条目: ${arg1}`);
 			emit(human ? formatCollectionDetail(item) : JSON.stringify(item, null, 2));
 			return item;
@@ -321,7 +330,7 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 
 		case 'status': {
 			if (arg1) throw problem('invalid_arguments', 'fetchy collections status 不接受位置参数。');
-			const output = await store.getSyncStatus(storeOpts);
+			const output = await store.getSyncStatus(readStoreOpts);
 			emit(human ? formatSyncStatus(output) : JSON.stringify(output, null, 2));
 			return output;
 		}
@@ -357,6 +366,21 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 						}),
 					{fromBrowser: values['from-browser']},
 				);
+			}
+			if (output?.ok === false) {
+				if (human) {
+					const detail = output.message || output.reason || 'sync_failed';
+					const prefix = output.circuitBroken
+						? '✗ B站收藏索引同步已熔断暂停'
+						: output.inCooldown
+							? '✗ B站收藏索引同步处于冷却期'
+							: '✗ B站收藏索引同步未完成';
+					emit(`${prefix}（${detail}）`);
+				} else {
+					emit(JSON.stringify(output, null, 2));
+				}
+				process.exitCode = 1;
+				return output;
 			}
 			if (human) {
 				const synced = output?.syncedItems ?? output?.itemsSynced ?? output?.added ?? 0;

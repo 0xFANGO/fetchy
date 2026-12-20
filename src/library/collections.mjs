@@ -2,11 +2,13 @@ import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {discoverBilibiliFolders, readBilibiliPage} from './bilibili.mjs';
 import {displayTitle, keyFor, publicUrl, workFile} from './content.mjs';
-import {openLibrary, problem, transaction} from './storage.mjs';
+import {hasTable, openLibrary, openLibraryReadOnly, problem, transaction} from './storage.mjs';
 
 export const DEFAULT_SYNC_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_MAX_INCREMENTAL_PAGES = 5;
 export const DEFAULT_MAX_BACKFILL_PAGES = 3;
+export const MAX_ALLOWED_PAGES = 10;
+export const DEFAULT_MAX_TOTAL_PAGES = 10;
 export const HUMAN_DELAY_MIN_MS = 2000;
 export const HUMAN_DELAY_MAX_MS = 5000;
 
@@ -20,8 +22,16 @@ const AUTH_FAILURE_REASONS = new Set([
 	'access_restricted',
 ]);
 const SENSITIVE_QUERY_PARAM_RE =
-	/^(?:.*token.*|auth.*|sig(?:nature)?|sign|secret|cookie|session|credential|api[_-]?key|access[_-]?key|x-amz-.*|ossaccesskeyid|policy|ticket|pwd|password)$/i;
-const SENSITIVE_META_KEY_RE = /token|cookie|auth|secret|sig|password|session|credential|header/i;
+	/^(?:.*(?:token|secret|cookie|session|credential|password|passwd|auth|signature).*|(?:.*[_-])?(?:sig|sign)(?:[_-].*)?|x-(?:amz|goog|oss|cos|bce|qiniu)-.*|ossaccesskeyid|api[_-]?key|access[_-]?key|key[_-]?pair[_-]?id|policy|expires?|wstime|ticket|pwd|sessdata|bili_jct|ct0|web_session)$/i;
+const SENSITIVE_META_KEY_RE =
+	/(?:token|cookie|auth|secret|signature|password|passwd|session|credential|header|sessdata|bili_jct|ct0|wssecret|wstime|policy|key[_-]?pair[_-]?id|x-(?:amz|goog|oss|cos|bce|qiniu)-|(?:^|[_-])(?:sig|sign|pwd|expires?)(?:$|[_-]))/i;
+const SENSITIVE_VALUE_RE =
+	/(?:\b(?:sessdata|bili_jct|auth_token|web_session|ct0|wssecret|wstime|x-goog-signature|x-amz-signature|x-amz-credential|x-amz-security-token|set-cookie|authorization|key-pair-id)\s*[:=]|\bbearer\s+[A-Za-z0-9._~+/-]{8,})/i;
+const SAFE_FOLDER_QUERY_PARAMS = Object.freeze({
+	xiaohongshu: ['tab', 'subTab', 'board_id'],
+	bilibili: ['fid'],
+	default: ['fid', 'tab', 'subTab'],
+});
 
 export const COLLECTION_PLATFORMS = Object.freeze([
 	Object.freeze({
@@ -113,11 +123,38 @@ export function sanitizeCoverUrl(raw) {
 	return href.length <= 4096 ? href : null;
 }
 
-function sanitizeFolderUrl(raw) {
-	if (typeof raw !== 'string' || !raw.trim()) return null;
-	const cleaned = publicUrl(raw.trim());
-	if (!cleaned || !cleaned.startsWith('https://')) return null;
-	return cleaned;
+export function sanitizeFolderUrl(raw, platform = '') {
+	if (typeof raw !== 'string') return null;
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 4096) return null;
+	let u;
+	try {
+		u = new URL(trimmed);
+	} catch {
+		return null;
+	}
+	if (u.protocol !== 'https:' || u.username || u.password) return null;
+	const host = u.hostname.toLowerCase();
+	let allowed = SAFE_FOLDER_QUERY_PARAMS.default;
+	if (
+		platform === 'xiaohongshu' ||
+		host === 'xiaohongshu.com' ||
+		host.endsWith('.xiaohongshu.com')
+	) {
+		allowed = SAFE_FOLDER_QUERY_PARAMS.xiaohongshu;
+	} else if (platform === 'bilibili' || host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
+		allowed = SAFE_FOLDER_QUERY_PARAMS.bilibili;
+	}
+	const qs = new URLSearchParams();
+	for (const name of allowed) {
+		const value = u.searchParams.get(name);
+		if (value && /^[A-Za-z0-9_-]{1,128}$/.test(value) && !SENSITIVE_QUERY_PARAM_RE.test(name)) {
+			qs.set(name, value);
+		}
+	}
+	u.hash = '';
+	u.search = qs.toString();
+	return u.href.length <= 4096 ? u.href : null;
 }
 
 function defaultSourceUrl(platform, itemId) {
@@ -138,15 +175,67 @@ function sanitizeSourceUrl(raw, platform, itemId) {
 	return fallback;
 }
 
+function sanitizeUrlInMeta(rawUrl) {
+	let u;
+	try {
+		u = new URL(rawUrl);
+	} catch {
+		return null;
+	}
+	if (!['http:', 'https:'].includes(u.protocol)) return null;
+	u.username = '';
+	u.password = '';
+	u.hash = '';
+	for (const key of Array.from(u.searchParams.keys())) {
+		if (SENSITIVE_QUERY_PARAM_RE.test(key)) u.searchParams.delete(key);
+	}
+	return u.href.slice(0, 512);
+}
+
+function sanitizeMetaValue(value, depth) {
+	if (value === null || typeof value === 'boolean') return value;
+	if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (!trimmed) return '';
+		if (/^https?:\/\/\S+$/i.test(trimmed)) {
+			const cleanedUrl = sanitizeUrlInMeta(trimmed);
+			if (!cleanedUrl || SENSITIVE_VALUE_RE.test(cleanedUrl)) return undefined;
+			return cleanedUrl;
+		}
+		if (SENSITIVE_VALUE_RE.test(trimmed)) return undefined;
+		const scrubbed = trimmed.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+			const cleaned = sanitizeUrlInMeta(match);
+			return cleaned ?? '';
+		});
+		if (SENSITIVE_VALUE_RE.test(scrubbed)) return undefined;
+		return scrubbed.slice(0, 512);
+	}
+	if (depth >= 4) return undefined;
+	if (Array.isArray(value)) {
+		const out = [];
+		for (const item of value.slice(0, 32)) {
+			const cleaned = sanitizeMetaValue(item, depth + 1);
+			if (cleaned !== undefined) out.push(cleaned);
+		}
+		return out;
+	}
+	if (typeof value === 'object') {
+		const out = {};
+		for (const [k, v] of Object.entries(value)) {
+			if (SENSITIVE_META_KEY_RE.test(k)) continue;
+			const cleaned = sanitizeMetaValue(v, depth + 1);
+			if (cleaned !== undefined) out[k] = cleaned;
+		}
+		return out;
+	}
+	return undefined;
+}
+
 function sanitizeRawMeta(meta) {
 	if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
-	const out = {};
-	for (const [k, v] of Object.entries(meta)) {
-		if (SENSITIVE_META_KEY_RE.test(k)) continue;
-		if (typeof v === 'string') out[k] = v.slice(0, 512);
-		else if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
-		else if (typeof v === 'boolean' || v === null) out[k] = v;
-	}
+	const out = sanitizeMetaValue(meta, 0);
+	if (!out || typeof out !== 'object' || Array.isArray(out)) return {};
 	const json = JSON.stringify(out);
 	return json.length <= 4096 ? out : {};
 }
@@ -240,7 +329,31 @@ function writeSyncFailure(db, platform, {reason, message, cooldownMs}, now) {
 	return formatSyncState(platform, row, now.ms);
 }
 
-function writeSyncSuccess(db, platform, {added, pages, cooldownMs}, now) {
+function writeSyncSuccess(db, platform, {added, pages, cooldownMs, syncStartedAt, force}, now) {
+	const existing = db
+		.prepare(
+			'SELECT status, reason, message, cooldown_until, circuit_broken, updated_at FROM collection_sync_state WHERE platform = ?',
+		)
+		.get(platform);
+	if (existing && Number(existing.circuit_broken) === 1) {
+		const existingMs = Date.parse(existing.updated_at ?? '');
+		const startedMs = syncStartedAt ? Date.parse(syncStartedAt) : now.ms;
+		const trippedAfterStart =
+			Number.isFinite(existingMs) &&
+			Number.isFinite(startedMs) &&
+			(existingMs > startedMs || (!force && existingMs >= startedMs));
+		if (trippedAfterStart || !force) {
+			return {
+				cooldownUntil: existing.cooldown_until ?? null,
+				circuitBroken: true,
+				preservedBreaker: true,
+				status: existing.status ?? 'cooldown',
+				reason: existing.reason ?? 'circuit_broken',
+				message: existing.message ?? '',
+			};
+		}
+	}
+
 	const duration =
 		typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) && cooldownMs > 0
 			? cooldownMs
@@ -263,7 +376,14 @@ function writeSyncSuccess(db, platform, {added, pages, cooldownMs}, now) {
 			circuit_broken = 0,
 			updated_at = excluded.updated_at`,
 	).run(platform, now.iso, now.iso, cooldownUntil, added, pages, now.iso);
-	return cooldownUntil;
+	return {
+		cooldownUntil,
+		circuitBroken: false,
+		preservedBreaker: false,
+		status: 'ok',
+		reason: null,
+		message: '',
+	};
 }
 
 function hydrateItem(root, row, folderList, {detailed = false} = {}) {
@@ -312,9 +432,14 @@ function hydrateItem(root, row, folderList, {detailed = false} = {}) {
 					fullPath: a.path ? path.join(root, a.path) : null,
 				}))
 			: [];
-		item.rawMeta = parseJsonObject(row.raw_meta);
+		item.rawMeta = sanitizeRawMeta(parseJsonObject(row.raw_meta));
 	}
 	return item;
+}
+
+async function openForRead(options = {}) {
+	if (options.readOnly === true) return openLibraryReadOnly(options);
+	return openLibrary(options);
 }
 
 function loadItemFoldersMap(db, keys) {
@@ -350,8 +475,50 @@ function isRecentRow(row, cutoffIso) {
 export async function listCollectionFolders(options = {}) {
 	const now = nowTimestamp(options);
 	const cutoffIso = new Date(now.ms - RECENT_WINDOW_MS).toISOString();
-	const ctx = await openLibrary(options);
+	const filterPlatform =
+		typeof options.platform === 'string' &&
+		options.platform.trim() &&
+		options.platform.trim().toLowerCase() !== 'all'
+			? options.platform.trim().toLowerCase()
+			: null;
+
+	const buildEmptyResult = () => {
+		const basePlatforms = COLLECTION_PLATFORMS.map((p) => {
+			const state = formatSyncState(p.platform, null, now.ms);
+			return {
+				platform: state.platform,
+				label: state.label,
+				status: state.status,
+				reason: state.reason,
+				message: state.message,
+				lastSyncAt: state.lastSyncAt,
+				lastSuccessAt: state.lastSuccessAt,
+				cooldownUntil: state.cooldownUntil,
+				inCooldown: state.inCooldown,
+				circuitBroken: state.circuitBroken,
+				totalItems: 0,
+				recentCount: 0,
+				folders: [],
+			};
+		});
+		const platforms = filterPlatform
+			? basePlatforms.filter((p) => p.platform === filterPlatform)
+			: basePlatforms;
+		return {platforms, totalItems: 0, recentCount: 0};
+	};
+
+	const ctx = await openForRead(options);
+	if (!ctx) return buildEmptyResult();
 	try {
+		if (
+			options.readOnly === true &&
+			(!hasTable(ctx.db, 'collection_items') ||
+				!hasTable(ctx.db, 'collection_folders') ||
+				!hasTable(ctx.db, 'collection_sync_state'))
+		) {
+			return buildEmptyResult();
+		}
+
 		const syncRows = ctx.db.prepare('SELECT * FROM collection_sync_state').all();
 		const syncByPlatform = new Map(syncRows.map((r) => [r.platform, r]));
 
@@ -385,6 +552,13 @@ export async function listCollectionFolders(options = {}) {
 			.all();
 		const countsByPlatform = new Map(countRows.map((r) => [r.platform, Number(r.n)]));
 
+		const recentRows = ctx.db
+			.prepare(
+				'SELECT platform, COUNT(*) AS n FROM collection_items WHERE first_seen_at >= ? OR (collected_at IS NOT NULL AND collected_at >= ?) GROUP BY platform',
+			)
+			.all(cutoffIso, cutoffIso);
+		const recentByPlatform = new Map(recentRows.map((r) => [r.platform, Number(r.n)]));
+
 		const orderedPlatforms = COLLECTION_PLATFORMS.map((p) => p.platform);
 		const seen = new Set(orderedPlatforms);
 		for (const p of [
@@ -398,7 +572,7 @@ export async function listCollectionFolders(options = {}) {
 			}
 		}
 
-		const platforms = orderedPlatforms.map((platform) => {
+		const allPlatforms = orderedPlatforms.map((platform) => {
 			const state = formatSyncState(platform, syncByPlatform.get(platform), now.ms);
 			return {
 				platform: state.platform,
@@ -412,20 +586,26 @@ export async function listCollectionFolders(options = {}) {
 				inCooldown: state.inCooldown,
 				circuitBroken: state.circuitBroken,
 				totalItems: countsByPlatform.get(platform) ?? 0,
+				recentCount: recentByPlatform.get(platform) ?? 0,
 				folders: foldersByPlatform.get(platform) ?? [],
 			};
 		});
 
-		const totalItems = Number(
-			ctx.db.prepare('SELECT COUNT(*) AS n FROM collection_items').get()?.n ?? 0,
-		);
-		const recentCount = Number(
-			ctx.db
-				.prepare(
-					'SELECT COUNT(*) AS n FROM collection_items WHERE first_seen_at >= ? OR (collected_at IS NOT NULL AND collected_at >= ?)',
-				)
-				.get(cutoffIso, cutoffIso)?.n ?? 0,
-		);
+		const platforms = filterPlatform
+			? allPlatforms.filter((p) => p.platform.toLowerCase() === filterPlatform)
+			: allPlatforms;
+		const totalItems = filterPlatform
+			? platforms.reduce((sum, p) => sum + p.totalItems, 0)
+			: Number(ctx.db.prepare('SELECT COUNT(*) AS n FROM collection_items').get()?.n ?? 0);
+		const recentCount = filterPlatform
+			? platforms.reduce((sum, p) => sum + p.recentCount, 0)
+			: Number(
+					ctx.db
+						.prepare(
+							'SELECT COUNT(*) AS n FROM collection_items WHERE first_seen_at >= ? OR (collected_at IS NOT NULL AND collected_at >= ?)',
+						)
+						.get(cutoffIso, cutoffIso)?.n ?? 0,
+				);
 
 		return {platforms, totalItems, recentCount};
 	} finally {
@@ -436,8 +616,24 @@ export async function listCollectionFolders(options = {}) {
 export async function queryCollectionItems(filters = {}, options = {}) {
 	const now = nowTimestamp(options);
 	const cutoffIso = new Date(now.ms - RECENT_WINDOW_MS).toISOString();
-	const ctx = await openLibrary(options);
+	const rawOffset = Number(filters.offset);
+	const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+	const rawLimit = Number(filters.limit);
+	const limit =
+		Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 50;
+
+	const ctx = await openForRead(options);
+	if (!ctx) return {total: 0, offset, limit, items: []};
 	try {
+		if (
+			options.readOnly === true &&
+			(!hasTable(ctx.db, 'collection_items') ||
+				!hasTable(ctx.db, 'collection_folders') ||
+				!hasTable(ctx.db, 'collection_folder_items'))
+		) {
+			return {total: 0, offset, limit, items: []};
+		}
+
 		const rawQuery = typeof filters.query === 'string' ? filters.query.trim().toLowerCase() : '';
 		const platform =
 			typeof filters.platform === 'string' && filters.platform.trim() && filters.platform !== 'all'
@@ -468,11 +664,6 @@ export async function queryCollectionItems(filters = {}, options = {}) {
 			typeof filters.sort === 'string' && filters.sort.trim()
 				? filters.sort.trim().toLowerCase()
 				: 'newest';
-		const rawOffset = Number(filters.offset);
-		const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
-		const rawLimit = Number(filters.limit);
-		const limit =
-			Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 50;
 
 		const where = [];
 		const params = [];
@@ -505,10 +696,11 @@ export async function queryCollectionItems(filters = {}, options = {}) {
 			}
 		}
 
-		const sql = `SELECT DISTINCT ci.*, w.record AS work_record, ${selectPosition}
+		const hasWorks = hasTable(ctx.db, 'works');
+		const sql = `SELECT DISTINCT ci.*, ${hasWorks ? 'w.record AS work_record' : 'NULL AS work_record'}, ${selectPosition}
 			FROM collection_items ci
 			${joinFolder}
-			LEFT JOIN works w ON w.key = ci.key
+			${hasWorks ? 'LEFT JOIN works w ON w.key = ci.key' : ''}
 			${where.length ? 'WHERE ' + where.join(' AND ') : ''}
 			ORDER BY COALESCE(ci.collected_at, ci.first_seen_at, ci.updated_at) DESC, ci.updated_at DESC, ci.rowid DESC`;
 
@@ -586,13 +778,23 @@ export async function queryCollectionItems(filters = {}, options = {}) {
 
 export async function getCollectionItem(key, options = {}) {
 	if (typeof key !== 'string' || !key.trim()) return null;
-	const ctx = await openLibrary(options);
+	const ctx = await openForRead(options);
+	if (!ctx) return null;
 	try {
+		if (
+			options.readOnly === true &&
+			(!hasTable(ctx.db, 'collection_items') ||
+				!hasTable(ctx.db, 'collection_folders') ||
+				!hasTable(ctx.db, 'collection_folder_items'))
+		) {
+			return null;
+		}
+		const hasWorks = hasTable(ctx.db, 'works');
 		const row = ctx.db
 			.prepare(
-				`SELECT ci.*, w.record AS work_record
+				`SELECT ci.*, ${hasWorks ? 'w.record AS work_record' : 'NULL AS work_record'}
 				 FROM collection_items ci
-				 LEFT JOIN works w ON w.key = ci.key
+				 ${hasWorks ? 'LEFT JOIN works w ON w.key = ci.key' : ''}
 				 WHERE ci.key = ?`,
 			)
 			.get(key.trim());
@@ -717,8 +919,17 @@ export async function clearSyncCircuitBreaker(platformInput, options = {}) {
 
 export async function getSyncStatus(options = {}) {
 	const now = nowTimestamp(options);
-	const ctx = await openLibrary(options);
+	const buildEmpty = () => {
+		const platforms = COLLECTION_PLATFORMS.map((p) => formatSyncState(p.platform, null, now.ms));
+		const byPlatform = Object.fromEntries(platforms.map((s) => [s.platform, s]));
+		return {platforms, byPlatform};
+	};
+	const ctx = await openForRead(options);
+	if (!ctx) return buildEmpty();
 	try {
+		if (options.readOnly === true && !hasTable(ctx.db, 'collection_sync_state')) {
+			return buildEmpty();
+		}
 		const rows = ctx.db.prepare('SELECT * FROM collection_sync_state').all();
 		const byPlatformRow = new Map(rows.map((r) => [r.platform, r]));
 		const ordered = COLLECTION_PLATFORMS.map((p) => p.platform);
@@ -783,23 +994,34 @@ export async function ingestCollectionPage(payload, options = {}) {
 	const folderId = rawFolder.id.trim().slice(0, 256);
 	const folderKey = `${platform}:${folderId}`;
 	const folderName = boundedText(rawFolder.name || folderId, 512) || folderId;
-	const folderUrl = sanitizeFolderUrl(rawFolder.url);
+	const folderUrl = sanitizeFolderUrl(rawFolder.url, platform);
 	const declaredTotal = finiteNonNegInt(rawFolder.total);
 	const mode = payload.mode === 'backfill' ? 'backfill' : 'incremental';
 	const pageIndex = finiteNonNegInt(payload.pageIndex) ?? 0;
 	const defaultMaxPages =
 		mode === 'backfill' ? DEFAULT_MAX_BACKFILL_PAGES : DEFAULT_MAX_INCREMENTAL_PAGES;
-	const maxPages =
+	const rawMaxPages =
 		Number.isSafeInteger(payload.maxPages) && payload.maxPages > 0
 			? payload.maxPages
 			: defaultMaxPages;
+	const maxPages = Math.min(MAX_ALLOWED_PAGES, rawMaxPages);
 	const hasNextCursor =
 		payload.nextCursor !== null &&
 		payload.nextCursor !== undefined &&
 		String(payload.nextCursor).trim() !== '';
-	const nextCursor = hasNextCursor ? String(payload.nextCursor).trim() : null;
+	const explicitNextCursor = hasNextCursor ? String(payload.nextCursor).trim() : null;
+	const nextCursor =
+		explicitNextCursor ??
+		(payload.hasMore === true && payload.items.length > 0 ? `dom:page-${pageIndex + 1}` : null);
+	const resumeCursor =
+		typeof payload.resumeCursor === 'string' && payload.resumeCursor.trim()
+			? payload.resumeCursor.trim()
+			: null;
+	const force = payload.force === true || options.force === true;
 
 	const now = nowTimestamp(options);
+	const syncStartedAt =
+		parseIsoDate(payload.syncStartedAt ?? options.syncStartedAt ?? null) ?? now.iso;
 	const ctx = await openLibrary(options);
 	try {
 		return transaction(ctx.db, () => {
@@ -816,18 +1038,28 @@ export async function ingestCollectionPage(payload, options = {}) {
 				existingMemberCount,
 			);
 			const expectedTotal = declaredTotal ?? finiteNonNegInt(existingFolder?.total) ?? 0;
+			const hasCursor =
+				payload.cursor !== null &&
+				payload.cursor !== undefined &&
+				String(payload.cursor).trim() !== '';
+			const expectedMoreOnNonZeroPage =
+				pageIndex > 0 &&
+				(payload.hasMore === true ||
+					payload.expectMore === true ||
+					hasCursor ||
+					(expectedTotal > 0 && existingMemberCount < expectedTotal));
 
 			if (
-				pageIndex === 0 &&
 				payload.items.length === 0 &&
-				(previousItemCount > 0 || expectedTotal > 0)
+				((pageIndex === 0 && (previousItemCount > 0 || expectedTotal > 0)) ||
+					expectedMoreOnNonZeroPage)
 			) {
 				const failureState = writeSyncFailure(
 					ctx.db,
 					platform,
 					{
 						reason: 'empty_anomaly',
-						message: `Unexpected empty collection page for ${folderKey} (expected ${Math.max(previousItemCount, expectedTotal)} items).`,
+						message: `Unexpected empty collection page for ${folderKey} (page ${pageIndex}, expected ${Math.max(previousItemCount, expectedTotal)} items).`,
 						cooldownMs: options.cooldownMs,
 					},
 					now,
@@ -866,6 +1098,38 @@ export async function ingestCollectionPage(payload, options = {}) {
 				} catch {
 					skipped++;
 				}
+			}
+
+			if (payload.items.length > 0 && normalizedItems.length === 0) {
+				const failureState = writeSyncFailure(
+					ctx.db,
+					platform,
+					{
+						reason: 'empty_anomaly',
+						message: `All ${payload.items.length} collection items failed validation for ${folderKey}.`,
+						cooldownMs: options.cooldownMs,
+					},
+					now,
+				);
+				return {
+					ok: false,
+					anomaly: 'empty_anomaly',
+					circuitBroken: true,
+					platform,
+					folderKey,
+					mode,
+					pageIndex,
+					maxPages,
+					added: 0,
+					updated: 0,
+					skipped,
+					hitAnchor: false,
+					reachedPageCap: false,
+					shouldContinue: false,
+					nextCursor: null,
+					cooldownUntil: failureState.cooldownUntil,
+					message: failureState.message,
+				};
 			}
 
 			const existingMemberStmt = ctx.db.prepare(
@@ -957,14 +1221,25 @@ export async function ingestCollectionPage(payload, options = {}) {
 			let backfillCursor = existingFolder?.backfill_cursor ?? null;
 			let backfillComplete = existingFolder?.backfill_complete ? 1 : 0;
 
+			const isBackfillFastForward =
+				mode === 'backfill' &&
+				Boolean(resumeCursor) &&
+				added === 0 &&
+				updated > 0 &&
+				Boolean(nextCursor) &&
+				existingFolder?.backfill_cursor === resumeCursor &&
+				nextCursor !== resumeCursor;
+
 			if (!nextCursor) {
 				if (mode === 'backfill' || !hitAnchor) {
 					backfillCursor = null;
 					backfillComplete = 1;
 				}
 			} else if (mode === 'backfill') {
-				backfillCursor = nextCursor;
-				backfillComplete = 0;
+				if (!isBackfillFastForward) {
+					backfillCursor = nextCursor;
+					backfillComplete = 0;
+				}
 			} else if (!hitAnchor) {
 				backfillCursor = nextCursor;
 				backfillComplete = 0;
@@ -1009,12 +1284,46 @@ export async function ingestCollectionPage(payload, options = {}) {
 					now.iso,
 				);
 
-			const cooldownUntil = writeSyncSuccess(
+			const syncOutcome = writeSyncSuccess(
 				ctx.db,
 				platform,
-				{added, pages: pageIndex + 1, cooldownMs: options.cooldownMs},
+				{
+					added,
+					pages: pageIndex + 1,
+					cooldownMs: options.cooldownMs,
+					syncStartedAt,
+					force,
+				},
 				now,
 			);
+
+			if (syncOutcome.circuitBroken) {
+				return {
+					ok: false,
+					anomaly: syncOutcome.reason || 'circuit_broken',
+					reason: syncOutcome.reason || 'circuit_broken',
+					status: syncOutcome.status || 'cooldown',
+					message: syncOutcome.message || 'Sync circuit breaker is active.',
+					circuitBroken: true,
+					platform,
+					folderKey,
+					mode,
+					pageIndex,
+					maxPages,
+					added,
+					updated,
+					skipped,
+					itemCount,
+					hitAnchor,
+					reachedPageCap,
+					shouldContinue: false,
+					nextCursor,
+					backfillCursor,
+					backfillComplete: Boolean(backfillComplete),
+					anchorId,
+					cooldownUntil: syncOutcome.cooldownUntil,
+				};
+			}
 
 			return {
 				ok: true,
@@ -1036,7 +1345,7 @@ export async function ingestCollectionPage(payload, options = {}) {
 				backfillCursor,
 				backfillComplete: Boolean(backfillComplete),
 				anchorId,
-				cooldownUntil,
+				cooldownUntil: syncOutcome.cooldownUntil,
 			};
 		});
 	} finally {
@@ -1087,19 +1396,25 @@ function classifyBilibiliError(error) {
 }
 
 export async function syncBilibiliCollections(options = {}) {
-	const now = nowTimestamp(options);
+	const startedAt = nowTimestamp(options);
 	const force = options.force === true;
 	const mode = options.mode === 'backfill' ? 'backfill' : 'incremental';
 	const targetFolderId =
 		typeof options.folderId === 'string' && options.folderId.trim()
 			? options.folderId.trim()
 			: null;
-	const maxPages =
+	const rawMaxPages =
 		Number.isSafeInteger(options.maxPages) && options.maxPages > 0
 			? options.maxPages
 			: mode === 'backfill'
 				? DEFAULT_MAX_BACKFILL_PAGES
 				: DEFAULT_MAX_INCREMENTAL_PAGES;
+	const maxPages = Math.min(MAX_ALLOWED_PAGES, rawMaxPages);
+	const rawMaxTotalPages =
+		Number.isSafeInteger(options.maxTotalPages) && options.maxTotalPages > 0
+			? options.maxTotalPages
+			: DEFAULT_MAX_TOTAL_PAGES;
+	const maxTotalPages = Math.min(MAX_ALLOWED_PAGES, rawMaxTotalPages);
 	const discoverFolders = options.discoverFolders ?? discoverBilibiliFolders;
 	const readPage = options.readPage ?? readBilibiliPage;
 	const delayFn =
@@ -1146,6 +1461,7 @@ export async function syncBilibiliCollections(options = {}) {
 
 	const existingFolders = await loadFolderRows();
 	let targetFolders = [];
+	let requestsMade = 0;
 
 	if (mode === 'backfill' && targetFolderId) {
 		const row = existingFolders.get(targetFolderId);
@@ -1167,6 +1483,7 @@ export async function syncBilibiliCollections(options = {}) {
 		let discovered;
 		try {
 			discovered = await discoverFolders(apiOptions);
+			requestsMade++;
 		} catch (error) {
 			if (options.signal?.aborted) throw error;
 			const reason = classifyBilibiliError(error);
@@ -1195,7 +1512,35 @@ export async function syncBilibiliCollections(options = {}) {
 				folders: [],
 			};
 		}
-		targetFolders = Array.isArray(discovered?.folders) ? discovered.folders : [];
+		const discoveredFolders = Array.isArray(discovered?.folders) ? discovered.folders : [];
+		if (discoveredFolders.length === 0 && existingFolders.size > 0) {
+			const failure = await recordSyncFailure(
+				'bilibili',
+				{
+					reason: 'empty_anomaly',
+					message: `Unexpected empty Bilibili folder discovery (previously synced ${existingFolders.size} folders).`,
+					cooldownMs: options.cooldownMs,
+				},
+				options,
+			);
+			return {
+				ok: false,
+				skipped: false,
+				platform: 'bilibili',
+				mode,
+				circuitBroken: true,
+				anomaly: 'empty_anomaly',
+				reason: failure.reason,
+				status: failure.status,
+				message: failure.message,
+				cooldownUntil: failure.cooldownUntil,
+				pagesRead: 0,
+				added: 0,
+				updated: 0,
+				folders: [],
+			};
+		}
+		targetFolders = discoveredFolders;
 		if (targetFolderId) {
 			targetFolders = targetFolders.filter((f) => String(f.id) === targetFolderId);
 		}
@@ -1204,10 +1549,10 @@ export async function syncBilibiliCollections(options = {}) {
 	let totalPagesRead = 0;
 	let totalAdded = 0;
 	let totalUpdated = 0;
-	let requestsMade = 0;
 	const folderResults = [];
 
 	for (const folder of targetFolders) {
+		if (totalPagesRead >= maxTotalPages) break;
 		const fid = String(folder.id);
 		const existingRow = existingFolders.get(fid);
 		let startPage = 1;
@@ -1226,6 +1571,7 @@ export async function syncBilibiliCollections(options = {}) {
 		let backfillComplete = Boolean(existingRow?.backfill_complete);
 
 		for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+			if (totalPagesRead >= maxTotalPages) break;
 			options.signal?.throwIfAborted();
 			if (requestsMade > 0) {
 				const jitter =
@@ -1296,6 +1642,8 @@ export async function syncBilibiliCollections(options = {}) {
 					mode,
 					pageIndex,
 					maxPages,
+					syncStartedAt: startedAt.iso,
+					force,
 				},
 				options,
 			);
@@ -1303,16 +1651,16 @@ export async function syncBilibiliCollections(options = {}) {
 			folderPages++;
 			totalPagesRead++;
 
-			if (ingested.anomaly === 'empty_anomaly') {
+			if (ingested.anomaly === 'empty_anomaly' || ingested.circuitBroken) {
 				return {
 					ok: false,
 					skipped: false,
 					platform: 'bilibili',
 					mode,
 					circuitBroken: true,
-					anomaly: 'empty_anomaly',
-					reason: 'empty_anomaly',
-					status: 'cooldown',
+					anomaly: ingested.anomaly ?? ingested.reason ?? 'circuit_broken',
+					reason: ingested.reason ?? ingested.anomaly ?? 'circuit_broken',
+					status: ingested.status ?? 'cooldown',
 					message: ingested.message,
 					cooldownUntil: ingested.cooldownUntil,
 					pagesRead: totalPagesRead,
@@ -1346,19 +1694,44 @@ export async function syncBilibiliCollections(options = {}) {
 		});
 	}
 
+	const finishedAt = nowTimestamp(options);
 	const ctx = await openLibrary(options);
-	let cooldownUntil;
+	let syncOutcome;
 	try {
-		cooldownUntil = transaction(ctx.db, () =>
+		syncOutcome = transaction(ctx.db, () =>
 			writeSyncSuccess(
 				ctx.db,
 				'bilibili',
-				{added: totalAdded, pages: totalPagesRead, cooldownMs: options.cooldownMs},
-				now,
+				{
+					added: totalAdded,
+					pages: totalPagesRead,
+					cooldownMs: options.cooldownMs,
+					syncStartedAt: startedAt.iso,
+					force,
+				},
+				finishedAt,
 			),
 		);
 	} finally {
 		ctx.db.close();
+	}
+
+	if (syncOutcome.circuitBroken) {
+		return {
+			ok: false,
+			skipped: false,
+			platform: 'bilibili',
+			mode,
+			circuitBroken: true,
+			reason: syncOutcome.reason || 'circuit_broken',
+			status: syncOutcome.status || 'cooldown',
+			message: syncOutcome.message || 'Sync circuit breaker tripped during run.',
+			cooldownUntil: syncOutcome.cooldownUntil,
+			pagesRead: totalPagesRead,
+			added: totalAdded,
+			updated: totalUpdated,
+			folders: folderResults,
+		};
 	}
 
 	return {
@@ -1370,7 +1743,8 @@ export async function syncBilibiliCollections(options = {}) {
 		pagesRead: totalPagesRead,
 		added: totalAdded,
 		updated: totalUpdated,
-		cooldownUntil,
+		reachedTotalPageBudget: totalPagesRead >= maxTotalPages,
+		cooldownUntil: syncOutcome.cooldownUntil,
 		folders: folderResults,
 	};
 }
@@ -1456,7 +1830,20 @@ function parseXiaohongshuIntercepted(url, data) {
 			? payload.note_list
 			: Array.isArray(payload.items)
 				? payload.items
-				: [];
+				: null;
+
+	// Ignore non-notes metadata responses (such as board-list summaries) so they never trip empty_anomaly.
+	if (rawNotes === null) {
+		return {
+			ok: true,
+			ignored: true,
+			platform: 'xiaohongshu',
+			folder,
+			items: [],
+			nextCursor: null,
+			hasMore: false,
+		};
+	}
 
 	const items = [];
 	for (const note of rawNotes) {

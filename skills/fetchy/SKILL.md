@@ -5,7 +5,7 @@ description: Save social videos, audio, posts, web articles, and collection fold
 
 # Fetchy
 
-Fetchy saves videos, audio, social posts, web articles, and collections to a local library and indexes synced bookmarks across platforms (Bilibili, YouTube, Xiaohongshu, Douyin, X, Instagram, and 25+ additional sites).
+Fetchy downloads videos, audio, social posts, web articles, and collections from 30+ platforms (including Bilibili, YouTube, Xiaohongshu, Douyin, X, and Instagram) to a local library, and indexes synced bookmarks for Bilibili, Xiaohongshu, and X.
 
 Always pass `--json` (or run through a pipe) so CLI output is deterministic JSON.
 

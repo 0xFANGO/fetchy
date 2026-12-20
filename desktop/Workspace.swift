@@ -1048,6 +1048,7 @@ struct FailedDownloadItem: Identifiable, Equatable {
   @Published var checkingDependencies = false
   let commands = LocalCommands()
   var onCollectionsStateChanged: (() -> Void)?
+  var onDownloadsUpdated: (([ActiveDownloadItem], [FailedDownloadItem]) -> Void)?
 
   private var pushDebounceTask: Task<Void, Never>?
   private var listenerStarted = false
@@ -1073,14 +1074,20 @@ struct FailedDownloadItem: Identifiable, Equatable {
         return
       }
       if event == "libraryState" || event == "state" {
+        let stateObj = payload["state"] as? [String: Any]
+        let hasCollectionsState =
+          (stateObj?["collectionsState"] != nil) || (payload["collectionsState"] != nil)
+        if hasCollectionsState {
+          self.onCollectionsStateChanged?()
+        }
         let directData =
           (payload["data"] as? [String: Any])
-          ?? ((payload["state"] as? [String: Any])?["libraryState"] as? [String: Any])
+          ?? (stateObj?["libraryState"] as? [String: Any])
         if let data = directData,
           data["active"] != nil || data["stats"] != nil || data["counts"] != nil
         {
           self.applyDownloadsPayload(data)
-        } else {
+        } else if !hasCollectionsState {
           self.scheduleDebouncedRefresh()
         }
       }
@@ -1140,13 +1147,17 @@ struct FailedDownloadItem: Identifiable, Equatable {
     let worksChanged =
       nextStats.total != stats.total || nextStats.kinds != stats.kinds
       || (active.count > nextActive.count)
-    if worksChanged {
-      revision += 1
-      onCollectionsStateChanged?()
-    }
+    let failedChanged = nextFailed != failed
     active = nextActive
     failed = nextFailed
     stats = nextStats
+    if worksChanged || failedChanged {
+      revision += 1
+    }
+    if worksChanged {
+      onCollectionsStateChanged?()
+    }
+    onDownloadsUpdated?(nextActive, nextFailed)
 
     if let dir = (res["downloadsDir"] as? String) ?? (res["outputDir"] as? String), !dir.isEmpty {
       downloadsDir = URL(fileURLWithPath: dir, isDirectory: true)
@@ -1422,6 +1433,9 @@ struct ToastBanner: View {
 
     downloads.onCollectionsStateChanged = { [weak self] in
       self?.collections.handleExternalStateChange()
+    }
+    downloads.onDownloadsUpdated = { [weak self] active, failed in
+      self?.collections.reconcileDownloads(active: active, failed: failed)
     }
     collections.onOpenInBrowser = { [weak self] url in
       self?.open(url)

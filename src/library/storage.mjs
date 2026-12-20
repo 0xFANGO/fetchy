@@ -1,5 +1,5 @@
 import {createRequire} from 'node:module';
-import {mkdir, chmod} from 'node:fs/promises';
+import {mkdir, chmod, stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -19,7 +19,7 @@ export function problem(code, message) {
 	return Object.assign(new Error(message), {code});
 }
 
-function connect(filename) {
+function connect(filename, sqliteOptions) {
 	let DatabaseSync;
 	try {
 		({DatabaseSync} = createRequire(import.meta.url)('node:sqlite'));
@@ -29,7 +29,36 @@ function connect(filename) {
 			'The library requires Node 22.13 or later with node:sqlite.',
 		);
 	}
-	return new DatabaseSync(filename);
+	return sqliteOptions ? new DatabaseSync(filename, sqliteOptions) : new DatabaseSync(filename);
+}
+
+export function hasTable(db, name) {
+	if (!db || typeof name !== 'string' || !name) return false;
+	const row = db
+		.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
+		.get(name);
+	return Boolean(row?.ok);
+}
+
+export async function openLibraryReadOnly(options) {
+	const root = libraryRoot(options);
+	const filename = path.join(root, 'library.sqlite');
+	let info;
+	try {
+		info = await stat(filename);
+	} catch (err) {
+		if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+		throw err;
+	}
+	if (!info.isFile()) return null;
+	const db = connect(filename, {readOnly: true});
+	try {
+		db.exec('PRAGMA busy_timeout=5000;');
+		return {root, db};
+	} catch (err) {
+		db.close();
+		throw err;
+	}
 }
 
 export async function openLibrary(options) {
