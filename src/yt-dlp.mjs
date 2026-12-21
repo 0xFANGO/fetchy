@@ -2,6 +2,7 @@ import {siteForPlatform} from './sites/index.mjs';
 import {
 	copyFile,
 	chmod,
+	lstat,
 	mkdir,
 	mkdtemp,
 	readdir,
@@ -17,9 +18,12 @@ import {EngineError, fileWriteError, runProcess} from './process.mjs';
 import {bundledBinary, findExecutable, managedBinary} from './dependencies.mjs';
 import {ensureCompatibleMp4} from './mp4.mjs';
 import {pickPublicThumbnail} from './thumbnails.mjs';
-import {publishAudioFile, publishVideoFile} from './filenames.mjs';
+import {publishAudioFile, publishSubtitleFile, publishVideoFile} from './filenames.mjs';
 
 export {EngineError} from './process.mjs';
+
+export const DEFAULT_SUBTITLE_LANGS = 'zh-Hans,zh-Hant,zh,en.*,en';
+const SUBTITLE_EXTS = new Set(['.vtt', '.srt']);
 
 const COMMON_ARGS = [
 	'--ignore-config',
@@ -117,6 +121,38 @@ export function classifyEngineError(text = '') {
 	);
 }
 
+function normalizeSubtitleLangs(value) {
+	if (typeof value !== 'string' || value.includes('\0') || /[\r\n]/.test(value)) {
+		throw new EngineError('invalid_options', 'subtitleLangs 必须是有效的字幕语言列表。');
+	}
+	const parts = value
+		.split(',')
+		.map((part) => part.trim())
+		.filter(Boolean);
+	if (
+		!parts.length ||
+		parts[0].startsWith('-') ||
+		parts.some((part) => !/^[+-]?[A-Za-z0-9_.*-]+$/.test(part))
+	) {
+		throw new EngineError('invalid_options', 'subtitleLangs 必须是逗号分隔的合法语言代码。');
+	}
+	const normalized = parts.join(',');
+	if (normalized.length > 256) {
+		throw new EngineError('invalid_options', 'subtitleLangs 长度不能超过 256 个字符。');
+	}
+	return normalized;
+}
+
+function subtitleSuffix(filename) {
+	const ext = path.extname(filename).toLowerCase();
+	if (filename.toLowerCase().startsWith('media.')) {
+		const suffix = filename.slice('media'.length, -ext.length) + ext;
+		if (/^(?:\.[A-Za-z0-9_-]{1,32})?\.(?:vtt|srt)$/.test(suffix)) return suffix;
+	}
+	const langMatch = /\.([A-Za-z0-9_-]{1,32})\.(?:vtt|srt)$/i.exec(filename);
+	return langMatch ? `.${langMatch[1]}${ext}` : ext;
+}
+
 function optionsChecked(options) {
 	if (
 		options.maxHeight !== undefined &&
@@ -139,6 +175,12 @@ function optionsChecked(options) {
 		);
 	if (options.transport !== undefined && !['auto', 'hls'].includes(options.transport))
 		throw new EngineError('invalid_options', 'transport 只能是 auto 或 hls。');
+	if (options.subtitles !== undefined && typeof options.subtitles !== 'boolean') {
+		throw new EngineError('invalid_options', 'subtitles 必须是布尔值。');
+	}
+	if (options.subtitleLangs !== undefined) {
+		normalizeSubtitleLangs(options.subtitleLangs);
+	}
 	for (const field of ['ytDlpPath', 'ffprobePath', 'ffmpegLocation', 'cookiesFile', 'outputDir']) {
 		if (
 			options[field] !== undefined &&
@@ -540,24 +582,40 @@ export async function downloadWithYtDlp(target, options = {}, kind = 'video') {
 				'_old_archive_ids',
 				...identityFields,
 			];
-			const buildDownloadArgs = (runSettings) => [
-				...argsFor(target, runSettings, true, kind),
-				'--no-simulate',
-				'--no-overwrites',
-				...(kind === 'audio'
-					? ['--extract-audio', '--audio-format', 'm4a']
-					: ['--merge-output-format', 'mkv']),
-				'--match-filters',
-				'!is_live',
-				'--output',
-				path.join(directory.replaceAll('%', '%%'), 'media.%(ext)s'),
-				// Serialize the projected object once: optional missing fields otherwise render bare NA.
-				'--print-to-file',
-				`after_move:%(.{${fields.join(',')}})j`,
-				receipt.replaceAll('%', '%%'),
-				'--load-info-json',
-				infoFile,
-			];
+			const buildDownloadArgs = (runSettings) => {
+				const subtitleArgs =
+					runSettings.subtitles === true
+						? [
+								'--write-subs',
+								'--write-auto-subs',
+								'--sub-format',
+								'vtt/srt/best',
+								'--sub-langs',
+								runSettings.subtitleLangs !== undefined
+									? normalizeSubtitleLangs(runSettings.subtitleLangs)
+									: DEFAULT_SUBTITLE_LANGS,
+							]
+						: [];
+				return [
+					...argsFor(target, runSettings, true, kind),
+					'--no-simulate',
+					'--no-overwrites',
+					...subtitleArgs,
+					...(kind === 'audio'
+						? ['--extract-audio', '--audio-format', 'm4a']
+						: ['--merge-output-format', 'mkv']),
+					'--match-filters',
+					'!is_live',
+					'--output',
+					path.join(directory.replaceAll('%', '%%'), 'media.%(ext)s'),
+					// Serialize the projected object once: optional missing fields otherwise render bare NA.
+					'--print-to-file',
+					`after_move:%(.{${fields.join(',')}})j`,
+					receipt.replaceAll('%', '%%'),
+					'--load-info-json',
+					infoFile,
+				];
+			};
 			emit(options, 'downloading');
 			const initialArgs = buildDownloadArgs(settings);
 			let result = await runProcess(settings.ytDlpPath ?? 'yt-dlp', initialArgs, {
@@ -630,6 +688,35 @@ export async function downloadWithYtDlp(target, options = {}, kind = 'video') {
 				outputDir,
 				signal: settings.signal,
 			});
+			const subtitles = [];
+			if (settings.subtitles === true) {
+				const publishedStem = path.basename(filepath, path.extname(filepath));
+				const publishedDir = path.dirname(filepath);
+				const taskRoot = await realpath(directory);
+				const entries = (await readdir(directory)).sort();
+				for (const name of entries) {
+					const ext = path.extname(name).toLowerCase();
+					if (!SUBTITLE_EXTS.has(ext)) continue;
+					const candidate = path.join(directory, name);
+					let candidateInfo;
+					let actual;
+					try {
+						candidateInfo = await lstat(candidate);
+						if (!candidateInfo.isFile() || candidateInfo.size < 1) continue;
+						actual = await realpath(candidate);
+						if (path.dirname(actual) !== taskRoot) continue;
+					} catch {
+						continue;
+					}
+					const publishedSub = await publishSubtitleFile(actual, {
+						stem: publishedStem,
+						suffix: subtitleSuffix(name),
+						outputDir: publishedDir,
+						signal: settings.signal,
+					});
+					subtitles.push(publishedSub);
+				}
+			}
 			successful = true;
 			const output = {
 				platform: target.platform,
@@ -638,12 +725,17 @@ export async function downloadWithYtDlp(target, options = {}, kind = 'video') {
 				title: typeof info.title === 'string' ? info.title : target.id,
 				engine: 'yt-dlp',
 				filepath,
+				...(settings.subtitles === true ? {subtitles} : {}),
 				transport: options.transport ?? 'auto',
 				selectionPolicy: kind === 'audio' ? 'best-audio' : 'prefer-native-h264-aac',
 				conversion: conversion.mode,
 				...validation,
 			};
-			emit(options, 'complete', {filepath, bytes: output.bytes});
+			emit(options, 'complete', {
+				filepath,
+				bytes: output.bytes,
+				...(settings.subtitles === true ? {subtitles} : {}),
+			});
 			return output;
 		} catch (error) {
 			throw fileWriteError(error) ?? error;

@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {runCollectionsCommand} from '../bin/collections.mjs';
+import {COLLECTIONS_HELP, runCollectionsCommand} from '../bin/collections.mjs';
 import {NativeController} from '../native/controller.mjs';
 import {startServer} from '../native/server.mjs';
 import {
@@ -26,12 +26,14 @@ import {
 	ingestCollectionPage,
 	listCollectionFolders,
 	parseInterceptedCollectionResponse,
+	parseYoutubePlaylistUrl,
 	queryCollectionItems,
 	recordSyncFailure,
 	sanitizeCoverUrl,
 	sanitizeFolderUrl,
 	saveCollectionItemTranscript,
 	syncBilibiliCollections,
+	syncYoutubePlaylistCollections,
 	updateCollectionItemNotes,
 } from '../src/library/collections.mjs';
 import {connectNative, requestNative} from '../native/client.mjs';
@@ -109,7 +111,7 @@ test('openLibrary creates collections tables and indexes', async (t) => {
 
 	assert.deepEqual(
 		COLLECTION_PLATFORMS.map((p) => p.platform),
-		['bilibili', 'xiaohongshu', 'x'],
+		['bilibili', 'xiaohongshu', 'x', 'youtube'],
 	);
 	assert.equal(DEFAULT_SYNC_COOLDOWN_MS, 6 * 60 * 60 * 1000);
 	assert.equal(DEFAULT_MAX_INCREMENTAL_PAGES, 5);
@@ -2203,4 +2205,445 @@ test('collections CLI handles transcript (.json/.srt/.vtt/.txt), export (--out),
 	await assert.rejects(() => capture(['sync', 'bilibili', '--mode', 'full'], mockSyncStore), {
 		code: 'invalid_arguments',
 	});
+});
+
+test('parseYoutubePlaylistUrl accepts valid YouTube playlist URLs and rejects invalid ones', () => {
+	assert.deepEqual(
+		parseYoutubePlaylistUrl('https://www.youtube.com/playlist?list=PL_abc-123&si=tracking'),
+		{
+			playlistId: 'PL_abc-123',
+			url: 'https://www.youtube.com/playlist?list=PL_abc-123',
+		},
+	);
+	assert.deepEqual(
+		parseYoutubePlaylistUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=WL&index=3'),
+		{
+			playlistId: 'WL',
+			url: 'https://www.youtube.com/playlist?list=WL',
+		},
+	);
+	assert.deepEqual(parseYoutubePlaylistUrl('https://music.youtube.com/playlist?list=OLAK5uy_123'), {
+		playlistId: 'OLAK5uy_123',
+		url: 'https://www.youtube.com/playlist?list=OLAK5uy_123',
+	});
+	assert.deepEqual(parseYoutubePlaylistUrl('https://youtu.be/dQw4w9WgXcQ?list=PL_short99'), {
+		playlistId: 'PL_short99',
+		url: 'https://www.youtube.com/playlist?list=PL_short99',
+	});
+
+	for (const bad of [
+		'',
+		'not-a-url',
+		'http://www.youtube.com/playlist?list=PL1234',
+		'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+		'https://www.youtube.com/playlist',
+		'https://www.youtube.com/playlist?list=x',
+		'https://example.com/playlist?list=PL1234',
+		'https://user:pass@www.youtube.com/playlist?list=PL1234',
+		'https://www.youtube.com:8443/playlist?list=PL1234',
+	]) {
+		assert.throws(() => parseYoutubePlaylistUrl(bad), {code: 'invalid_url'}, `rejects ${bad}`);
+	}
+});
+
+test('syncYoutubePlaylistCollections upserts idempotently into SQLite and integrates with list/search/show/status', async (t) => {
+	const {root} = await setup(t);
+	const t0 = Date.parse('2026-06-20T12:00:00.000Z');
+	const runnerCalls = [];
+
+	const playlistJson = {
+		_type: 'playlist',
+		id: 'PL_SYSTEMS_01',
+		title: 'Systems Engineering Talks',
+		webpage_url: 'https://www.youtube.com/playlist?list=PL_SYSTEMS_01&si=strip_me',
+		playlist_count: 2,
+		entries: [
+			{
+				id: 'vidAlpha001',
+				title: 'Distributed Consensus Basics',
+				uploader: 'Systems Channel',
+				url: 'https://www.youtube.com/watch?v=vidAlpha001',
+				duration: 1842,
+				thumbnails: [
+					{url: 'https://i.ytimg.com/vi/vidAlpha001/default.jpg', width: 120},
+					{
+						url: 'https://i.ytimg.com/vi/vidAlpha001/hqdefault.jpg?token=secret&w=480',
+						width: 480,
+					},
+				],
+			},
+			{
+				id: 'vidBeta0002',
+				title: 'SQLite Internals Deep Dive',
+				channel: 'DB Guild',
+				webpage_url: 'https://www.youtube.com/watch?v=vidBeta0002&list=PL_SYSTEMS_01',
+				duration: 905.4,
+				thumbnails: [{url: 'http://insecure.example.com/bad.jpg'}],
+			},
+			null,
+			{title: 'Missing ID Entry'},
+		],
+	};
+
+	const mockRunner = async (command, args) => {
+		runnerCalls.push({command, args});
+		return {code: 0, stdout: JSON.stringify(playlistJson), stderr: ''};
+	};
+
+	const first = await syncYoutubePlaylistCollections({
+		playlistUrl: 'https://www.youtube.com/playlist?list=PL_SYSTEMS_01&si=share',
+		root,
+		now: t0,
+		runner: mockRunner,
+	});
+	assert.equal(first.ok, true);
+	assert.equal(first.platform, 'youtube');
+	assert.equal(first.playlistId, 'PL_SYSTEMS_01');
+	assert.equal(first.folderKey, 'youtube:PL_SYSTEMS_01');
+	assert.equal(first.added, 2);
+	assert.equal(first.updated, 0);
+	assert.equal(first.itemCount, 2);
+
+	// Verify safe argument-array yt-dlp invocation
+	assert.equal(runnerCalls.length, 1);
+	const invokedArgs = runnerCalls[0].args;
+	assert.ok(invokedArgs.includes('--flat-playlist'));
+	assert.ok(invokedArgs.includes('--dump-single-json'));
+	assert.ok(invokedArgs.includes('--no-warnings'));
+	assert.ok(invokedArgs.includes('--no-cookies'));
+	assert.equal(invokedArgs.at(-1), 'https://www.youtube.com/playlist?list=PL_SYSTEMS_01');
+
+	// Verify visibility in listCollectionFolders, queryCollectionItems, getCollectionItem, getSyncStatus
+	const listed = await listCollectionFolders({root, platform: 'youtube', now: t0 + 1000});
+	assert.equal(listed.platforms.length, 1);
+	assert.equal(listed.platforms[0].platform, 'youtube');
+	assert.equal(listed.platforms[0].status, 'ok');
+	assert.equal(listed.platforms[0].totalItems, 2);
+	assert.equal(listed.platforms[0].folders.length, 1);
+	assert.equal(listed.platforms[0].folders[0].key, 'youtube:PL_SYSTEMS_01');
+	assert.equal(
+		listed.platforms[0].folders[0].url,
+		'https://www.youtube.com/playlist?list=PL_SYSTEMS_01',
+	);
+
+	const queried = await queryCollectionItems(
+		{platform: 'youtube', folderKey: 'youtube:PL_SYSTEMS_01', query: 'SQLite'},
+		{root, now: t0 + 1000},
+	);
+	assert.equal(queried.total, 1);
+	assert.equal(queried.items[0].key, 'youtube:vidBeta0002');
+	assert.equal(queried.items[0].kind, 'video');
+	assert.equal(queried.items[0].author, 'DB Guild');
+	assert.equal(queried.items[0].sourceUrl, 'https://www.youtube.com/watch?v=vidBeta0002');
+
+	const detail = await getCollectionItem('youtube:vidAlpha001', {root});
+	assert.equal(detail.title, 'Distributed Consensus Basics');
+	assert.equal(detail.author, 'Systems Channel');
+	assert.equal(detail.coverUrl, 'https://i.ytimg.com/vi/vidAlpha001/hqdefault.jpg?w=480');
+	assert.equal(detail.sourceUrl, 'https://www.youtube.com/watch?v=vidAlpha001');
+	assert.equal(detail.rawMeta.duration, 1842);
+	assert.deepEqual(detail.folders, [
+		{key: 'youtube:PL_SYSTEMS_01', name: 'Systems Engineering Talks'},
+	]);
+
+	const status = await getSyncStatus({root, now: t0 + 1000});
+	assert.equal(status.byPlatform.youtube.status, 'ok');
+	assert.equal(status.byPlatform.youtube.circuitBroken, false);
+	assert.equal(status.byPlatform.youtube.inCooldown, true);
+
+	// Preserve user notes/tags across idempotent force re-sync
+	await updateCollectionItemNotes(
+		'youtube:vidAlpha001',
+		{userNotes: 'Key Raft lecture', userTags: ['consensus']},
+		{root, now: t0 + 2000},
+	);
+
+	// Re-sync same playlist within cooldown without force -> skipped
+	const skipped = await syncYoutubePlaylistCollections({
+		playlistUrl: 'https://www.youtube.com/playlist?list=PL_SYSTEMS_01',
+		root,
+		now: t0 + 3000,
+		runner: mockRunner,
+	});
+	assert.equal(skipped.ok, false);
+	assert.equal(skipped.skipped, true);
+	assert.equal(skipped.inCooldown, true);
+	assert.equal(runnerCalls.length, 1);
+
+	// Force re-sync same playlist -> idempotent update (0 added, 2 updated, user notes preserved)
+	const forced = await syncYoutubePlaylistCollections({
+		playlistUrl: 'https://www.youtube.com/playlist?list=PL_SYSTEMS_01',
+		root,
+		force: true,
+		cookiesFile: '/mock/yt-cookies.txt',
+		now: t0 + 4000,
+		runner: mockRunner,
+	});
+	assert.equal(forced.ok, true);
+	assert.equal(forced.added, 0);
+	assert.equal(forced.updated, 2);
+	assert.equal(forced.itemCount, 2);
+	assert.equal(runnerCalls.length, 2);
+	assert.equal(
+		runnerCalls[1].args[runnerCalls[1].args.indexOf('--cookies') + 1],
+		'/mock/yt-cookies.txt',
+	);
+
+	const afterForce = await getCollectionItem('youtube:vidAlpha001', {root});
+	assert.equal(afterForce.userNotes, 'Key Raft lecture');
+	assert.deepEqual(afterForce.userTags, ['consensus']);
+
+	// Syncing a distinct second playlist succeeds without --force
+	const secondPlaylist = await syncYoutubePlaylistCollections({
+		playlistUrl: 'https://www.youtube.com/playlist?list=PL_SECOND_02',
+		root,
+		now: t0 + 5000,
+		runner: async () => ({
+			code: 0,
+			stdout: JSON.stringify({
+				id: 'PL_SECOND_02',
+				title: 'Compilers',
+				webpage_url: 'https://www.youtube.com/playlist?list=PL_SECOND_02',
+				entries: [{id: 'vidGamma003', title: 'SSA Form', uploader: 'Compiler Lab', duration: 600}],
+			}),
+			stderr: '',
+		}),
+	});
+	assert.equal(secondPlaylist.ok, true);
+	assert.equal(secondPlaylist.folderKey, 'youtube:PL_SECOND_02');
+	assert.equal(secondPlaylist.added, 1);
+
+	// Failed yt-dlp run trips circuit breaker with sanitized error
+	const failed = await syncYoutubePlaylistCollections({
+		playlistUrl: 'https://www.youtube.com/playlist?list=PL_PRIVATE_03',
+		root,
+		force: true,
+		now: t0 + 6000,
+		runner: async () => ({
+			code: 1,
+			stdout: '',
+			stderr: 'ERROR: [youtube:tab] PL_PRIVATE_03: Sign in required; Cookie: SECRET_COOKIE=1',
+		}),
+	});
+	assert.equal(failed.ok, false);
+	assert.equal(failed.circuitBroken, true);
+	assert.equal(failed.status, 'needs_auth');
+	assert.doesNotMatch(failed.message, /SECRET_COOKIE/);
+
+	// Invalid playlist URL throws immediately
+	await assert.rejects(
+		syncYoutubePlaylistCollections({
+			playlistUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+			root,
+			runner: mockRunner,
+		}),
+		{code: 'invalid_url'},
+	);
+});
+
+test('CLI collections sync youtube validates --playlist and routes cleanly', async () => {
+	assert.match(COLLECTIONS_HELP, /sync \[bilibili\|youtube\]/);
+	assert.match(COLLECTIONS_HELP, /--playlist/);
+
+	const syncCalls = [];
+	const customStore = {
+		async syncYoutubePlaylistCollections(opts) {
+			syncCalls.push(opts);
+			return {
+				ok: true,
+				platform: 'youtube',
+				playlistId: 'PL_CLI_01',
+				folderKey: 'youtube:PL_CLI_01',
+				added: 3,
+				updated: 0,
+				syncedItems: 3,
+			};
+		},
+		async syncBilibiliCollections() {
+			throw new Error('must not call bilibili sync');
+		},
+	};
+
+	const lines = [];
+	const res = await runCollectionsCommand(
+		[
+			'sync',
+			'youtube',
+			'--playlist',
+			'https://www.youtube.com/playlist?list=PL_CLI_01&si=abc',
+			'--force',
+			'--json',
+		],
+		{store: customStore, write: (line) => lines.push(line)},
+	);
+	assert.equal(res.ok, true);
+	assert.equal(syncCalls.length, 1);
+	assert.equal(syncCalls[0].playlistUrl, 'https://www.youtube.com/playlist?list=PL_CLI_01');
+	assert.equal(syncCalls[0].force, true);
+	assert.equal(JSON.parse(lines.join('\n')).folderKey, 'youtube:PL_CLI_01');
+
+	// Missing --playlist fails with invalid_arguments
+	await assert.rejects(() => runCollectionsCommand(['sync', 'youtube'], {store: customStore}), {
+		code: 'invalid_arguments',
+	});
+
+	// Invalid --playlist URL fails with invalid_url
+	await assert.rejects(
+		() =>
+			runCollectionsCommand(
+				['sync', 'youtube', '--playlist', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'],
+				{store: customStore},
+			),
+		{code: 'invalid_url'},
+	);
+
+	// Passing --playlist to bilibili sync fails with invalid_arguments
+	await assert.rejects(
+		() =>
+			runCollectionsCommand(
+				['sync', 'bilibili', '--playlist', 'https://www.youtube.com/playlist?list=PL_CLI_01'],
+				{store: customStore},
+			),
+		{code: 'invalid_arguments'},
+	);
+
+	// Passing --mode backfill to youtube sync fails with invalid_arguments
+	await assert.rejects(
+		() =>
+			runCollectionsCommand(
+				[
+					'sync',
+					'youtube',
+					'--playlist',
+					'https://www.youtube.com/playlist?list=PL_CLI_01',
+					'--mode',
+					'backfill',
+				],
+				{store: customStore},
+			),
+		{code: 'invalid_arguments'},
+	);
+});
+
+test('archivedPrimaryFile points to primary media file (never directory or sidecar subtitle) when archived with subtitles', async (t) => {
+	const {dir, root} = await setup(t);
+	const stageDir = path.join(dir, 'stage');
+	const outDir = path.join(dir, 'downloads');
+	const {mkdir, writeFile} = await import('node:fs/promises');
+	await mkdir(stageDir, {recursive: true});
+
+	const mp4Path = path.join(stageDir, 'Demo Video.mp4');
+	const {runProcess} = await import('../src/process.mjs');
+	const made = await runProcess('ffmpeg', [
+		'-v',
+		'error',
+		'-y',
+		'-f',
+		'lavfi',
+		'-i',
+		'color=size=16x16:rate=4',
+		'-t',
+		'0.5',
+		'-c:v',
+		'mpeg4',
+		mp4Path,
+	]);
+	assert.equal(made.code, 0);
+	await writeFile(
+		path.join(stageDir, 'Demo Video.en.vtt'),
+		'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nDemo cue\n',
+		'utf8',
+	);
+
+	await ingestCollectionPage(
+		{
+			platform: 'youtube',
+			folder: {id: 'PL_PRIMARY', name: 'Primary Check'},
+			items: [
+				{
+					id: 'demoPrimary1',
+					kind: 'video',
+					title: 'Demo Video',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary1',
+				},
+				{
+					id: 'demoPrimary2',
+					kind: 'video',
+					title: 'Archive Only Video',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary2',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root},
+	);
+
+	// 1. Published with outputDir: savedDir is null, files are Demo Video.mp4 + Demo Video.en.vtt, archivedPrimaryFile is the .mp4
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'youtube',
+					id: 'demoPrimary1',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary1',
+					title: 'Demo Video',
+					kind: 'video',
+					body: '',
+					bodyComplete: true,
+					attachments: [
+						{kind: 'video', mimeType: 'video/mp4', name: 'Demo Video.mp4', path: 'Demo Video.mp4'},
+						{
+							kind: 'subtitle',
+							mimeType: 'text/vtt',
+							name: 'Demo Video.en.vtt',
+							path: 'Demo Video.en.vtt',
+						},
+					],
+				},
+			],
+		},
+		{root, sourceDir: stageDir, outputDir: outDir},
+	);
+
+	const publishedItem = await getCollectionItem('youtube:demoPrimary1', {root});
+	assert.equal(publishedItem.archived, true);
+	assert.equal(publishedItem.archivedSavedDir, null);
+	assert.equal(path.basename(publishedItem.archivedPrimaryFile), 'Demo Video.mp4');
+	assert.deepEqual(
+		publishedItem.archivedFiles.map((f) => path.basename(f)),
+		['Demo Video.mp4', 'Demo Video.en.vtt'],
+	);
+
+	// 2. Archived without outputDir with leading subtitle attachment: archivedPrimaryFile still picks the .mp4
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'youtube',
+					id: 'demoPrimary2',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary2',
+					title: 'Archive Only Video',
+					kind: 'video',
+					body: '',
+					bodyComplete: true,
+					attachments: [
+						{
+							kind: 'subtitle',
+							mimeType: 'text/vtt',
+							name: 'Demo Video.en.vtt',
+							path: 'Demo Video.en.vtt',
+						},
+						{kind: 'video', mimeType: 'video/mp4', name: 'Demo Video.mp4', path: 'Demo Video.mp4'},
+					],
+				},
+			],
+		},
+		{root, sourceDir: stageDir},
+	);
+
+	const archiveOnlyItem = await getCollectionItem('youtube:demoPrimary2', {root});
+	assert.equal(archiveOnlyItem.archived, true);
+	assert.ok(archiveOnlyItem.archivedPrimaryFile.endsWith('.mp4'));
 });

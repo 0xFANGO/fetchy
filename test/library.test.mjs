@@ -16,6 +16,7 @@ import {
 	readBilibiliPage,
 	discoverBilibiliFolders,
 } from '../src/library/index.mjs';
+import {stashFile} from '../src/library/content.mjs';
 
 const png =
 	'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/w8AAgMBgSeYB6kAAAAASUVORK5CYII=';
@@ -567,4 +568,192 @@ test('saveItem forwards tool paths and maxHeight, stash uses ffprobePath, and se
 	assert.equal(forwardedOpts.maxHeight, 720);
 	const traceContent = await readFile(probeTrace, 'utf8');
 	assert.ok(traceContent.includes('.incoming-'), 'stash must invoke custom options.ffprobePath');
+});
+
+test('library content stashes .vtt and .srt subtitle attachments without ffprobe and renders subtitle links', async (t) => {
+	const opts = await setup(t);
+	const stageDir = path.join(path.dirname(opts.root), 'subs-stage');
+	await import('node:fs/promises').then(({mkdir}) => mkdir(stageDir, {recursive: true}));
+
+	const vttFile = path.join(stageDir, 'video.zh-Hans.vtt');
+	const srtFile = path.join(stageDir, 'video.en.srt');
+	const badVtt = path.join(stageDir, 'fake.vtt');
+	await writeFile(vttFile, '\uFEFFWEBVTT\n\n00:00:00.000 --> 00:00:02.000\n你好世界\n', 'utf8');
+	await writeFile(srtFile, '1\n00:00:00,000 --> 00:00:02,000\nHello world\n', 'utf8');
+	await writeFile(badVtt, Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]));
+
+	// Pass an intentionally missing ffprobePath to confirm subtitles skip ffprobe
+	const stashedVtt = await stashFile(opts.root, vttFile, 'subtitle', 'text/vtt', {
+		ffprobePath: '/nonexistent/ffprobe',
+	});
+	const stashedSrt = await stashFile(opts.root, srtFile, 'subtitle', 'application/x-subrip', {
+		ffprobePath: '/nonexistent/ffprobe',
+	});
+	assert.ok(stashedVtt.endsWith('.vtt'));
+	assert.ok(stashedSrt.endsWith('.srt'));
+
+	await assert.rejects(stashFile(opts.root, badVtt, 'subtitle', 'text/vtt'), {
+		code: 'invalid_attachment',
+	});
+	await assert.rejects(stashFile(opts.root, vttFile, 'image', 'text/vtt'), {
+		code: 'invalid_attachment',
+	});
+
+	// Archive a video work with both video and subtitle attachments
+	const videoBytes = await shortVideo(opts);
+	const videoFile = path.join(stageDir, 'clip.mp4');
+	await writeFile(videoFile, videoBytes);
+	const imported = await importLibrary(
+		manifest([
+			{
+				platform: 'youtube',
+				id: 'subTest0001',
+				sourceUrl: 'https://www.youtube.com/watch?v=subTest0001',
+				title: 'Subtitle Archive Test',
+				kind: 'video',
+				body: '',
+				bodyComplete: true,
+				attachments: [
+					{kind: 'video', mimeType: 'video/mp4', name: 'clip.mp4', path: 'clip.mp4'},
+					{
+						kind: 'subtitle',
+						mimeType: 'text/vtt',
+						name: 'video.zh-Hans.vtt',
+						path: 'video.zh-Hans.vtt',
+					},
+					{
+						kind: 'subtitle',
+						mimeType: 'application/x-subrip',
+						name: 'video.en.srt',
+						path: 'video.en.srt',
+					},
+				],
+			},
+		]),
+		{...opts, sourceDir: stageDir},
+	);
+	assert.equal(imported.status, 'completed');
+	assert.equal(imported.counts.added, 1);
+
+	const [work] = await searchLibrary({key: 'youtube:subTest0001'}, opts);
+	assert.equal(work.attachments.length, 3);
+	assert.equal(work.attachments[0].kind, 'video');
+	assert.equal(work.attachments[1].kind, 'subtitle');
+	assert.ok(work.attachments[1].path.endsWith('.vtt'));
+	assert.equal(work.attachments[2].kind, 'subtitle');
+	assert.ok(work.attachments[2].path.endsWith('.srt'));
+
+	const html = await readFile(work.filepath, 'utf8');
+	assert.match(html, /<video /);
+	assert.match(html, /Subtitle: video\.zh-Hans\.vtt/);
+	assert.match(html, /Subtitle: video\.en\.srt/);
+	assert.doesNotMatch(html, /<img[^>]*\.vtt/);
+
+	// Relaxed SRT validation: trailing space after cue index, 1-2 ms digits, and >64 leading whitespace bytes
+	const spacedSrt = path.join(stageDir, 'spaced.srt');
+	const shortMsSrt = path.join(stageDir, 'short-ms.srt');
+	const paddedSrt = path.join(stageDir, 'padded.srt');
+	await writeFile(spacedSrt, '1 \r\n00:00:00,000 --> 00:00:01,500\r\nHi\r\n', 'utf8');
+	await writeFile(shortMsSrt, '1\n00:00:00,5 --> 00:00:01,25\nShort ms\n', 'utf8');
+	await writeFile(
+		paddedSrt,
+		'\n'.repeat(80) + '1\n00:00:00,000 --> 00:00:01,000\nAfter blank lines\n',
+		'utf8',
+	);
+	for (const f of [spacedSrt, shortMsSrt, paddedSrt]) {
+		const stashed = await stashFile(opts.root, f, 'subtitle', 'application/x-subrip', {
+			ffprobePath: '/nonexistent/ffprobe',
+		});
+		assert.ok(stashed.endsWith('.srt'), `accepted valid SRT: ${path.basename(f)}`);
+	}
+});
+
+test('publishLibraryMedia keeps single media + subtitle sidecars flat with language suffix and saveItem tolerates malformed sidecar subtitles', async (t) => {
+	const opts = await setup(t);
+	const stageDir = path.join(path.dirname(opts.root), 'flat-sub-stage');
+	const outDir = path.join(path.dirname(opts.root), 'downloads-out');
+	await import('node:fs/promises').then(({mkdir}) => mkdir(stageDir, {recursive: true}));
+
+	const videoBytes = await shortVideo(opts);
+	await writeFile(path.join(stageDir, 'demo.mp4'), videoBytes);
+	await writeFile(
+		path.join(stageDir, 'Demo Video.en.vtt'),
+		'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n',
+		'utf8',
+	);
+
+	// Even when subtitle is listed before video, single-media + subtitle publishes flat (savedDir: null)
+	const imported = await importLibrary(
+		manifest([
+			{
+				platform: 'youtube',
+				id: 'flatSub0001',
+				sourceUrl: 'https://www.youtube.com/watch?v=flatSub0001',
+				title: 'Demo Video',
+				kind: 'video',
+				body: '',
+				bodyComplete: true,
+				attachments: [
+					{
+						kind: 'subtitle',
+						mimeType: 'text/vtt',
+						name: 'Demo Video.en.vtt',
+						path: 'Demo Video.en.vtt',
+					},
+					{kind: 'video', mimeType: 'video/mp4', name: 'demo.mp4', path: 'demo.mp4'},
+				],
+			},
+		]),
+		{...opts, sourceDir: stageDir, outputDir: outDir},
+	);
+	assert.equal(imported.status, 'completed');
+	const [work] = await searchLibrary({key: 'youtube:flatSub0001'}, opts);
+	assert.equal(work.savedDir, undefined);
+	assert.deepEqual(
+		work.savedFiles.map((f) => path.basename(f)),
+		['Demo Video.mp4', 'Demo Video.en.vtt'],
+	);
+	assert.deepEqual((await readdir(outDir)).sort(), ['Demo Video.en.vtt', 'Demo Video.mp4']);
+
+	// Malformed sidecar subtitle returned by downloadVideo must NOT abort a verified video save
+	const res = await importLibrary(
+		manifest([
+			{
+				platform: 'youtube',
+				id: 'badSidecar1',
+				sourceUrl: 'https://www.youtube.com/watch?v=badSidecar1',
+				title: 'Resilient Video',
+				kind: 'video',
+				body: '',
+				bodyComplete: false,
+			},
+		]),
+		{
+			...opts,
+			subtitles: true,
+			downloadVideo: async (_url, dlOpts) => {
+				const mp4Path = path.join(dlOpts.outputDir, 'Resilient Video.mp4');
+				const badSub = path.join(dlOpts.outputDir, 'Resilient Video.en.srt');
+				const goodSub = path.join(dlOpts.outputDir, 'Resilient Video.zh-Hans.vtt');
+				await writeFile(mp4Path, videoBytes);
+				await writeFile(badSub, 'not a real subtitle file at all', 'utf8');
+				await writeFile(goodSub, 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n正常字幕\n', 'utf8');
+				return {
+					platform: 'youtube',
+					id: 'badSidecar1',
+					title: 'Resilient Video',
+					filepath: mp4Path,
+					subtitles: [badSub, goodSub],
+				};
+			},
+		},
+	);
+	assert.equal(res.status, 'completed');
+	assert.equal(res.counts.added, 1);
+	const [resilient] = await searchLibrary({key: 'youtube:badSidecar1'}, opts);
+	assert.equal(resilient.status, 'complete');
+	assert.equal(resilient.attachments.filter((a) => a.kind === 'video' && a.path).length, 1);
+	const subs = resilient.attachments.filter((a) => a.kind === 'subtitle' && a.path);
+	assert.equal(subs.length, 1);
+	assert.equal(subs[0].name, 'Resilient Video.zh-Hans.vtt');
 });

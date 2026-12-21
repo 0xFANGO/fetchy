@@ -88,6 +88,14 @@ export function publishAudioFile(sourcePath, options = {}) {
 	return publishFile(sourcePath, options, '.m4a');
 }
 
+export function publishSubtitleFile(sourcePath, options = {}) {
+	const suffix = typeof options?.suffix === 'string' ? options.suffix : '';
+	if (!/^(?:\.[A-Za-z0-9_-]{1,32})?\.(?:vtt|srt)$/.test(suffix)) {
+		throw new EngineError('invalid_options', '需要有效的字幕文件后缀（.vtt 或 .srt）。');
+	}
+	return publishFile(sourcePath, options, suffix);
+}
+
 async function publishFile(sourcePath, options, extension) {
 	if (
 		typeof sourcePath !== 'string' ||
@@ -99,12 +107,22 @@ async function publishFile(sourcePath, options, extension) {
 	) {
 		throw new EngineError('invalid_options', '需要有效的媒体文件路径和命名选项。');
 	}
-	const {title, platform, id, signal, outputDir} = options;
+	const {title, platform, id, signal, outputDir, stem: explicitStem} = options;
 	if (
 		outputDir !== undefined &&
 		(typeof outputDir !== 'string' || !outputDir || outputDir.includes('\0'))
 	) {
 		throw new EngineError('invalid_options', '需要有效的保存目录。');
+	}
+	if (
+		explicitStem !== undefined &&
+		(typeof explicitStem !== 'string' ||
+			!explicitStem ||
+			explicitStem.includes('\0') ||
+			explicitStem.includes('/') ||
+			explicitStem.includes('\\'))
+	) {
+		throw new EngineError('invalid_options', '需要有效的文件名前缀。');
 	}
 	if (
 		signal !== undefined &&
@@ -131,7 +149,7 @@ async function publishFile(sourcePath, options, extension) {
 	} catch (error) {
 		throw fileWriteError(error) ?? new EngineError('output_invalid', '无法访问视频保存目录。');
 	}
-	const stem = videoFilename(title, {platform, id}).slice(0, -4);
+	const stem = explicitStem ?? videoFilename(title, {platform, id}).slice(0, -4);
 	const basename = stem + extension;
 	let owned;
 	try {

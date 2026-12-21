@@ -42,6 +42,8 @@ const HELP_ALL = `更多选项与旧命令（保持兼容）
 get / info 选项
   -o, --output <目录>             另存一份到指定目录
   --audio                         只提取音频（.m4a）
+  --subtitles                     同时下载可用字幕（.vtt / .srt）
+  --subtitle-langs <语言列表>     字幕语言代码（默认 zh-Hans,zh-Hant,zh,en.*,en）
   -b, --from-browser <浏览器>     临时继承本机浏览器登录态，支持 <浏览器>:<配置目录>
                                   支持: ego, chrome, arc, safari, firefox, edge, brave, chromium, vivaldi, opera
   --no-cookies                    忽略登录态，以匿名方式访问
@@ -153,6 +155,8 @@ const VALUE_FLAGS = new Set([
 	'-f',
 	'--from',
 	'--max-height',
+	'--subtitle-langs',
+	'--playlist',
 	'--cookies-file',
 	'--timeout-ms',
 	'--transport',
