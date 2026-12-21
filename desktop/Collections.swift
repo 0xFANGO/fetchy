@@ -1913,7 +1913,8 @@ final class CollectionsModel: ObservableObject {
       selectedItemKey == key
     else { return }
     selectedDetail = detail
-    if !preserveEdits {
+    // Never keep truncated list-preview drafts; only preserve edits once full detail has been loaded.
+    if !preserveEdits || loadedDetailKey != key {
       noteDraft = detail.userNotes
       tagsDraft = detail.userTags
     }

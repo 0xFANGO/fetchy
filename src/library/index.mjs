@@ -795,7 +795,11 @@ export async function runLibraryTask(id, options = {}) {
 			let effectiveOutputDir = options.outputDir;
 			if (effectiveOutputDir && typeof cfg.subfolder === 'string' && cfg.subfolder) {
 				const {resolveDownloadTargetDir} = await import('./folders.mjs');
-				effectiveOutputDir = await resolveDownloadTargetDir(effectiveOutputDir, cfg.subfolder);
+				effectiveOutputDir = await resolveDownloadTargetDir(
+					effectiveOutputDir,
+					cfg.subfolder,
+					options,
+				);
 			}
 			const runOptions =
 				effectiveOutputDir !== options.outputDir

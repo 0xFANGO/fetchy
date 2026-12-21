@@ -960,11 +960,19 @@ export class LibraryBridge {
 					? params.pageUrl
 					: undefined;
 		this.assertNotMutating();
-		const baseOutputDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
-		const targetSubfolder = normalizeRelativeFolder(params?.subfolder ?? '');
-		const outputDir = targetSubfolder
-			? await resolveDownloadTargetDir(baseOutputDir, targetSubfolder, this.options)
-			: baseOutputDir;
+		this.preparing++;
+		let baseOutputDir;
+		let targetSubfolder;
+		let outputDir;
+		try {
+			baseOutputDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
+			targetSubfolder = normalizeRelativeFolder(params?.subfolder ?? '');
+			outputDir = targetSubfolder
+				? await resolveDownloadTargetDir(baseOutputDir, targetSubfolder, this.options)
+				: baseOutputDir;
+		} finally {
+			this.preparing--;
+		}
 		const controller = new AbortController();
 		const state = {
 			id,
@@ -1438,19 +1446,24 @@ export class LibraryBridge {
 				});
 			}
 			case 'libraryRemove': {
-				const res = await removeLibraryWorks(params.keys, this.options);
-				this.markDirty();
-				this.scheduleStatePush({immediate: true});
-				return res;
+				return this.withMutationLock(async () => {
+					const res = await removeLibraryWorks(params.keys, this.options);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
 			}
 			case 'libraryRename': {
-				const res = await renameLibraryWork(params.key, params.title, this.options);
-				this.markDirty();
-				this.scheduleStatePush({immediate: true});
-				return res;
+				return this.withMutationLock(async () => {
+					const res = await renameLibraryWork(params.key, params.title, this.options);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
 			}
 			case 'libraryRetry':
 			case 'libraryResume': {
+				this.assertNotMutating();
 				if (params.id === 'url' && method === 'libraryRetry') {
 					const key = Array.isArray(params.selected) ? params.selected[0] : null;
 					const failed = key ? this.urlFailures.get(key) : [...this.urlFailures.values()][0];

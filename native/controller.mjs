@@ -328,6 +328,7 @@ export class NativeController extends EventEmitter {
 			case 'dependencies':
 				return this.dependencies();
 			case 'webSave': {
+				this.library?.assertNotMutating?.();
 				const {getOne} = await import('../bin/get.mjs');
 				const url = checkedInput(params.url);
 				const outputDir = await validateDirectory(this.settings.outputDir, {
@@ -414,6 +415,7 @@ export class NativeController extends EventEmitter {
 		}
 	}
 	async start({input, taskId, metadata, pageMedia, refreshOnValidationFailure}) {
+		this.library?.assertNotMutating?.();
 		taskId = checkedId(taskId);
 		input = checkedInput(input);
 		pageMedia = checkedPageMedia(pageMedia);

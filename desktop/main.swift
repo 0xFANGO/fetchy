@@ -38,13 +38,53 @@ func otherWindowInstance() -> NSRunningApplication? {
   func applicationDidFinishLaunching(_ notification: Notification) {
     let args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
     if args.first == "--check-resources" {
-      // Relocated release smoke check: instantiate all 3 KubaiIcons families so Bundle.module is verified.
-      let line = KubaiLineIcon(.download, size: 16, color: .primary)
-      let duotone = KubaiDuotoneIcon(.folder, size: 16, color: .primary)
-      let layered = KubaiIcon(.inbox, size: 32, color: .primary, variant: .soft)
-      let host = NSHostingView(rootView: HStack { line; duotone; layered })
-      host.frame = NSRect(x: 0, y: 0, width: 120, height: 48)
-      host.layoutSubtreeIfNeeded()
+      // Relocated release smoke check: verify KubaiIcons bundle, deflate payloads, and non-empty rasterized icon geometry.
+      guard let resURL = Bundle.main.resourceURL else {
+        fputs("ERROR: missing Bundle.main.resourceURL\n", stderr)
+        Foundation.exit(1)
+      }
+      let kubaiBundleURL = resURL.appendingPathComponent("KubaiIcons_KubaiIcons.bundle")
+      guard let kubaiBundle = Bundle(url: kubaiBundleURL) else {
+        fputs("ERROR: failed to open KubaiIcons_KubaiIcons.bundle\n", stderr)
+        Foundation.exit(1)
+      }
+      let requiredFiles = [
+        ("line.json", "deflate"), ("duotone.json", "deflate"),
+        ("layered.json", "deflate"), ("layered-motion.js", "deflate"),
+      ]
+      for (name, ext) in requiredFiles {
+        guard kubaiBundle.url(forResource: name, withExtension: ext) != nil else {
+          fputs("ERROR: missing resource \(name).\(ext)\n", stderr)
+          Foundation.exit(1)
+        }
+      }
+      let checks: [(String, AnyView)] = [
+        ("line", AnyView(KubaiLineIcon(.download, progress: 0, size: 32, color: .white))),
+        ("duotone", AnyView(KubaiDuotoneIcon(.folder, progress: 0, size: 32, color: .white))),
+        ("layered", AnyView(KubaiIcon(.inbox, progress: 0, size: 32, color: .white, variant: .soft))),
+      ]
+      for (label, iconView) in checks {
+        let host = NSHostingView(rootView: iconView.frame(width: 32, height: 32))
+        host.frame = NSRect(x: 0, y: 0, width: 32, height: 32)
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+          fputs("ERROR: failed to create bitmap rep for \(label)\n", stderr)
+          Foundation.exit(1)
+        }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        var nonZeroAlpha = 0
+        for y in 0..<rep.pixelsHigh {
+          for x in 0..<rep.pixelsWide {
+            if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.05 {
+              nonZeroAlpha += 1
+            }
+          }
+        }
+        guard nonZeroAlpha >= 10 else {
+          fputs("ERROR: \(label) icon rendered empty (\(nonZeroAlpha) visible pixels)\n", stderr)
+          Foundation.exit(1)
+        }
+      }
       fputs("RESOURCES_OK\n", stdout)
       fflush(stdout)
       Foundation.exit(0)

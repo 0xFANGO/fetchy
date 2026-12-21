@@ -200,15 +200,11 @@ export async function resolveDownloadTargetDir(outputDir, subfolder, options = {
 	await mkdir(outputDir, {recursive: true});
 	const {baseReal, absPath} = await resolveSafeSubfolder(outputDir, rel, {mustExist: false});
 	// Reject targeting an indexed work bundle directory or any descendant beneath it.
-	if (options.libraryDir || options.root || options.checkProtectedWorks !== false) {
-		try {
-			const rows = await readAllWorks(options);
-			const workSavedDirs = collectWorkSavedDirs(rows.map((r) => r.work));
-			if (isProtectedWorkDir(workSavedDirs, absPath)) {
-				throw problem('invalid_folder', '不能将下载目标设为已有作品目录或其子目录。');
-			}
-		} catch (error) {
-			if (error?.code === 'invalid_folder') throw error;
+	if (options.checkProtectedWorks !== false) {
+		const rows = await readAllWorks(options);
+		const workSavedDirs = collectWorkSavedDirs(rows.map((r) => r.work));
+		if (isProtectedWorkDir(workSavedDirs, absPath)) {
+			throw problem('invalid_folder', '不能将下载目标设为已有作品目录或其子目录。');
 		}
 	}
 	try {
@@ -696,18 +692,41 @@ async function moveEntryNoClobber(src, dst, {deferredCleanup, rollbackOps}) {
 	}
 
 	const tryCrossVolumeCopy = async () => {
-		// Register rollback BEFORE starting copy so partial transfers are always cleaned up.
+		// Fail closed with EEXIST before arming destination deletion so a pre-existing file
+		// is never deleted if a later transaction fails.
+		try {
+			await lstat(dst);
+			const existsErr = new Error('Destination already exists');
+			existsErr.code = 'EEXIST';
+			throw existsErr;
+		} catch (statErr) {
+			if (statErr?.code !== 'ENOENT') throw statErr;
+		}
+		let dstOwned = false;
 		rollbackOps.push(async () => {
-			await rm(dst, {recursive: true, force: true}).catch(() => {});
+			if (dstOwned) {
+				await rm(dst, {recursive: true, force: true}).catch(() => {});
+			}
 		});
-		if (info.isDirectory()) {
-			await cp(src, dst, {recursive: true, errorOnExist: true, force: false});
-		} else {
-			await copyFile(src, dst, constants.COPYFILE_EXCL);
+		try {
+			if (info.isDirectory()) {
+				await cp(src, dst, {recursive: true, errorOnExist: true, force: false});
+			} else {
+				await copyFile(src, dst, constants.COPYFILE_EXCL);
+			}
+			dstOwned = true;
+		} catch (copyErr) {
+			if (copyErr?.code === 'EEXIST') {
+				rollbackOps.pop();
+				throw copyErr;
+			}
+			// Partial destination created by a failed copy must be cleaned up on rollback.
+			dstOwned = true;
+			throw copyErr;
 		}
 		await verifyTreeSizesMatch(src, dst);
 		deferredCleanup.push(async () => {
-			await rm(src, {recursive: true, force: true}).catch(() => {});
+			await rm(src, {recursive: true, force: true});
 		});
 		return {crossVolume: true};
 	};
@@ -808,10 +827,16 @@ async function validateSourcePath(srcAbs, baseReal) {
 	if (isStrictlyInside(baseReal, srcAbs)) {
 		await assertNoSymlinkSegmentsInside(baseReal, srcAbs, {allowMissingLeaf: false});
 	} else {
-		// External legacy file outside current outputDir: ensure immediate parent is not a symlink.
-		const parentInfo = await lstat(path.dirname(srcAbs));
-		if (parentInfo.isSymbolicLink()) {
-			throw problem('invalid_folder', '源文件所在目录包含符号链接，已拒绝移动。');
+		// External legacy file outside current outputDir: verify no symlink along the user path
+		// (ignoring macOS canonical top-level aliases like /var -> /private/var, /tmp -> /private/tmp).
+		const resolvedSrc = path.resolve(srcAbs);
+		const realSrc = await realpath(resolvedSrc);
+		const stripPrivatePrefix = (p) =>
+			p.startsWith('/private/var/') || p.startsWith('/private/tmp/')
+				? p.slice('/private'.length)
+				: p;
+		if (stripPrivatePrefix(realSrc) !== stripPrivatePrefix(resolvedSrc)) {
+			throw problem('invalid_folder', '源文件路径包含符号链接，已拒绝移动。');
 		}
 	}
 	return info;
@@ -904,10 +929,6 @@ export async function moveLibraryWorksToFolder(outputDir, keys, targetFolder, op
 
 			if (typeof work.savedDir === 'string' && work.savedDir) {
 				const oldDir = path.resolve(work.savedDir);
-				if (path.dirname(oldDir) === path.resolve(targetAbs)) {
-					alreadyInTarget.push(key);
-					continue;
-				}
 				let info;
 				try {
 					info = await validateSourcePath(oldDir, baseReal);
@@ -920,6 +941,10 @@ export async function moveLibraryWorksToFolder(outputDir, keys, targetFolder, op
 				}
 				if (!info.isDirectory()) {
 					missing.push(key);
+					continue;
+				}
+				if (path.dirname(oldDir) === path.resolve(targetAbs)) {
+					alreadyInTarget.push(key);
 					continue;
 				}
 				const dstDir = await moveIntoDirUnique(oldDir, targetAbs, path.basename(oldDir), true, {
@@ -943,24 +968,26 @@ export async function moveLibraryWorksToFolder(outputDir, keys, targetFolder, op
 			let missingCount = 0;
 
 			for (const oldFile of extFiles) {
-				if (path.dirname(oldFile) === path.resolve(targetAbs)) {
-					continue;
-				}
-				allAlreadyInTarget = false;
 				let info;
 				try {
 					info = await validateSourcePath(oldFile, baseReal);
 				} catch (err) {
 					if (err?.code === 'ENOENT') {
 						missingCount++;
+						allAlreadyInTarget = false;
 						continue;
 					}
 					throw err;
 				}
 				if (!info.isFile()) {
 					missingCount++;
+					allAlreadyInTarget = false;
 					continue;
 				}
+				if (path.dirname(oldFile) === path.resolve(targetAbs)) {
+					continue;
+				}
+				allAlreadyInTarget = false;
 				existingToMove.push(oldFile);
 			}
 
@@ -1230,14 +1257,34 @@ export async function recoverPendingMigration(options = {}) {
 	}
 	try {
 		const journal = JSON.parse(raw);
-		if (journal?.phase === 'committed' && Array.isArray(journal.deferredSourceRemovals)) {
+		if (journal?.phase === 'settings_persisted' && Array.isArray(journal.deferredSourceRemovals)) {
 			for (const src of journal.deferredSourceRemovals) {
 				await rm(src, {recursive: true, force: true}).catch(() => {});
 			}
 			await unlink(journalPath).catch(() => {});
-			return {recovered: true, phase: 'committed', newDir: journal.newDir};
+			return {recovered: true, phase: 'settings_persisted', newDir: journal.newDir};
 		}
-		return {recovered: false, phase: journal?.phase || 'unknown', journal};
+		if (journal?.phase === 'moving' && Array.isArray(journal.movedPairs)) {
+			// Roll back uncommitted moves from a crashed migration so SQLite and disk stay consistent.
+			for (const [src, dst, crossVolume] of [...journal.movedPairs].reverse()) {
+				if (crossVolume) {
+					await rm(dst, {recursive: true, force: true}).catch(() => {});
+				} else {
+					await safeRollbackMove(dst, src);
+				}
+			}
+			await unlink(journalPath).catch(() => {});
+			return {recovered: true, phase: 'rolled_back', oldDir: journal.oldDir};
+		}
+		// phase === 'committed' means SQLite updated but state.json save did not finish before exit:
+		// never delete original files until settings persistence is verified by the controller.
+		return {
+			recovered: false,
+			phase: journal?.phase || 'unknown',
+			newDir: journal?.newDir,
+			deferredSourceRemovals: journal?.deferredSourceRemovals ?? [],
+			journalPath,
+		};
 	} catch {
 		await unlink(journalPath).catch(() => {});
 		return null;
@@ -1287,11 +1334,13 @@ export async function migrateOutputDirectory(
 
 	const ctx = await openLibrary(options);
 	const journalPath = path.join(ctx.root, MIGRATION_JOURNAL_NAME);
+	const movedPairs = [];
 	try {
 		await writeMigrationJournal(ctx.root, {
 			phase: 'moving',
 			oldDir: oldReal,
 			newDir: newReal,
+			movedPairs,
 			startedAt: new Date().toISOString(),
 		});
 
@@ -1305,11 +1354,20 @@ export async function migrateOutputDirectory(
 				deferredCleanup,
 				rollbackOps,
 			});
-			if (deferredCleanup.length > preLen) {
+			const isCrossVol = deferredCleanup.length > preLen;
+			if (isCrossVol) {
 				deferredSourceRemovals.push(src);
 			}
+			movedPairs.push([path.resolve(src), path.resolve(dst), isCrossVol]);
 			replacements.push([path.resolve(src), path.resolve(dst)]);
 			movedEntries++;
+			await writeMigrationJournal(ctx.root, {
+				phase: 'moving',
+				oldDir: oldReal,
+				newDir: newReal,
+				movedPairs,
+				startedAt: new Date().toISOString(),
+			});
 		}
 
 		// Re-read fresh rows inside BEGIN IMMEDIATE transaction.
@@ -1344,10 +1402,17 @@ export async function migrateOutputDirectory(
 		ctx.db.close();
 	}
 
-	// Persist settings (state.json) BEFORE deleting cross-volume source copies.
+	// Persist settings (state.json) BEFORE marking settings_persisted or deleting cross-volume source copies.
 	if (typeof onBeforeCleanup === 'function') {
 		await onBeforeCleanup({oldDir: oldReal, newDir: newReal});
 	}
+	await writeMigrationJournal(path.dirname(journalPath), {
+		phase: 'settings_persisted',
+		oldDir: oldReal,
+		newDir: newReal,
+		deferredSourceRemovals,
+		persistedAt: new Date().toISOString(),
+	});
 
 	for (const cleanup of deferredCleanup) {
 		await cleanup().catch(() => {});
