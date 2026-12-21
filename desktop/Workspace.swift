@@ -2574,118 +2574,133 @@ struct MainView: View {
   private var unifiedToolbarContent: some ToolbarContent {
     if app.pane == .downloads {
       ToolbarItemGroup(placement: .primaryAction) {
-        Menu {
-          Button("粘贴剪贴板链接下载 (⌘V)") {
-            app.pasteAndDownloadFromClipboard()
-          }
-          Button("输入链接下载… (⌘N)") {
-            app.showNewDownloadSheet = true
-          }
-          Divider()
-          Button("导入 JSON 收藏清单… (⌘O)") {
-            app.openImportManifestToken += 1
-          }
-          Divider()
-          Button("新建下载子文件夹…") {
-            let parent = downloads.activeScope.activeSubfolderTarget ?? ""
-            app.promptCreateFolder(parent: parent)
-          }
-        } label: {
-          Label("新建下载", systemImage: "plus")
-        } primaryAction: {
-          app.showNewDownloadSheet = true
-        }
-        .help("新建下载或导入清单")
-
-        Picker("视图", selection: $downloadsViewMode) {
-          Image(systemName: "square.grid.2x2").tag("grid")
-          Image(systemName: "list.bullet").tag("list")
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .help("切换网格或列表视图")
-
-        Button {
-          app.toggleInspectorToken += 1
-        } label: {
-          FetchyLineIcon(
-            name: .panelRight,
-            size: 16,
-            strokeWidth: 1.75,
-            color: app.downloadsInspectorVisible ? fetchyAccent : .secondary
-          )
-        }
-        .help(app.downloadsInspectorVisible ? "隐藏检查器 (⌘I)" : "显示检查器 (⌘I)")
+        downloadsToolbarItems
       }
     } else if app.pane == .collections {
       ToolbarItemGroup(placement: .primaryAction) {
-        if let backfillTarget = activeBackfillTarget {
-          Button {
-            Task {
-              await collections.backfillFolder(
-                platform: backfillTarget.platform, folder: backfillTarget.folder)
-            }
-          } label: {
-            Label("补录历史", systemImage: "clock.arrow.circlepath")
-          }
-          .disabled(collections.isSyncing)
-          .help("继续补录「\(backfillTarget.folder.name)」的历史收藏")
-        }
-
-        Button {
-          Task { await collections.syncAll(force: true) }
-        } label: {
-          if collections.isSyncing {
-            HStack(spacing: 5) {
-              ProgressView().controlSize(.small)
-              Text(collections.syncingPlatform.map { "同步 \(platformName($0))…" } ?? "同步中…")
-            }
-          } else {
-            HStack(spacing: 5) {
-              FetchyLineIcon(name: .rotateCw, size: 14, strokeWidth: 1.75, color: .primary)
-              Text("同步")
-            }
-          }
-        }
-        .disabled(collections.isSyncing)
-        .help("增量同步所有已登录平台的收藏夹")
-
-        Picker(
-          "视图",
-          selection: Binding(
-            get: { collections.viewMode },
-            set: { collections.viewMode = $0 }
-          )
-        ) {
-          Image(systemName: "square.grid.2x2").tag(CollectionViewMode.grid)
-          Image(systemName: "list.bullet").tag(CollectionViewMode.list)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .help("切换网格或列表视图")
-
-        Button {
-          app.toggleInspectorToken += 1
-        } label: {
-          FetchyLineIcon(
-            name: .panelRight,
-            size: 16,
-            strokeWidth: 1.75,
-            color: collections.inspectorOpen ? fetchyAccent : .secondary
-          )
-        }
-        .help(collections.inspectorOpen ? "隐藏详情检查器 (⌘I)" : "显示详情检查器 (⌘I)")
+        collectionsToolbarItems
       }
     } else if app.pane == .browser {
       ToolbarItemGroup(placement: .primaryAction) {
-        Button {
-          downloads.openDownloadsFolder()
-        } label: {
-          FetchyLineIcon(name: .folder, size: 16, strokeWidth: 1.75, color: .secondary)
-        }
-        .help("在访达中打开下载文件夹")
+        browserToolbarItems
       }
     }
+  }
+
+  @ViewBuilder
+  private var downloadsToolbarItems: some View {
+    Menu {
+      Button("粘贴剪贴板链接下载 (⌘V)") {
+        app.pasteAndDownloadFromClipboard()
+      }
+      Button("输入链接下载… (⌘N)") {
+        app.showNewDownloadSheet = true
+      }
+      Divider()
+      Button("导入 JSON 收藏清单… (⌘O)") {
+        app.openImportManifestToken += 1
+      }
+      Divider()
+      Button("新建下载子文件夹…") {
+        let parent = downloads.activeScope.activeSubfolderTarget ?? ""
+        app.promptCreateFolder(parent: parent)
+      }
+    } label: {
+      Label("新建下载", systemImage: "plus")
+    } primaryAction: {
+      app.showNewDownloadSheet = true
+    }
+    .help("新建下载或导入清单")
+
+    Picker("视图", selection: $downloadsViewMode) {
+      Image(systemName: "square.grid.2x2").tag("grid")
+      Image(systemName: "list.bullet").tag("list")
+    }
+    .pickerStyle(.segmented)
+    .labelsHidden()
+    .help("切换网格或列表视图")
+
+    Button {
+      app.toggleInspectorToken += 1
+    } label: {
+      FetchyLineIcon(
+        name: .panelRight,
+        size: 16,
+        strokeWidth: 1.75,
+        color: app.downloadsInspectorVisible ? fetchyAccent : .secondary
+      )
+    }
+    .help(app.downloadsInspectorVisible ? "隐藏检查器 (⌘I)" : "显示检查器 (⌘I)")
+  }
+
+  @ViewBuilder
+  private var collectionsToolbarItems: some View {
+    if let backfillTarget = activeBackfillTarget {
+      Button {
+        Task {
+          await collections.backfillFolder(
+            platform: backfillTarget.platform, folder: backfillTarget.folder)
+        }
+      } label: {
+        Label("补录历史", systemImage: "clock.arrow.circlepath")
+      }
+      .disabled(collections.isSyncing)
+      .help("继续补录「\(backfillTarget.folder.name)」的历史收藏")
+    }
+
+    Button {
+      Task { await collections.syncAll(force: true) }
+    } label: {
+      if collections.isSyncing {
+        HStack(spacing: 5) {
+          ProgressView().controlSize(.small)
+          Text(collections.syncingPlatform.map { "同步 \(platformName($0))…" } ?? "同步中…")
+        }
+      } else {
+        HStack(spacing: 5) {
+          FetchyLineIcon(name: .rotateCw, size: 14, strokeWidth: 1.75, color: .primary)
+          Text("同步")
+        }
+      }
+    }
+    .disabled(collections.isSyncing)
+    .help("增量同步所有已登录平台的收藏夹")
+
+    Picker(
+      "视图",
+      selection: Binding(
+        get: { collections.viewMode },
+        set: { collections.viewMode = $0 }
+      )
+    ) {
+      Image(systemName: "square.grid.2x2").tag(CollectionViewMode.grid)
+      Image(systemName: "list.bullet").tag(CollectionViewMode.list)
+    }
+    .pickerStyle(.segmented)
+    .labelsHidden()
+    .help("切换网格或列表视图")
+
+    Button {
+      app.toggleInspectorToken += 1
+    } label: {
+      FetchyLineIcon(
+        name: .panelRight,
+        size: 16,
+        strokeWidth: 1.75,
+        color: collections.inspectorOpen ? fetchyAccent : .secondary
+      )
+    }
+    .help(collections.inspectorOpen ? "隐藏详情检查器 (⌘I)" : "显示详情检查器 (⌘I)")
+  }
+
+  @ViewBuilder
+  private var browserToolbarItems: some View {
+    Button {
+      downloads.openDownloadsFolder()
+    } label: {
+      FetchyLineIcon(name: .folder, size: 16, strokeWidth: 1.75, color: .secondary)
+    }
+    .help("在访达中打开下载文件夹")
   }
 }
 

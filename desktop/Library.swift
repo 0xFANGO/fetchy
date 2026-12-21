@@ -371,123 +371,136 @@ struct DownloadsHomePane: View {
     downloads.activeScope == .failed
   }
 
+  @ViewBuilder
+  private var primaryListBody: some View {
+    if isShowingFailedScope {
+      FailedDownloadsSection(downloads: downloads)
+    } else if !loaded {
+      ProgressView("正在加载下载列表…")
+        .frame(maxWidth: .infinity, minHeight: 260)
+    } else if let loadError, entries.isEmpty {
+      errorRecoveryState(loadError)
+    } else if entries.isEmpty {
+      emptyState
+    } else if viewMode == "list" {
+      listView
+    } else {
+      gridView
+    }
+  }
+
+  @ViewBuilder
+  private var paginationFooter: some View {
+    if loadingMore {
+      HStack(spacing: 8) {
+        ProgressView().controlSize(.small)
+        Text("正在加载更多…").font(.caption).foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 8)
+    } else if more && !isShowingFailedScope && !entries.isEmpty {
+      HStack {
+        Text(
+          totalCount.map { "已显示 \(entries.count) / 共 \($0) 项" }
+            ?? "已显示 \(entries.count) 项"
+        )
+        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        Spacer()
+        Button("加载更多") { Task { await loadMore() } }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+      }
+      .padding(.top, 4)
+    }
+  }
+
+  private var mainCanvasView: some View {
+    ZStack(alignment: .bottom) {
+      VStack(spacing: 0) {
+        if showMissingDepBanner {
+          dependencyBanner
+          Divider().opacity(0.6)
+        }
+
+        if let clip = clipboardCandidate {
+          clipboardPillBanner(clip)
+          Divider().opacity(0.6)
+        }
+
+        if !isShowingFailedScope {
+          filterHeaderBar
+          Divider().opacity(0.6)
+        }
+
+        ScrollViewReader { scrollProxy in
+          ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+              if !downloads.active.isEmpty && !isShowingFailedScope {
+                ActiveDownloadsSection(downloads: downloads)
+              }
+
+              if !isShowingFailedScope && !downloads.failed.isEmpty {
+                InlineFailedDownloadsSection(downloads: downloads) {
+                  downloads.activeScope = .failed
+                }
+              }
+
+              primaryListBody
+              paginationFooter
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, selection.count >= 2 ? 78 : 24)
+            .frame(maxWidth: .infinity, alignment: .top)
+          }
+          .background {
+            // Clicking blank canvas in either Grid or List clears selection cleanly.
+            Color.clear
+              .contentShape(Rectangle())
+              .onTapGesture {
+                if !selection.isEmpty { selection.removeAll() }
+              }
+          }
+          .onChange(of: anchor) { _, targetId in
+            if let targetId {
+              withAnimation(.easeOut(duration: 0.14)) {
+                scrollProxy.scrollTo(targetId)
+              }
+            }
+          }
+        }
+      }
+
+      // Restrained floating batch capsule — ONLY shown when 2+ items are selected!
+      if selection.count >= 2 && !isShowingFailedScope {
+        floatingBatchCapsule
+          .padding(.bottom, 18)
+          .transition(.move(edge: .bottom).combined(with: .opacity))
+          .zIndex(40)
+      }
+
+      if isDropTargeted {
+        dropOverlay
+          .transition(.opacity)
+          .zIndex(50)
+      }
+    }
+    .background(Color(nsColor: .windowBackgroundColor))
+    .background {
+      GeometryReader { geo in
+        Color.clear
+          .onAppear { updateGridColumns(for: geo.size.width) }
+          .onChange(of: geo.size.width) { _, w in updateGridColumns(for: w) }
+      }
+    }
+    .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted) { providers in
+      handleDrop(providers)
+    }
+  }
+
   var body: some View {
     HStack(spacing: 0) {
-      ZStack(alignment: .bottom) {
-        VStack(spacing: 0) {
-          if showMissingDepBanner {
-            dependencyBanner
-            Divider().opacity(0.6)
-          }
-
-          if let clip = clipboardCandidate {
-            clipboardPillBanner(clip)
-            Divider().opacity(0.6)
-          }
-
-          if !isShowingFailedScope {
-            filterHeaderBar
-            Divider().opacity(0.6)
-          }
-
-          ScrollViewReader { scrollProxy in
-            ScrollView {
-              VStack(alignment: .leading, spacing: 18) {
-                if !downloads.active.isEmpty && !isShowingFailedScope {
-                  ActiveDownloadsSection(downloads: downloads)
-                }
-
-                if !isShowingFailedScope && !downloads.failed.isEmpty {
-                  InlineFailedDownloadsSection(downloads: downloads) {
-                    downloads.activeScope = .failed
-                  }
-                }
-
-                if isShowingFailedScope {
-                  FailedDownloadsSection(downloads: downloads)
-                } else if !loaded {
-                  ProgressView("正在加载下载列表…")
-                    .frame(maxWidth: .infinity, minHeight: 260)
-                } else if let loadError, entries.isEmpty {
-                  errorRecoveryState(loadError)
-                } else if entries.isEmpty {
-                  emptyState
-                } else if viewMode == "list" {
-                  listView
-                } else {
-                  gridView
-                }
-
-                if loadingMore {
-                  HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("正在加载更多…").font(.caption).foregroundStyle(.secondary)
-                  }
-                  .frame(maxWidth: .infinity)
-                  .padding(.vertical, 8)
-                } else if more && !isShowingFailedScope && !entries.isEmpty {
-                  HStack {
-                    Text(
-                      totalCount.map { "已显示 \(entries.count) / 共 \($0) 项" }
-                        ?? "已显示 \(entries.count) 项"
-                    )
-                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                    Spacer()
-                    Button("加载更多") { Task { await loadMore() } }
-                      .buttonStyle(.bordered)
-                      .controlSize(.small)
-                  }
-                  .padding(.top, 4)
-                }
-              }
-              .padding(.horizontal, 20)
-              .padding(.top, 16)
-              .padding(.bottom, selection.count >= 2 ? 78 : 24)
-              .frame(maxWidth: .infinity, alignment: .top)
-            }
-            .background {
-              // Clicking blank canvas in either Grid or List clears selection cleanly.
-              Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture {
-                  if !selection.isEmpty { selection.removeAll() }
-                }
-            }
-            .onChange(of: anchor) { _, targetId in
-              if let targetId {
-                withAnimation(.easeOut(duration: 0.14)) {
-                  scrollProxy.scrollTo(targetId)
-                }
-              }
-            }
-          }
-        }
-
-        // Restrained floating batch capsule — ONLY shown when 2+ items are selected!
-        if selection.count >= 2 && !isShowingFailedScope {
-          floatingBatchCapsule
-            .padding(.bottom, 18)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .zIndex(40)
-        }
-
-        if isDropTargeted {
-          dropOverlay
-            .transition(.opacity)
-            .zIndex(50)
-        }
-      }
-      .background(Color(nsColor: .windowBackgroundColor))
-      .background {
-        GeometryReader { geo in
-          Color.clear
-            .onAppear { updateGridColumns(for: geo.size.width) }
-            .onChange(of: geo.size.width) { _, w in updateGridColumns(for: w) }
-        }
-      }
-      .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted) { providers in
-        handleDrop(providers)
-      }
+      mainCanvasView
 
       if showInspector, let entry = inspectedEntry {
         Divider()
