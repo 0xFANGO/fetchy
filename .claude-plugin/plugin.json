@@ -1,6 +1,6 @@
 {
 	"name": "fetchy",
-	"version": "0.6.0",
+	"version": "0.7.0",
 	"description": "Save videos, audio, posts, and collections locally and search synced bookmarks via Fetchy's read-only local MCP server and Agent Skill.",
 	"author": {
 		"name": "0xFANGO",

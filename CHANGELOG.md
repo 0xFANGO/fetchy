@@ -4,6 +4,17 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Added
+
+- Added structured collection transcript persistence (`item_transcripts` SQLite table) with `fetchy collections transcript <key>` CLI read/write/delete commands and transcript inclusion on `getCollectionItem`.
+- Added sanitized portable collection snapshot export (`fetchy collections export --include-works --include-transcripts --out <file>`), outputting deterministic schema v1 JSON with local paths, `file://` URIs, cookies, and signed URL query tokens stripped.
+- Added opt-in write and download flags for `fetchy mcp` (`--allow-write` exposing `update_collection_notes` and `save_item_transcript`; `--allow-download` exposing `archive_item` with `audioOnly`), plus read-only `get_item_transcript`, while keeping default `fetchy mcp` strictly read-only.
+- Added `--mode <incremental|backfill>` support to `fetchy collections sync bilibili`.
+- Added opt-in platform soft subtitle extraction (`fetchy get --subtitles` and `--subtitle-langs`) with `.vtt` and `.srt` archive attachment support that keeps primary media filenames and selection intact.
+- Added YouTube playlist collection sync (`fetchy collections sync youtube --playlist <url>`) for idempotent cross-platform indexing alongside Bilibili, Xiaohongshu, and X.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added
@@ -134,7 +145,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 - CLI and Node API for single-video downloads from YouTube, Bilibili,
   Xiaohongshu and Douyin, with MP4 validation.
 
-[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.6.0...main
+[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.7.0...main
+[0.7.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.7.0
 [0.6.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.6.0
 [0.5.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.5.0
 [0.4.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.4.0
