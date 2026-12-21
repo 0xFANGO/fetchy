@@ -47,7 +47,10 @@ const resources = path.join(contents, 'Resources'),
 	app = path.join(resources, 'app');
 async function tool(name, args) {
 	const result = await runProcess(name, args, {timeoutMs: 240000});
-	if (result.code !== 0) throw new Error(result.stderr || name + ' failed');
+	if (result.code !== 0) {
+		const details = [result.stderr, result.stdout].filter(Boolean).join('\n').trim();
+		throw new Error(details.slice(-8000) || name + ' failed');
+	}
 }
 
 const PINNED_ARM64_RUNTIME = [
@@ -245,7 +248,7 @@ try {
 			derivedDataPath,
 			'-clonedSourcePackagesDirPath',
 			spmCachePath,
-			`OTHER_SWIFT_FLAGS=-debug-prefix-map ${normalizedRoot}=/src -file-prefix-map ${normalizedRoot}=/src`,
+			`OTHER_SWIFT_FLAGS=$(inherited) -debug-prefix-map ${normalizedRoot}=/src -file-prefix-map ${normalizedRoot}=/src`,
 			'build',
 		]);
 	} finally {

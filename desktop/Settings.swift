@@ -288,33 +288,31 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
   // MARK: - NSToolbarDelegate
 
-  nonisolated func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+  func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
     SettingsTab.allCases.map(\.toolbarIdentifier)
   }
 
-  nonisolated func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+  func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
     SettingsTab.allCases.map(\.toolbarIdentifier)
   }
 
-  nonisolated func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+  func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
     SettingsTab.allCases.map(\.toolbarIdentifier)
   }
 
-  nonisolated func toolbar(
+  func toolbar(
     _ toolbar: NSToolbar,
     itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
     willBeInsertedIntoToolbar flag: Bool
   ) -> NSToolbarItem? {
-    MainActor.assumeIsolated {
-      guard let tab = SettingsTab.allCases.first(where: { $0.toolbarIdentifier == itemIdentifier })
-      else { return nil }
-      let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-      item.label = tab.title
-      item.image = NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.title)
-      item.target = self
-      item.action = #selector(toolbarTabClicked(_:))
-      return item
-    }
+    guard let tab = SettingsTab.allCases.first(where: { $0.toolbarIdentifier == itemIdentifier })
+    else { return nil }
+    let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+    item.label = tab.title
+    item.image = NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.title)
+    item.target = self
+    item.action = #selector(toolbarTabClicked(_:))
+    return item
   }
 }
 
