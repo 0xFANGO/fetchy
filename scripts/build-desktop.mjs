@@ -46,10 +46,15 @@ const bundle = path.join(staging, 'Fetchy.app'),
 const resources = path.join(contents, 'Resources'),
 	app = path.join(resources, 'app');
 async function tool(name, args) {
-	const result = await runProcess(name, args, {timeoutMs: 240000});
+	const result = await runProcess(name, args, {timeoutMs: 600000});
 	if (result.code !== 0) {
-		const details = [result.stderr, result.stdout].filter(Boolean).join('\n').trim();
-		throw new Error(details.slice(-8000) || name + ' failed');
+		const combined = [result.stderr, result.stdout].filter(Boolean).join('\n').trim();
+		const errorLines = combined
+			.split('\n')
+			.filter((line) => /\berror:|fatal error|\*\* BUILD FAILED \*\*/i.test(line))
+			.slice(0, 40)
+			.join('\n');
+		throw new Error(errorLines || combined.slice(-8000) || name + ' failed');
 	}
 }
 
@@ -238,6 +243,7 @@ try {
 		// consistently across Xcode 16.x (CI) and Xcode 26/27+ (local), avoiding CLI-only fatalError.
 		process.chdir(desktopDir);
 		await tool('/usr/bin/xcodebuild', [
+			'-quiet',
 			'-scheme',
 			'FetchyDesktop',
 			'-configuration',
