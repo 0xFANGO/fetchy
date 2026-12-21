@@ -1313,8 +1313,14 @@ test('MCP read-only default gating vs --allow-write and --allow-download opt-in 
 	assert.ok(archiveDef);
 	assert.equal(archiveDef.annotations.readOnlyHint, false);
 
-	// Reject non-http(s) URLs
-	for (const badUrl of ['file:///etc/passwd', 'javascript:alert(1)', 'not a url']) {
+	// Reject non-http(s) URLs and URLs with embedded credentials
+	for (const badUrl of [
+		'file:///etc/passwd',
+		'javascript:alert(1)',
+		'not a url',
+		'https://user:pass@example.com/video',
+		'https://tokenonly@example.com/video',
+	]) {
 		const badRes = await downloadServer.handleMessage({
 			jsonrpc: '2.0',
 			id: badUrl,
@@ -1323,6 +1329,37 @@ test('MCP read-only default gating vs --allow-write and --allow-download opt-in 
 		});
 		assert.equal(badRes.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
 	}
+
+	// Reject malformed fromBrowser specs
+	for (const badBrowser of ['../chrome', 'chrome:..', 'chrome:.', 'chrome:a/b', 'chrome;id']) {
+		const badRes = await downloadServer.handleMessage({
+			jsonrpc: '2.0',
+			id: badBrowser,
+			method: 'tools/call',
+			params: {
+				name: 'archive_item',
+				arguments: {url: 'https://www.bilibili.com/video/BV1opt000001/', fromBrowser: badBrowser},
+			},
+		});
+		assert.equal(badRes.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+	}
+
+	// Default Node API archive_item without browser adapter rejects fromBrowser explicitly
+	const defaultDownloadServer = createMcpServer({root: dir, allowDownload: true});
+	const noAdapterRes = await defaultDownloadServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 'no-adapter',
+		method: 'tools/call',
+		params: {
+			name: 'archive_item',
+			arguments: {
+				url: 'https://www.bilibili.com/video/BV1opt000001/',
+				fromBrowser: 'chrome',
+			},
+		},
+	});
+	assert.equal(noAdapterRes.result.isError, true);
+	assert.equal(JSON.parse(noAdapterRes.result.content[0].text).error.code, 'invalid_options');
 
 	// Clean delegation
 	const dlRes = await downloadServer.handleMessage({

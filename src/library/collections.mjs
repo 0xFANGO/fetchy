@@ -27,6 +27,11 @@ const MAX_TRANSCRIPT_TEXT_LENGTH = 2_000_000;
 const MAX_TRANSCRIPT_SEGMENTS = 50_000;
 const LOCAL_PATH_KEY_RE = /(?:path|filepath|saveddir|savedfiles|filename|(?:^|[_-])dir$)/i;
 const ABSOLUTE_FS_PATH_RE = /^(?:\/(?!\/)|~\/|[A-Za-z]:[\\/]|\\\\)/;
+const EMBEDDED_LOCAL_PATH_RE =
+	/(^|[\s"'=(])(?:file:\/\/[^\s"')<>]*|\/(?:Users|home|var|tmp|private|etc|opt|mnt|Volumes)\/[^\s"')<>]*|~\/[^\s"')<>]*|[A-Za-z]:[\\/][^\s"')<>]*|\\\\[^\s"')<>]+)/gi;
+const EXPORT_SENSITIVE_KV_RE =
+	/\b(?:xsec_token|access_token|auth_token|token|signature|sig|sign|cookie|sessdata|bili_jct|ct0|web_session|x-amz-signature|x-goog-signature|wssecret|wstime|api[_-]?key|access[_-]?key|password|passwd|auth)\s*[:=]\s*[^\s&;"',)]+/gi;
+const EXPORT_BEARER_RE = /\bbearer\s+[A-Za-z0-9._~+/-]{4,}/gi;
 const SENSITIVE_META_KEY_RE =
 	/(?:token|cookie|auth|secret|signature|password|passwd|session|credential|header|sessdata|bili_jct|ct0|wssecret|wstime|policy|key[_-]?pair[_-]?id|x-(?:amz|goog|oss|cos|bce|qiniu)-|(?:^|[_-])(?:sig|sign|pwd|expires?)(?:$|[_-]))/i;
 const SENSITIVE_VALUE_RE =
@@ -265,12 +270,30 @@ function sanitizeExportUrl(raw, {httpsOnly = false} = {}) {
 	return href.length <= 4096 ? href : null;
 }
 
+function scrubExportString(raw, {dropOnLocalPath = false} = {}) {
+	if (typeof raw !== 'string') return '';
+	const trimmed = raw.trim();
+	if (!trimmed) return '';
+	if (dropOnLocalPath && (ABSOLUTE_FS_PATH_RE.test(trimmed) || /^file:\/\//i.test(trimmed))) {
+		return undefined;
+	}
+	let cleaned = raw.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+		const safe = sanitizeExportUrl(match);
+		return safe ?? '[redacted-url]';
+	});
+	cleaned = cleaned.replace(EMBEDDED_LOCAL_PATH_RE, '$1[redacted-path]');
+	cleaned = cleaned.replace(EXPORT_SENSITIVE_KV_RE, '[redacted]');
+	cleaned = cleaned.replace(EXPORT_BEARER_RE, '[redacted]');
+	if (ABSOLUTE_FS_PATH_RE.test(cleaned.trim())) {
+		return dropOnLocalPath ? undefined : '[redacted-path]';
+	}
+	return cleaned;
+}
+
 function stripLocalPathsFromMeta(value, depth = 0) {
 	if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
 	if (typeof value === 'string') {
-		const trimmed = value.trim();
-		if (ABSOLUTE_FS_PATH_RE.test(trimmed)) return undefined;
-		return value;
+		return scrubExportString(value, {dropOnLocalPath: true});
 	}
 	if (depth >= 4) return undefined;
 	if (Array.isArray(value)) {
@@ -1168,7 +1191,7 @@ export async function exportCollectionsSnapshot(options = {}) {
 			label: p.label,
 			status: p.status,
 			reason: p.reason ?? null,
-			message: p.message ?? '',
+			message: scrubExportString(p.message ?? ''),
 			lastSyncAt: p.lastSyncAt ?? null,
 			lastSuccessAt: p.lastSuccessAt ?? null,
 			cooldownUntil: p.cooldownUntil ?? null,

@@ -1868,8 +1868,21 @@ test('exportCollectionsSnapshot produces schema v1 with deterministic sort and s
 					localPath: '/Users/alice/private/movie.mp4',
 					secret_token: 'SECRET_META',
 					nestedPath: '/tmp/secret/file.txt',
+					fileUrl: 'file:///Users/alice/private/movie.mp4',
+					note: 'cached at /Users/alice/cache/a.bin',
 				}),
 				'bilibili:BV1exp000001',
+			);
+
+		ctx.db
+			.prepare(
+				`UPDATE collection_sync_state
+				 SET message = ?
+				 WHERE platform = ?`,
+			)
+			.run(
+				'Failed reading /Users/alice/private/cookies.txt for https://api.bilibili.com/x?xsec_token=SECRET123&SESSDATA=COOKIE456&p=1 (Bearer secret_bearer_999)',
+				'bilibili',
 			);
 
 		const workRow = ctx.db.prepare('SELECT record FROM works WHERE key = ?').get('x:200');
@@ -1907,8 +1920,11 @@ test('exportCollectionsSnapshot produces schema v1 with deterministic sort and s
 	);
 	assert.deepEqual(
 		snap.platforms.map((p) => p.platform),
-		['bilibili', 'x', 'xiaohongshu'],
+		COLLECTION_PLATFORMS.map((p) => p.platform).sort(),
 	);
+	const biliPlatform = snap.platforms.find((p) => p.platform === 'bilibili');
+	assert.equal(biliPlatform.message.includes('https://api.bilibili.com/x?p=1'), true);
+	assert.equal(biliPlatform.message.includes('[redacted-path]'), true);
 
 	// Verify item sanitization and transcript / archivedText population
 	const bili = snap.items.find((i) => i.key === 'bilibili:BV1exp000001');
@@ -1922,7 +1938,7 @@ test('exportCollectionsSnapshot produces schema v1 with deterministic sort and s
 	assert.equal(bili.sourceUrl, 'https://www.bilibili.com/video/BV1exp000001/?p=2');
 	assert.equal(bili.transcript.text, 'Spoken transcript content for video A.');
 	assert.equal(bili.archivedText, 'Spoken transcript content for video A.');
-	assert.deepEqual(bili.rawMeta, {safeField: 'ok'});
+	assert.deepEqual(bili.rawMeta, {safeField: 'ok', note: 'cached at [redacted-path]'});
 
 	const x200 = snap.items.find((i) => i.key === 'x:200');
 	assert.equal(x200.archived, true);
@@ -1948,10 +1964,17 @@ test('exportCollectionsSnapshot produces schema v1 with deterministic sort and s
 	const serialized = JSON.stringify(snap);
 	for (const forbidden of [
 		'/Users/',
+		'file://',
 		'/tmp/secret',
+		'cookies.txt',
+		'cache/a.bin',
 		root,
 		'xsec_token',
+		'SESSDATA',
+		'COOKIE456',
+		'secret_bearer_999',
 		'SECRET_',
+		'SECRET123',
 		'WORK_SECRET',
 		'WORK_SIG',
 		'x-amz-signature',

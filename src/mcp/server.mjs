@@ -11,6 +11,7 @@ import {
 	searchLibrary as defaultSearchLibrary,
 } from '../library/index.mjs';
 import {entryIdentity} from '../library/content.mjs';
+import {problem} from '../library/storage.mjs';
 import {resolveTarget} from '../urls.mjs';
 
 export const JSON_RPC_ERRORS = Object.freeze({
@@ -341,7 +342,10 @@ async function loadCollectionsModule() {
 	return collectionsModulePromise;
 }
 
-async function defaultArchiveItem({url, audioOnly = false}, options = {}) {
+async function defaultArchiveItem({url, audioOnly = false, fromBrowser}, options = {}) {
+	if (fromBrowser) {
+		throw problem('invalid_options', 'fromBrowser requires CLI/desktop browser cookie adapter.');
+	}
 	const root = libraryRoot(options);
 	const tmp = await mkdtemp(path.join(tmpdir(), 'fetchy-mcp-archive-'));
 	try {
@@ -611,7 +615,36 @@ function validateHttpUrl(raw) {
 			'Argument "url" must use the http: or https: protocol.',
 		);
 	}
+	if (parsed.username || parsed.password) {
+		throw new RpcError(
+			JSON_RPC_ERRORS.INVALID_PARAMS,
+			'Argument "url" must not contain embedded credentials.',
+		);
+	}
 	return parsed.href;
+}
+
+function validateFromBrowser(raw) {
+	if (raw === undefined) return undefined;
+	const spec = optionalString({fromBrowser: raw}, 'fromBrowser');
+	if (!spec) return undefined;
+	if (!/^[A-Za-z0-9_-]+(?::[^/\\\0]+)?$/.test(spec)) {
+		throw new RpcError(
+			JSON_RPC_ERRORS.INVALID_PARAMS,
+			'Argument "fromBrowser" must be a valid browser identifier (e.g. chrome or chrome:Profile 1).',
+		);
+	}
+	const colonIdx = spec.indexOf(':');
+	if (colonIdx !== -1) {
+		const profile = spec.slice(colonIdx + 1);
+		if (profile === '.' || profile === '..') {
+			throw new RpcError(
+				JSON_RPC_ERRORS.INVALID_PARAMS,
+				'Argument "fromBrowser" profile name is invalid.',
+			);
+		}
+	}
+	return spec;
 }
 
 function sanitizePublicErrorMessage(message) {
@@ -905,7 +938,7 @@ export function createMcpServer({
 			assertAllowedKeys(args, new Set(['url', 'audioOnly', 'fromBrowser']), 'archive_item');
 			const url = validateHttpUrl(args.url);
 			const audioOnly = optionalBoolean(args, 'audioOnly') ?? false;
-			const fromBrowser = optionalString(args, 'fromBrowser');
+			const fromBrowser = validateFromBrowser(args.fromBrowser);
 			return store.archiveItem(
 				{
 					url,
