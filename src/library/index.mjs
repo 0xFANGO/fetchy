@@ -39,6 +39,7 @@ export {
 	migrateOutputDirectory,
 	moveLibraryWorksToFolder,
 	normalizeRelativeFolder,
+	recoverPendingMigration,
 	renameDownloadFolder,
 	resolveDownloadTargetDir,
 	validateFolderName,

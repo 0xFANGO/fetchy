@@ -661,6 +661,7 @@ export class NativeController extends EventEmitter {
 		return {...this.snapshot(), selectionConfirmed};
 	}
 	async saveSettings({outputDir, source}) {
+		this.library?.assertNotMutating?.();
 		// Extension callers may only save a picker-selected, existing, or default directory.
 		// Trusted local desktop callers (NSOpenPanel via bridge/socket) pass source: 'desktop'.
 		if (
@@ -697,24 +698,40 @@ export class NativeController extends EventEmitter {
 			createDefault: true,
 			defaultDirectory: this.defaultDirectory,
 		});
-		const current = this.settings.outputDir || this.defaultDirectory;
-		let migration = {oldDir: current, newDir: target, movedEntries: 0, updatedWorks: 0};
-		if (mode === 'migrate') {
-			migration = await migrateOutputDirectory(current, target, {
-				activeTasksCount: this.activeTasksCount(),
-				root: process.env.FETCHY_LIBRARY_DIR || path.join(this.directory, 'library'),
-			});
-		}
-		this.settings.outputDir = target;
-		this.pendingDirectory = null;
-		this.library?.markDirty();
-		await this.changed();
-		this.library?.scheduleStatePush({immediate: true});
-		return {
-			...this.snapshot(),
-			mode,
-			migration,
+		const runChange = async () => {
+			const current = this.settings.outputDir || this.defaultDirectory;
+			let migration = {oldDir: current, newDir: target, movedEntries: 0, updatedWorks: 0};
+			let saved = false;
+			if (mode === 'migrate') {
+				migration = await migrateOutputDirectory(current, target, {
+					activeTasksCount: this.activeTasksCount(),
+					root: process.env.FETCHY_LIBRARY_DIR || path.join(this.directory, 'library'),
+					onBeforeCleanup: async () => {
+						this.settings.outputDir = target;
+						this.pendingDirectory = null;
+						this.library?.markDirty();
+						await this.changed();
+						saved = true;
+					},
+				});
+			}
+			if (!saved) {
+				this.settings.outputDir = target;
+				this.pendingDirectory = null;
+				this.library?.markDirty();
+				await this.changed();
+			}
+			this.library?.scheduleStatePush({immediate: true});
+			return {
+				...this.snapshot(),
+				mode,
+				migration,
+			};
 		};
+		if (this.library?.withMutationLock) {
+			return this.library.withMutationLock(runChange);
+		}
+		return runChange();
 	}
 	async reveal({taskId}) {
 		if (this.task?.id !== taskId || this.task.status !== 'completed' || !this.task.result?.filepath)

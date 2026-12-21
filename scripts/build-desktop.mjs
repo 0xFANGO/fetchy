@@ -224,53 +224,52 @@ try {
 	if (swiftSources.length === 0) throw new Error('No Swift sources found in desktop/.');
 
 	const scratchPath = path.join(root, '.local/swift-build');
+	const derivedDataPath = path.join(scratchPath, 'xcode');
+	const spmCachePath = path.join(scratchPath, 'spm');
 	await mkdir(scratchPath, {recursive: true});
 	const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
-	await tool('/usr/bin/swift', [
-		'build',
-		'-c',
-		'release',
-		'--package-path',
-		desktopDir,
-		'--scratch-path',
-		scratchPath,
-		'--arch',
-		arch,
-		'--product',
-		'Fetchy',
-	]);
-	const binDirResult = await runProcess(
-		'/usr/bin/swift',
-		[
+	const normalizedRoot = path.resolve(root);
+	const prevCwd = process.cwd();
+	try {
+		// Use xcodebuild so SwiftPM generates the macOS App Bundle.main.resourceURL accessor
+		// consistently across Xcode 16.x (CI) and Xcode 26/27+ (local), avoiding CLI-only fatalError.
+		process.chdir(desktopDir);
+		await tool('/usr/bin/xcodebuild', [
+			'-scheme',
+			'FetchyDesktop',
+			'-configuration',
+			'Release',
+			'-destination',
+			`platform=macOS,arch=${arch}`,
+			'-derivedDataPath',
+			derivedDataPath,
+			'-clonedSourcePackagesDirPath',
+			spmCachePath,
+			`OTHER_SWIFT_FLAGS=-debug-prefix-map ${normalizedRoot}=/src -file-prefix-map ${normalizedRoot}=/src`,
 			'build',
-			'-c',
-			'release',
-			'--package-path',
-			desktopDir,
-			'--scratch-path',
-			scratchPath,
-			'--arch',
-			arch,
-			'--show-bin-path',
-		],
-		{timeoutMs: 60000},
-	);
-	if (binDirResult.code !== 0) {
-		throw new Error(binDirResult.stderr || 'swift build --show-bin-path failed');
+		]);
+	} finally {
+		process.chdir(prevCwd);
 	}
-	const builtBinDir = binDirResult.stdout.trim();
+	const builtBinDir = path.join(derivedDataPath, 'Build/Products/Release');
 	const builtBinary = path.join(builtBinDir, 'Fetchy');
 	await cp(builtBinary, binary);
 	await chmod(binary, 0o755);
+	await tool('/usr/bin/strip', ['-x', binary]);
 
-	// Copy SwiftPM resource bundles (e.g. KubaiIcons_KubaiIcons.bundle) into Contents/Resources.
-	const builtEntries = await readdir(builtBinDir, {withFileTypes: true});
-	for (const entry of builtEntries) {
-		if (!entry.name.endsWith('.bundle')) continue;
-		await cp(path.join(builtBinDir, entry.name), path.join(resources, entry.name), {
-			recursive: true,
-		});
+	// Copy only the allowlisted SwiftPM resource bundle into Contents/Resources.
+	const requiredBundles = ['KubaiIcons_KubaiIcons.bundle'];
+	for (const bundleName of requiredBundles) {
+		const srcBundle = path.join(builtBinDir, bundleName);
+		await stat(srcBundle);
+		await cp(srcBundle, path.join(resources, bundleName), {recursive: true});
 	}
+
+	// Include KubaiIcons MIT license notice in Contents/Resources/ThirdPartyNotices.
+	const noticesDir = path.join(resources, 'ThirdPartyNotices');
+	await mkdir(noticesDir, {recursive: true});
+	const kubaiLicense = path.join(spmCachePath, 'checkouts/kubai-icons-swift/LICENSE');
+	await cp(kubaiLicense, path.join(noticesDir, 'KubaiIcons-LICENSE.txt'));
 	for (const directory of ['bin', 'src', 'native'])
 		await cp(path.join(root, directory), path.join(app, directory), {recursive: true});
 	await mkdir(path.join(app, 'extension'));
@@ -515,6 +514,19 @@ try {
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>fetchy</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>app.fetchy.desktop.work-keys</string>
+			<key>UTTypeDescription</key>
+			<string>Fetchy Library Selection</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
 			</array>
 		</dict>
 	</array>

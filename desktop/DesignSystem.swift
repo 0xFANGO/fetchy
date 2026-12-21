@@ -146,6 +146,7 @@ struct DownloadFolderNode: Identifiable, Equatable, Hashable {
   let depth: Int
   let itemCount: Int
   let totalItemCount: Int
+  let unindexedFileCount: Int
 
   var id: String { path }
 
@@ -159,7 +160,21 @@ struct DownloadFolderNode: Identifiable, Equatable, Hashable {
     self.depth = (row["depth"] as? NSNumber)?.intValue ?? 0
     self.itemCount = (row["itemCount"] as? NSNumber)?.intValue ?? 0
     self.totalItemCount = (row["totalItemCount"] as? NSNumber)?.intValue ?? itemCount
+    self.unindexedFileCount = (row["unindexedFileCount"] as? NSNumber)?.intValue ?? 0
   }
+}
+
+struct MoveWorksReceipt {
+  let moved: Int
+  let alreadyInTarget: Int
+  let missing: Int
+  let unavailable: Int
+}
+
+struct DeleteFolderReceipt {
+  let removedDirectory: Bool
+  let movedToRoot: Int
+  let trashFiles: [URL]
 }
 
 enum DownloadsScope: Hashable {
@@ -222,12 +237,46 @@ struct OutputDirInspection: Equatable {
   }
 }
 
+@MainActor private final class DragSessionStore {
+  static let shared = DragSessionStore()
+  private struct Entry {
+    let keys: [String]
+    let createdAt: Date
+  }
+  private var entries: [String: Entry] = [:]
+  private let ttl: TimeInterval = 120
+  private let maxEntries = 64
+
+  func register(keys: [String]) -> String {
+    prune()
+    let token = UUID().uuidString
+    entries[token] = Entry(keys: Array(keys.prefix(500)), createdAt: Date())
+    if entries.count > maxEntries {
+      let oldest = entries.sorted { $0.value.createdAt < $1.value.createdAt }
+        .prefix(entries.count - maxEntries)
+      for (k, _) in oldest { entries.removeValue(forKey: k) }
+    }
+    return token
+  }
+
+  func resolve(token: String) -> [String] {
+    prune()
+    return entries[token]?.keys ?? []
+  }
+
+  private func prune() {
+    let cutoff = Date().addingTimeInterval(-ttl)
+    entries = entries.filter { $0.value.createdAt >= cutoff }
+  }
+}
+
 enum FetchyDrag {
-  /// Internal drag representation for moving 1+ works into Fetchy sidebar subfolders,
-  /// hidden from external apps (`visibility: .ownProcess`) so Finder drops receive the real file.
+  /// Internal drag representation carrying only an opaque process-local session UUID.
+  /// External apps cannot forge arbitrary work keys, and Finder drops receive the real file URL.
   static let workKeysType = UTType(exportedAs: "app.fetchy.desktop.work-keys", conformingTo: .data)
   static let workKeysIdentifier = "app.fetchy.desktop.work-keys"
 
+  @MainActor
   static func makeProvider(for entry: LibraryEntry, selectedEntries: [LibraryEntry]) -> NSItemProvider {
     let draggedKeys: [String] =
       selectedEntries.contains(where: { $0.id == entry.id })
@@ -246,13 +295,13 @@ enum FetchyDrag {
       provider = NSItemProvider(object: entry.title as NSString)
     }
 
-    if let encoded = try? JSONEncoder().encode(draggedKeys) {
-      provider.registerDataRepresentation(
-        forTypeIdentifier: workKeysIdentifier, visibility: .ownProcess
-      ) { completion in
-        completion(encoded, nil)
-        return nil
-      }
+    let token = DragSessionStore.shared.register(keys: draggedKeys)
+    let tokenData = Data(token.utf8)
+    provider.registerDataRepresentation(
+      forTypeIdentifier: workKeysIdentifier, visibility: .ownProcess
+    ) { completion in
+      completion(tokenData, nil)
+      return nil
     }
     return provider
   }
@@ -260,17 +309,23 @@ enum FetchyDrag {
   static func extractWorkKeys(from providers: [NSItemProvider]) async -> [String] {
     var result: [String] = []
     var seen = Set<String>()
-    for provider in providers
-    where provider.hasItemConformingToTypeIdentifier(workKeysIdentifier) {
-      let keys: [String] = await withCheckedContinuation { continuation in
+    let matching = providers
+      .filter { $0.hasItemConformingToTypeIdentifier(workKeysIdentifier) }
+      .prefix(16)
+    for provider in matching {
+      let token: String? = await withCheckedContinuation { continuation in
         provider.loadDataRepresentation(forTypeIdentifier: workKeysIdentifier) { data, _ in
-          guard let data, let decoded = try? JSONDecoder().decode([String].self, from: data) else {
-            continuation.resume(returning: [])
+          guard let data, data.count > 0, data.count <= 128,
+            let raw = String(data: data, encoding: .utf8)
+          else {
+            continuation.resume(returning: nil)
             return
           }
-          continuation.resume(returning: decoded)
+          continuation.resume(returning: raw)
         }
       }
+      guard let token else { continue }
+      let keys = await MainActor.run { DragSessionStore.shared.resolve(token: token) }
       for k in keys where seen.insert(k).inserted {
         result.append(k)
       }

@@ -1545,6 +1545,7 @@ final class CollectionsModel: ObservableObject {
 
   // Selection & on-demand right inspector state (inspector collapsed by default!)
   @Published var selectedItemKey: String? = nil
+  @Published private(set) var loadedDetailKey: String? = nil
   @Published var inspectorOpen = false
   @Published var selectedDetail: CollectionItem? = nil
   @Published var loadingDetail = false
@@ -1818,7 +1819,7 @@ final class CollectionsModel: ObservableObject {
       if !keepSelection, let currentKey = self.selectedItemKey,
         !self.items.contains(where: { $0.key == currentKey })
       {
-        self.closeInspector()
+        self.clearSelection()
       } else if let currentKey = self.selectedItemKey,
         let updated = self.items.first(where: { $0.key == currentKey }),
         updated.archived
@@ -1846,10 +1847,14 @@ final class CollectionsModel: ObservableObject {
       inspectorOpen = true
     }
     if selectedItemKey == item.key {
+      if inspectorOpen && loadedDetailKey != item.key && !loadingDetail {
+        Task { await loadDetail(for: item.key, preserveEdits: false) }
+      }
       return
     }
     flushPendingNoteSave()
     selectedItemKey = item.key
+    loadedDetailKey = nil
     selectedDetail = item
     noteDraft = item.userNotes
     tagsDraft = item.userTags
@@ -1866,7 +1871,9 @@ final class CollectionsModel: ObservableObject {
     }
     if let current = activeSelectedItem {
       inspectorOpen = true
-      Task { await loadDetail(for: current.key, preserveEdits: false) }
+      if loadedDetailKey != current.key && !loadingDetail {
+        Task { await loadDetail(for: current.key, preserveEdits: false) }
+      }
     } else if let first = items.first {
       selectItem(first, openInspector: true)
     }
@@ -1881,6 +1888,7 @@ final class CollectionsModel: ObservableObject {
     flushPendingNoteSave()
     inspectorOpen = false
     selectedItemKey = nil
+    loadedDetailKey = nil
     selectedDetail = nil
     noteDraft = ""
     tagsDraft = []
@@ -1909,13 +1917,14 @@ final class CollectionsModel: ObservableObject {
       noteDraft = detail.userNotes
       tagsDraft = detail.userTags
     }
+    loadedDetailKey = key
     if detail.archived {
       queuingDownloadKeys.remove(key)
     }
   }
 
   func onNoteDraftChanged() {
-    guard let key = selectedItemKey else { return }
+    guard let key = selectedItemKey, loadedDetailKey == key else { return }
     let notesSnapshot = noteDraft
     let tagsSnapshot = tagsDraft
     noteSaveState = .saving
@@ -1933,7 +1942,7 @@ final class CollectionsModel: ObservableObject {
       .split(separator: ",")
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
-    guard !parts.isEmpty, let key = selectedItemKey else { return }
+    guard !parts.isEmpty, let key = selectedItemKey, loadedDetailKey == key else { return }
     var changed = false
     for tag in parts where !tagsDraft.contains(tag) {
       tagsDraft.append(tag)
@@ -1948,7 +1957,7 @@ final class CollectionsModel: ObservableObject {
   }
 
   func removeTag(_ tag: String) {
-    guard let key = selectedItemKey else { return }
+    guard let key = selectedItemKey, loadedDetailKey == key else { return }
     tagsDraft.removeAll { $0 == tag }
     noteSaveTask?.cancel()
     let notesSnapshot = noteDraft
@@ -1958,7 +1967,7 @@ final class CollectionsModel: ObservableObject {
   }
 
   private func flushPendingNoteSave() {
-    guard noteSaveState == .saving, let key = selectedItemKey else { return }
+    guard noteSaveState == .saving, let key = selectedItemKey, loadedDetailKey == key else { return }
     noteSaveTask?.cancel()
     let notesSnapshot = noteDraft
     let tagsSnapshot = tagsDraft
@@ -3070,33 +3079,40 @@ private struct CollectionInspectorView: View {
 
           Divider()
 
-          // Minimalist Notes Editor (live debounced save to SQLite)
+          // Minimalist Notes Editor (live debounced save to SQLite; disabled until full detail loads)
+          let detailReady = model.loadedDetailKey == item.key
           VStack(alignment: .leading, spacing: 6) {
             HStack {
               Text("我的笔记")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
               Spacer()
-              switch model.noteSaveState {
-              case .saving:
-                Text("保存中…")
+              if !detailReady {
+                Text("载入完整笔记…")
                   .font(.caption2)
                   .foregroundStyle(.tertiary)
-              case .saved:
-                Text("已保存")
-                  .font(.caption2)
-                  .foregroundStyle(.green)
-              case .failed:
-                Text("保存失败")
-                  .font(.caption2)
-                  .foregroundStyle(.orange)
-              case .idle:
-                EmptyView()
+              } else {
+                switch model.noteSaveState {
+                case .saving:
+                  Text("保存中…")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                case .saved:
+                  Text("已保存")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+                case .failed:
+                  Text("保存失败")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                case .idle:
+                  EmptyView()
+                }
               }
             }
 
             ZStack(alignment: .topLeading) {
-              if model.noteDraft.isEmpty {
+              if model.noteDraft.isEmpty && detailReady {
                 Text("写下灵感、摘录或备忘…")
                   .font(.callout)
                   .foregroundStyle(.tertiary)
@@ -3110,6 +3126,8 @@ private struct CollectionInspectorView: View {
                 .padding(.horizontal, 4)
                 .padding(.vertical, 4)
                 .frame(minHeight: 86, maxHeight: 160)
+                .disabled(!detailReady)
+                .opacity(detailReady ? 1 : 0.6)
                 .onChange(of: model.noteDraft) { _, _ in
                   model.onNoteDraftChanged()
                 }
@@ -3144,6 +3162,7 @@ private struct CollectionInspectorView: View {
                         .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(!detailReady)
                   }
                   .foregroundStyle(fetchyAccent)
                   .padding(.horizontal, 8)
@@ -3158,6 +3177,7 @@ private struct CollectionInspectorView: View {
               .font(.caption)
               .padding(.horizontal, 8)
               .padding(.vertical, 6)
+              .disabled(!detailReady)
               .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                   .fill(Color(nsColor: .controlBackgroundColor))

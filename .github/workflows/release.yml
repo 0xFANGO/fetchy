@@ -87,6 +87,15 @@ jobs:
         run: |
           lipo dist/Fetchy.app/Contents/MacOS/Fetchy -verify_arch arm64
           codesign --verify --deep --strict dist/Fetchy.app
+          test -s dist/Fetchy.app/Contents/Resources/ThirdPartyNotices/KubaiIcons-LICENSE.txt
+          # Relocated smoke test: remove SwiftPM build cache and verify all icon bundles load from Contents/Resources.
+          relocated="$RUNNER_TEMP/relocated-app/Fetchy.app"
+          mkdir -p "$(dirname "$relocated")"
+          ditto dist/Fetchy.app "$relocated"
+          rm -rf .local/swift-build
+          check_out=$("$relocated/Contents/MacOS/Fetchy" --check-resources)
+          test "$check_out" = "RESOURCES_OK"
+          rm -rf "$RUNNER_TEMP/relocated-app"
           version=$(node -p "require('./package.json').version")
           npm run desktop:dmg
           test -s "dist/Fetchy-$version-arm64.dmg"

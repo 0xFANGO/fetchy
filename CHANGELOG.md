@@ -6,19 +6,18 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ### Added
 
-- Added real-disk download subfolder management inside `outputDir` with live Finder synchronization (`kqueue`), subfolder creation/rename/delete (keep files in root or move to Trash), single and multi-select drag-and-drop and right-click moving with atomic SQLite path rewriting, and targeted subfolder downloads from Downloads and the built-in browser.
-- Added guided two-path download folder migration in Settings (`keep` existing files in place vs `migrate` existing files and subfolders with nested-directory blocking and active-download safety guards).
-- Added native macOS keyboard navigation across Downloads and Collections (`↑↓←→`, `Shift+Arrow`, `Space` Quick Look, `Esc`, `⌘⌫`, `Return`, `⌘↓`, `⌘I`, `⌘F`, `⌘,`, `⌘V`, `⌘N`, `⇧⌘N`, `⌘O`, `⌘/`).
-- Integrated `kubai-icons-swift` via SwiftPM for tiered Line, Duotone, and Layered desktop icons honoring Reduce Motion.
+- Added real-disk download subfolders inside your download folder: create, rename, and delete subfolders (move files back to the root or send to Trash), organize items by dragging onto sidebar folders or via the right-click **Move to…** menu, and download directly into the active subfolder from Downloads or the built-in browser.
+- Added a two-option download folder change flow in Settings to either apply the new folder to future downloads only or migrate existing files and subfolders together (with nested-folder and active-download safety checks).
+- Added keyboard navigation and shortcuts across Downloads and Collections (`↑↓←→`, `Shift+Arrow`, `Space` Quick Look, `Esc`, `⌘⌫`, `Return`, `⌘↓`, `⌘I`, `⌘F`, `⌘,`, `⌘V`, `⌘N`, `⇧⌘N`, `⌘O`, `⌘/`).
 
 ### Changed
 
-- Redesigned the macOS desktop shell around a unified Apple-native `NavigationSplitView` with three primary destinations (Downloads, Collections, Browser), moving Accounts into a native resizable `NSToolbar` Preferences window (`Form().formStyle(.grouped)`) with a lightweight sidebar footer entry.
-- Upgraded visual styling with adaptive Light/Dark semantic tokens, borderless media cards free of hover button clutter, a restrained multi-select floating batch capsule (shown only for 2+ selected items), on-demand Collections inspector opening, and a redesigned Vermilion Archival Bookmark macOS app icon.
+- Redesigned the macOS app around a unified collapsible sidebar (`NavigationSplitView`) with Downloads, Collections, and Browser, moving Accounts into a resizable native Settings window (`⌘,`) with a quick status entry in the sidebar footer.
+- Updated visual styling with adaptive Light/Dark surfaces, borderless media cards without hover button clutter, a multi-select floating action bar shown only when two or more items are selected, on-demand Collections inspector opening, KubaiIcons icon sets, and a redesigned macOS app icon.
 
 ### Fixed
 
-- Fixed bottom toast banner overlap with the floating batch selection capsule and removed duplicate sync buttons and disabled placeholder controls from Collections.
+- Fixed bottom toast banners overlapping the floating selection bar and removed duplicate sync buttons and disabled placeholder controls from Collections.
 
 ## [0.7.0] - 2026-12-22
 

@@ -275,6 +275,7 @@ private let externalBrowsers: [(id: String, label: String)] = [
 /// Native grouped-form Accounts settings panel (Settings → 账号).
 struct AccountsSettingsForm: View {
   @EnvironmentObject var app: AppState
+  var refreshToken: Int = 0
   private let commands = LocalCommands()
   @State private var rows: [AccountRow] = []
   @State private var loading = true
@@ -349,6 +350,9 @@ struct AccountsSettingsForm: View {
     }
     .formStyle(.grouped)
     .task { await refresh() }
+    .onChange(of: refreshToken) { _, _ in
+      Task { await refresh() }
+    }
   }
 
   private func accountRowView(_ row: AccountRow) -> some View {

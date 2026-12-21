@@ -1281,7 +1281,8 @@ struct FailedDownloadItem: Identifiable, Equatable {
       throw FetchyFailure(text: "重命名子文件夹失败。")
     }
     let nextPath = (res["to"] as? String) ?? path
-    applyFoldersPayload(res)
+    // Remap activeScope BEFORE applyFoldersPayload so renaming the currently viewed folder
+    // stays focused on the renamed folder instead of resetting to .all.
     if case .folder(let current) = activeScope {
       if current == path {
         activeScope = .folder(nextPath)
@@ -1289,11 +1290,12 @@ struct FailedDownloadItem: Identifiable, Equatable {
         activeScope = .folder(nextPath + current.dropFirst(path.count))
       }
     }
+    applyFoldersPayload(res)
     revision += 1
     return nextPath
   }
 
-  func deleteFolder(path: String, mode: String) async throws -> [URL] {
+  func deleteFolder(path: String, mode: String) async throws -> DeleteFolderReceipt {
     let body: [String: Any] = ["path": path, "mode": mode]
     let data = try JSONSerialization.data(withJSONObject: body)
     guard
@@ -1310,11 +1312,16 @@ struct FailedDownloadItem: Identifiable, Equatable {
     applyFoldersPayload(res)
     revision += 1
     let trashPaths = res["trashFiles"] as? [String] ?? []
-    return trashPaths.map { URL(fileURLWithPath: $0) }
+    let trashURLs = trashPaths.map { URL(fileURLWithPath: $0) }
       .filter { FileManager.default.fileExists(atPath: $0.path) }
+    return DeleteFolderReceipt(
+      removedDirectory: (res["removedDirectory"] as? Bool) ?? (mode == "trash"),
+      movedToRoot: (res["movedToRoot"] as? NSNumber)?.intValue ?? 0,
+      trashFiles: trashURLs
+    )
   }
 
-  func moveWorks(keys: [String], to targetFolder: String) async throws -> Int {
+  func moveWorks(keys: [String], to targetFolder: String) async throws -> MoveWorksReceipt {
     let body: [String: Any] = ["keys": keys, "targetFolder": targetFolder]
     let data = try JSONSerialization.data(withJSONObject: body)
     guard
@@ -1325,7 +1332,12 @@ struct FailedDownloadItem: Identifiable, Equatable {
     }
     applyFoldersPayload(res)
     revision += 1
-    return (res["moved"] as? [String])?.count ?? 0
+    return MoveWorksReceipt(
+      moved: (res["moved"] as? [String])?.count ?? 0,
+      alreadyInTarget: (res["alreadyInTarget"] as? [String])?.count ?? 0,
+      missing: (res["missing"] as? [String])?.count ?? 0,
+      unavailable: (res["unavailable"] as? [String])?.count ?? 0
+    )
   }
 
   func inspectOutputDir(_ url: URL) async throws -> OutputDirInspection {
@@ -1736,10 +1748,18 @@ struct ToastBanner: View {
   func open(_ url: String, signingIn: Bool = false) {
     pane = .browser
     browser.go(url)
+    bringMainWindowForward()
     if signingIn {
       Task {
         if let info = try? await browser.siteInfo(url) { focusedSite = info.site }
       }
+    }
+  }
+
+  func bringMainWindowForward() {
+    if let mainWindow = NSApp.windows.first(where: { $0 is FetchyMainWindow }) {
+      mainWindow.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
     }
   }
 
@@ -1783,6 +1803,7 @@ struct ToastBanner: View {
   func openFavorites(_ shortcut: PlatformShortcut) {
     pane = .browser
     browser.openFavorites(shortcut)
+    bringMainWindowForward()
   }
 
   func openSettings(tab: SettingsTab = .general) {
@@ -1860,7 +1881,7 @@ struct MainView: View {
         switch app.pane {
         case .downloads: return app.downloadsSearchText
         case .collections: return collections.searchText
-        case .browser: return ""
+        case .browser: return browser.findQuery
         }
       },
       set: { newValue in
@@ -1871,7 +1892,10 @@ struct MainView: View {
           collections.searchText = newValue
           collections.onSearchTextChanged()
         case .browser:
-          break
+          browser.findQuery = newValue
+          if !browser.showingStartPage {
+            browser.findInPage(backwards: false)
+          }
         }
       }
     )
@@ -1881,7 +1905,7 @@ struct MainView: View {
     switch app.pane {
     case .downloads: return "搜索已下载内容，或粘贴链接"
     case .collections: return "搜索收藏标题、作者或笔记"
-    case .browser: return "搜索"
+    case .browser: return "在当前网页中查找"
     }
   }
 
@@ -1995,6 +2019,8 @@ struct MainView: View {
           app.downloadsSearchText = ""
           app.queueURLs(links)
         }
+      } else if app.pane == .browser && !browser.showingStartPage {
+        browser.findInPage(backwards: false)
       }
     }
     .frame(minWidth: 960, minHeight: 620)
@@ -2023,8 +2049,8 @@ struct MainView: View {
           do {
             let created = try await downloads.createFolder(parent: parent, name: name)
             if !moveKeys.isEmpty {
-              let moved = try await downloads.moveWorks(keys: moveKeys, to: created)
-              app.showToast("已创建「\(name)」并移入 \(moved) 项", style: .success)
+              let receipt = try await downloads.moveWorks(keys: moveKeys, to: created)
+              app.showToast("已创建「\(name)」并移入 \(receipt.moved) 项", style: .success)
             } else {
               app.showToast("已创建子文件夹「\(name)」", style: .success)
             }
@@ -2059,13 +2085,20 @@ struct MainView: View {
       titleVisibility: .visible
     ) {
       if let folder = app.deletingFolder {
-        if folder.totalItemCount > 0 {
-          Button("仅删除文件夹，将 \(folder.totalItemCount) 项移回默认目录") {
-            let target = folder
-            app.deletingFolder = nil
-            performDeleteFolder(target, mode: "move_to_root")
+        if folder.totalItemCount > 0 || folder.unindexedFileCount > 0 {
+          if folder.totalItemCount > 0 {
+            Button("仅删除文件夹，将 \(folder.totalItemCount) 项移回默认目录") {
+              let target = folder
+              app.deletingFolder = nil
+              performDeleteFolder(target, mode: "move_to_root")
+            }
           }
-          Button("将文件夹及其中 \(folder.totalItemCount) 项移到废纸篓", role: .destructive) {
+          Button(
+            folder.unindexedFileCount > 0
+              ? "将整个文件夹（含 \(folder.unindexedFileCount) 个其他文件）移到废纸篓"
+              : "将文件夹及其中 \(folder.totalItemCount) 项移到废纸篓",
+            role: .destructive
+          ) {
             let target = folder
             app.deletingFolder = nil
             performDeleteFolder(target, mode: "trash")
@@ -2081,7 +2114,11 @@ struct MainView: View {
       }
     } message: {
       if let folder = app.deletingFolder {
-        if folder.totalItemCount > 0 {
+        if folder.unindexedFileCount > 0 {
+          Text(
+            "该文件夹内除已索引下载项外，还包含 \(folder.unindexedFileCount) 个非 Fetchy 文件。选择「移到废纸篓」会一并移入系统废纸篓。"
+          )
+        } else if folder.totalItemCount > 0 {
           Text("可选择保留内容并移回默认下载目录，或连同文件夹一并移入系统废纸篓。")
         } else {
           Text("将移除此空子文件夹，不会影响其他已下载文件。")
@@ -2100,19 +2137,27 @@ struct MainView: View {
   private func performDeleteFolder(_ folder: DownloadFolderNode, mode: String) {
     Task {
       do {
-        let trashFiles = try await downloads.deleteFolder(path: folder.path, mode: mode)
-        if !trashFiles.isEmpty {
-          NSWorkspace.shared.recycle(trashFiles) { _, error in
-            if error != nil {
-              Task { @MainActor in
-                app.showToast("已移除索引，部分文件未能自动移入废纸篓。", style: .warning)
-              }
+        let receipt = try await downloads.deleteFolder(path: folder.path, mode: mode)
+        if !receipt.trashFiles.isEmpty {
+          let recycleError: Error? = await withCheckedContinuation { continuation in
+            NSWorkspace.shared.recycle(receipt.trashFiles) { _, error in
+              continuation.resume(returning: error)
             }
           }
+          if recycleError != nil {
+            app.showToast("已移除索引，但部分文件未能自动移入废纸篓。", style: .warning)
+            return
+          }
         }
-        app.showToast(
-          mode == "trash" ? "已将「\(folder.name)」移到废纸篓" : "已删除子文件夹「\(folder.name)」",
-          style: .success)
+        if mode == "trash" {
+          app.showToast("已将「\(folder.name)」移到废纸篓", style: .success)
+        } else if receipt.removedDirectory {
+          app.showToast("已删除子文件夹「\(folder.name)」", style: .success)
+        } else {
+          app.showToast(
+            "已将 \(receipt.movedToRoot) 项移回默认目录；文件夹内仍有其他文件，已保留原目录",
+            style: .info)
+        }
       } catch {
         app.showToast(error.localizedDescription, style: .error)
       }
@@ -2350,9 +2395,11 @@ struct MainView: View {
     guard !keys.isEmpty else { return }
     Task {
       do {
-        let movedCount = try await downloads.moveWorks(keys: keys, to: targetFolder)
-        if movedCount > 0 {
-          app.showToast("已将 \(movedCount) 项移至「\(label)」", style: .success)
+        let receipt = try await downloads.moveWorks(keys: keys, to: targetFolder)
+        if receipt.moved > 0 {
+          app.showToast("已将 \(receipt.moved) 项移至「\(label)」", style: .success)
+        } else if receipt.missing > 0 || receipt.unavailable > 0 {
+          app.showToast("部分条目缺少本地下载文件，未能移动", style: .warning)
         } else {
           app.showToast("所选条目已在「\(label)」中", style: .info)
         }

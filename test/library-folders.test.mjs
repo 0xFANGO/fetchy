@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {
+	arePathsNested,
 	createDownloadFolder,
 	deleteDownloadFolder,
 	inspectOutputDirectoryChange,
@@ -12,11 +13,13 @@ import {
 	moveLibraryWorksToFolder,
 	prepareLibraryTask,
 	renameDownloadFolder,
+	resolveDownloadTargetDir,
 	runLibraryTask,
 	searchLibrary,
 } from '../src/library/index.mjs';
 import {openLibrary, transaction} from '../src/library/storage.mjs';
 import {NativeController} from '../native/controller.mjs';
+import {submitArchive} from '../extension/archive-rpc.mjs';
 
 async function sandbox(t) {
 	const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'fy-folders-')));
@@ -39,12 +42,16 @@ async function seedWork(libRoot, work) {
 	}
 }
 
-async function seedSingleFileWork(libRoot, outputDir, {key, title, filename, subfolder = ''}) {
+async function seedSingleFileWork(
+	libRoot,
+	outputDir,
+	{key, title, filename, subfolder = '', mediaRel: customMediaRel = null},
+) {
 	const targetDir = subfolder ? path.join(outputDir, ...subfolder.split('/')) : outputDir;
 	await mkdir(targetDir, {recursive: true});
 	const filePath = path.join(targetDir, filename);
 	await writeFile(filePath, `payload:${key}`, 'utf8');
-	const mediaRel = `media/${key.replace(':', '-')}.mp4`;
+	const mediaRel = customMediaRel || `media/${key.replace(':', '-')}.mp4`;
 	await mkdir(path.join(libRoot, 'media'), {recursive: true});
 	await writeFile(path.join(libRoot, mediaRel), `payload:${key}`, 'utf8');
 	const work = {
@@ -226,22 +233,27 @@ test('subfolders CRUD excludes work bundle dirs, supports nested folders, rename
 	);
 });
 
-test('deleteDownloadFolder in trash mode removes works from SQLite and preserves shared media', async (t) => {
+test('deleteDownloadFolder in trash mode removes works from SQLite and genuinely excludes shared internal media', async (t) => {
 	const root = await sandbox(t);
 	const libRoot = path.join(root, 'library');
 	const outputDir = path.join(root, 'Downloads');
 	await mkdir(path.join(outputDir, '临时'), {recursive: true});
+
+	const sharedMediaRel = 'media/shared-asset.mp4';
+	const sharedMediaAbs = path.resolve(libRoot, sharedMediaRel);
 
 	await seedSingleFileWork(libRoot, outputDir, {
 		key: 'youtube:trash-me',
 		title: 'Trash Me',
 		filename: 'Trash Me.mp4',
 		subfolder: '临时',
+		mediaRel: sharedMediaRel,
 	});
 	await seedSingleFileWork(libRoot, outputDir, {
 		key: 'youtube:keep-me',
 		title: 'Keep Me',
 		filename: 'Keep Me.mp4',
+		mediaRel: sharedMediaRel,
 	});
 
 	const res = await deleteDownloadFolder(
@@ -251,6 +263,8 @@ test('deleteDownloadFolder in trash mode removes works from SQLite and preserves
 	);
 	assert.deepEqual(res.removedWorks, ['youtube:trash-me']);
 	assert.ok(res.trashFiles.includes(path.join(outputDir, '临时')));
+	// Shared internal media is still referenced by youtube:keep-me and MUST NOT be trashed!
+	assert.ok(!res.trashFiles.includes(sharedMediaAbs));
 	const remaining = await searchLibrary({}, {root: libRoot});
 	assert.deepEqual(
 		remaining.map((w) => w.key),
@@ -390,4 +404,182 @@ test('output directory change supports keep-in-place, full migration, nested blo
 
 	const inspectEmptyAfterMig = await inspectOutputDirectoryChange(dirA, dirC, {root: libRoot});
 	assert.equal(inspectEmptyAfterMig.isEmpty, true);
+});
+
+test('folder safety regressions: whitespace-distinct siblings, root nesting, protected descendants, symlinks, honest move receipts, invalid subfolder cleanup, and chunked archive subfolder', async (t) => {
+	const root = await sandbox(t);
+	const dataDir = path.join(root, 'data');
+	const libRoot = path.join(dataDir, 'library');
+	const outputDir = path.join(root, 'Downloads');
+	await mkdir(outputDir, {recursive: true});
+
+	// 1. arePathsNested handles filesystem root '/' cleanly
+	assert.equal(arePathsNested('/', '/Volumes/External'), true);
+	assert.equal(arePathsNested('/Volumes/External', '/'), true);
+	assert.equal(arePathsNested('/tmp/a', '/tmp/ab'), false);
+
+	// 2. Whitespace-distinct sibling folders ("Art" vs " Art") never cross-target on delete
+	await mkdir(path.join(outputDir, 'Art'), {recursive: true});
+	await mkdir(path.join(outputDir, ' Art'), {recursive: true});
+	await seedSingleFileWork(libRoot, outputDir, {
+		key: 'youtube:art-clean',
+		title: 'Art Clean',
+		filename: 'clean.mp4',
+		subfolder: 'Art',
+	});
+	await seedSingleFileWork(libRoot, outputDir, {
+		key: 'youtube:art-space',
+		title: 'Art Space',
+		filename: 'space.mp4',
+		subfolder: ' Art',
+	});
+	const delSpace = await deleteDownloadFolder(
+		outputDir,
+		{folderPath: ' Art', mode: 'trash'},
+		{root: libRoot},
+	);
+	assert.deepEqual(delSpace.removedWorks, ['youtube:art-space']);
+	assert.ok(delSpace.trashFiles.includes(path.join(outputDir, ' Art')));
+	assert.ok(!delSpace.trashFiles.includes(path.join(outputDir, 'Art')));
+	assert.equal(
+		(await searchLibrary({}, {root: libRoot})).some((w) => w.key === 'youtube:art-clean'),
+		true,
+	);
+
+	// 3. Protected work directory and its descendants cannot be targeted by folder/move/download ops
+	const workBundleDir = path.join(outputDir, 'Protected Gallery');
+	const workBundleChild = path.join(workBundleDir, 'sub');
+	await mkdir(workBundleChild, {recursive: true});
+	await writeFile(path.join(workBundleDir, '01.jpg'), 'img', 'utf8');
+	await seedWork(libRoot, {
+		platform: 'xiaohongshu',
+		id: 'protected-1',
+		key: 'xiaohongshu:protected-1',
+		sourceUrl: 'https://www.xiaohongshu.com/explore/protected-1',
+		title: 'Protected Gallery',
+		author: 'alice',
+		kind: 'post',
+		body: 'text',
+		bodyFormat: 'text',
+		bodyComplete: true,
+		savedAt: '2026-12-22T00:00:00.000Z',
+		topics: [],
+		notes: '',
+		summary: '',
+		translation: '',
+		folders: [],
+		attachments: [],
+		savedDir: workBundleDir,
+		savedFiles: [path.join(workBundleDir, '01.jpg')],
+	});
+	await assert.rejects(
+		resolveDownloadTargetDir(outputDir, 'Protected Gallery/sub', {root: libRoot}),
+		{code: 'invalid_folder'},
+	);
+	await assert.rejects(
+		moveLibraryWorksToFolder(outputDir, ['youtube:art-clean'], 'Protected Gallery/sub', {
+			root: libRoot,
+		}),
+		{code: 'invalid_folder'},
+	);
+
+	// 4. Source symlink rejection + honest move receipts for missing/internal-only works
+	const outsideFile = path.join(root, 'secret.txt');
+	await writeFile(outsideFile, 'secret', 'utf8');
+	const symPath = path.join(outputDir, 'Art', 'escape.mp4');
+	await symlink(outsideFile, symPath);
+	await seedWork(libRoot, {
+		platform: 'youtube',
+		id: 'sym-work',
+		key: 'youtube:sym-work',
+		sourceUrl: 'https://example.com/sym',
+		title: 'Sym',
+		author: 'a',
+		kind: 'video',
+		body: '',
+		bodyFormat: 'text',
+		bodyComplete: true,
+		savedAt: '2026-12-22T00:00:00.000Z',
+		topics: [],
+		notes: '',
+		summary: '',
+		translation: '',
+		folders: [],
+		attachments: [],
+		savedFiles: [symPath],
+	});
+	await assert.rejects(
+		moveLibraryWorksToFolder(outputDir, ['youtube:sym-work'], '', {root: libRoot}),
+		{
+			code: 'invalid_folder',
+		},
+	);
+
+	// Internal-only work (no savedFiles) reports unavailable instead of alreadyInTarget
+	await seedWork(libRoot, {
+		platform: 'youtube',
+		id: 'internal-only',
+		key: 'youtube:internal-only',
+		sourceUrl: 'https://example.com/internal',
+		title: 'Internal',
+		author: 'a',
+		kind: 'video',
+		body: '',
+		bodyFormat: 'text',
+		bodyComplete: true,
+		savedAt: '2026-12-22T00:00:00.000Z',
+		topics: [],
+		notes: '',
+		summary: '',
+		translation: '',
+		folders: [],
+		attachments: [{kind: 'video', path: 'media/internal.mp4'}],
+	});
+	const internalMove = await moveLibraryWorksToFolder(outputDir, ['youtube:internal-only'], 'Art', {
+		root: libRoot,
+	});
+	assert.deepEqual(internalMove.moved, []);
+	assert.deepEqual(internalMove.unavailable, ['youtube:internal-only']);
+	assert.deepEqual(internalMove.alreadyInTarget, []);
+
+	// 5. Invalid subfolder in libraryDownloadUrl does not leave a phantom active download
+	const controller = await new NativeController({
+		directory: dataDir,
+		defaultDirectory: outputDir,
+	}).initialize();
+	t.after(() => controller.close());
+	await assert.rejects(
+		controller.request('libraryDownloadUrl', {
+			url: 'https://example.com/video.mp4',
+			subfolder: '../escape',
+		}),
+		{code: 'invalid_folder'},
+	);
+	assert.equal(controller.library.urlDownloads.size, 0);
+	assert.equal(controller.activeTasksCount(), 0);
+
+	// 6. Large (>350 KiB) chunked submitArchive preserves subfolder inside uploaded JSON payload
+	const hugeText = 'x'.repeat(400_000);
+	const chunks = [];
+	let finishPayload = null;
+	await submitArchive(
+		{version: 1, items: [{platform: 'x', id: 'big', body: hugeText}]},
+		['x:big'],
+		null,
+		async (method, params) => {
+			if (method === 'libraryUploadStart') return {uploadId: 'u1'};
+			if (method === 'libraryUploadPart') {
+				chunks.push(params.data);
+				return {ok: true};
+			}
+			if (method === 'libraryUploadFinish') {
+				const raw = Buffer.concat(chunks.map((c) => Buffer.from(c, 'base64'))).toString('utf8');
+				finishPayload = JSON.parse(raw);
+				return {id: 'task-1'};
+			}
+			throw new Error('unexpected rpc: ' + method);
+		},
+		{feed: false, subfolder: 'Art'},
+	);
+	assert.equal(finishPayload.subfolder, 'Art');
 });

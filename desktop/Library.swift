@@ -303,6 +303,8 @@ struct DownloadsHomePane: View {
   @State private var scopeKey = ""
   @State private var selection: Set<String> = []
   @State private var anchor: String?
+  @State private var rangeOrigin: String?
+  @State private var reloadGeneration = 0
   @State private var showInspector = false
   @State private var renaming: LibraryEntry?
   @State private var newTitle = ""
@@ -1146,6 +1148,7 @@ struct DownloadsHomePane: View {
       let firstId = entries[0].id
       selection = [firstId]
       anchor = firstId
+      rangeOrigin = firstId
       return
     }
     let nextIdx: Int
@@ -1161,9 +1164,18 @@ struct DownloadsHomePane: View {
     }
     let nextId = entries[nextIdx].id
     if extend {
-      selection.insert(nextId)
+      let originId = rangeOrigin ?? currentId
+      rangeOrigin = originId
+      if let originIdx = entries.firstIndex(where: { $0.id == originId }) {
+        let lo = min(originIdx, nextIdx)
+        let hi = max(originIdx, nextIdx)
+        selection = Set(entries[lo...hi].map(\.id))
+      } else {
+        selection.insert(nextId)
+      }
     } else {
       selection = [nextId]
+      rangeOrigin = nextId
     }
     anchor = nextId
   }
@@ -1175,11 +1187,13 @@ struct DownloadsHomePane: View {
     guard !keys.isEmpty else { return }
     Task {
       do {
-        let movedCount = try await downloads.moveWorks(keys: keys, to: targetFolder)
-        if movedCount > 0 {
+        let receipt = try await downloads.moveWorks(keys: keys, to: targetFolder)
+        if receipt.moved > 0 {
           selection.subtract(keys)
-          app.showToast("已将 \(movedCount) 项移至「\(label)」", style: .success)
+          app.showToast("已将 \(receipt.moved) 项移至「\(label)」", style: .success)
           await reload()
+        } else if receipt.missing > 0 || receipt.unavailable > 0 {
+          app.showToast("所选条目缺少可移动的本地下载文件", style: .warning)
         } else {
           app.showToast("所选条目已在「\(label)」中", style: .info)
         }
@@ -1487,6 +1501,8 @@ struct DownloadsHomePane: View {
   }
 
   private func reload() async {
+    reloadGeneration += 1
+    let gen = reloadGeneration
     let key = ([query] + scope).joined(separator: "\u{1f}")
     let keep = key == scopeKey ? max(entries.count, 1) : 1
     do {
@@ -1495,11 +1511,13 @@ struct DownloadsHomePane: View {
       var total: Int?
       repeat {
         let page = try await search(offset: rows.count)
+        guard !Task.isCancelled, gen == reloadGeneration else { return }
         rows += page.items
         hasMore = page.hasMore
         total = page.total
         if page.items.isEmpty { break }
       } while hasMore && rows.count < keep
+      guard !Task.isCancelled, gen == reloadGeneration else { return }
       entries = applyLocalSort(rows)
       more = hasMore
       totalCount = total
@@ -1508,6 +1526,7 @@ struct DownloadsHomePane: View {
       loaded = true
       selection.formIntersection(rows.map(\.id))
     } catch {
+      guard !Task.isCancelled, gen == reloadGeneration else { return }
       loaded = true
       loadError = error.localizedDescription
     }
@@ -1515,16 +1534,19 @@ struct DownloadsHomePane: View {
 
   private func loadMore() async {
     guard !loadingMore, more else { return }
+    let gen = reloadGeneration
     loadingMore = true
     defer { loadingMore = false }
     do {
       let page = try await search(offset: entries.count)
+      guard !Task.isCancelled, gen == reloadGeneration else { return }
       let existing = Set(entries.map(\.id))
       let appended = page.items.filter { !existing.contains($0.id) }
       entries = applyLocalSort(entries + appended)
       more = page.hasMore && !appended.isEmpty
       if let total = page.total { totalCount = total }
     } catch {
+      guard !Task.isCancelled, gen == reloadGeneration else { return }
       app.showToast(error.localizedDescription, style: .error)
     }
   }

@@ -214,6 +214,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 @MainActor final class SettingsNavigationModel: ObservableObject {
   @Published var tab: SettingsTab = .general
+  @Published var accountsRefreshToken: Int = 0
 }
 
 /// Standard macOS Preferences window using real NSToolbar (.preference style) + resizable grouped Form.
@@ -269,7 +270,9 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     nav.tab = tab
     window?.title = tab.title
     window?.toolbar?.selectedItemIdentifier = tab.toolbarIdentifier
-    if tab == .environment, let app = appState {
+    if tab == .accounts {
+      nav.accountsRefreshToken += 1
+    } else if tab == .environment, let app = appState {
       Task {
         await app.downloads.checkDependencies(force: true)
         await RuntimeManager.shared.refreshIntegrationStatus()
@@ -335,7 +338,7 @@ struct SettingsView: View {
       case .general:
         generalTab
       case .accounts:
-        AccountsSettingsForm()
+        AccountsSettingsForm(refreshToken: nav.accountsRefreshToken)
       case .environment:
         environmentTab
       }

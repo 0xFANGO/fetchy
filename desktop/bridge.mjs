@@ -258,15 +258,13 @@ try {
 				payload.manifest,
 				payload.selected,
 				null,
-				(method, params) =>
-					rpc(
-						method,
-						method === 'libraryStart' && payload.subfolder
-							? {...params, subfolder: payload.subfolder}
-							: params,
-						{timeoutMs: 15 * 60_000},
-					),
-				{feed: payload.feed === true},
+				(method, params) => rpc(method, params, {timeoutMs: 15 * 60_000}),
+				{
+					feed: payload.feed === true,
+					...(typeof payload.subfolder === 'string' && payload.subfolder
+						? {subfolder: payload.subfolder}
+						: {}),
+				},
 			);
 			break;
 		}

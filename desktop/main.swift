@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import KubaiIcons
 import SwiftUI
 import WebKit
 
@@ -36,6 +37,18 @@ func otherWindowInstance() -> NSRunningApplication? {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     let args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
+    if args.first == "--check-resources" {
+      // Relocated release smoke check: instantiate all 3 KubaiIcons families so Bundle.module is verified.
+      let line = KubaiLineIcon(.download, size: 16, color: .primary)
+      let duotone = KubaiDuotoneIcon(.folder, size: 16, color: .primary)
+      let layered = KubaiIcon(.inbox, size: 32, color: .primary, variant: .soft)
+      let host = NSHostingView(rootView: HStack { line; duotone; layered })
+      host.frame = NSRect(x: 0, y: 0, width: 120, height: 48)
+      host.layoutSubtreeIfNeeded()
+      fputs("RESOURCES_OK\n", stdout)
+      fflush(stdout)
+      Foundation.exit(0)
+    }
     if let mode = args.first, hiddenModes.contains(mode) {
       runHidden(mode, args)
       return
@@ -145,15 +158,21 @@ func otherWindowInstance() -> NSRunningApplication? {
         self.state.pane == .downloads || self.state.pane == .collections
       else { return event }
 
-      let isEditingText = (win.firstResponder is NSTextView) || (win.firstResponder is NSTextField)
+      let textView = win.firstResponder as? NSTextView
+      let isEditingText = (textView != nil) || (win.firstResponder is NSTextField)
       let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+      let navFlags = flags.subtracting([.numericPad, .function])
 
-      // Allow Esc even while search field is focused so user can escape cleanly.
-      if event.keyCode == 53 && flags.isEmpty {
-        if isEditingText {
-          win.makeFirstResponder(nil)
-          return nil
+      // Never intercept active text editors or IME marked-text composition.
+      if isEditingText {
+        if let textView, textView.hasMarkedText() {
+          return event
         }
+        return event
+      }
+
+      // Esc -> Close Quick Look first, otherwise clear selection / close inspector
+      if event.keyCode == 53 && navFlags.isEmpty {
         if QuickLookCoordinator.shared.dismissIfVisible() {
           return nil
         }
@@ -161,39 +180,36 @@ func otherWindowInstance() -> NSRunningApplication? {
         return nil
       }
 
-      guard !isEditingText else { return event }
-
       // Space -> Native Quick Look preview
-      if event.keyCode == 49 && flags.isEmpty {
+      if event.keyCode == 49 && navFlags.isEmpty {
         self.state.quickLookToken += 1
         return nil
       }
       // ⌘V -> Global Paste-to-Download (Downloads pane only)
-      if self.state.pane == .downloads && flags == .command
+      if self.state.pane == .downloads && navFlags == .command
         && event.charactersIgnoringModifiers?.lowercased() == "v"
       {
         self.state.pasteAndDownloadFromClipboard()
         return nil
       }
       // ⌘↓ -> Open selected item(s)
-      if event.keyCode == 125 && flags == .command {
+      if event.keyCode == 125 && navFlags == .command {
         self.state.emitKeyCommand(.openSelection)
         return nil
       }
       // ⌘⌫ -> Move selected item(s) to Trash
-      if event.keyCode == 51 && flags == .command {
+      if event.keyCode == 51 && navFlags == .command {
         self.state.emitKeyCommand(.deleteSelection)
         return nil
       }
       // Return / Enter -> Rename selected item (Downloads pane)
-      if (event.keyCode == 36 || event.keyCode == 76) && flags.isEmpty {
+      if (event.keyCode == 36 || event.keyCode == 76) && navFlags.isEmpty {
         if self.state.pane == .downloads {
           self.state.emitKeyCommand(.renameSelection)
           return nil
         }
       }
       // Arrow keys (with optional Shift for range extension)
-      let navFlags = flags.subtracting(.numericPad).subtracting(.function)
       if navFlags.isEmpty || navFlags == .shift {
         let extend = navFlags.contains(.shift)
         switch event.keyCode {
