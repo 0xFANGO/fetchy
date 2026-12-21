@@ -22,7 +22,7 @@ const HELP = `Fetchy — 把作品保存到本机资料库
   fetchy accounts                        各站登录状态
 
 收藏夹与资料库
-  fetchy collections <子命令>             检索、查看与同步跨平台收藏索引（list/search/show/notes/status/sync）
+  fetchy collections <子命令>             检索、转写、导出与同步跨平台收藏索引（list/search/show/notes/transcript/export/status/sync）
   fetchy folders <站点>                  列出收藏夹（目前支持 bilibili）
   fetchy sync <收藏夹链接>                保存整个收藏夹
   fetchy list                            已保存的作品
@@ -56,8 +56,8 @@ get / info 选项
   FETCHY_LIBRARY_DIR              覆盖本机资料库存储目录
 
 旧命令与进阶入口（保持兼容）
-  fetchy collections list|search|show|notes|status|sync
-  fetchy mcp [--root <目录>]
+  fetchy collections list|search|show|notes|transcript|export|status|sync
+  fetchy mcp [--root <目录>] [--allow-write] [--allow-download]
   fetchy batch -i <文件或 ->               同 fetchy get -i
   fetchy browse <URL>                      在桌面端内置浏览器打开
   fetchy library tasks|task|search|export|folders|page|import|sync|resume|retry
@@ -167,6 +167,14 @@ const VALUE_FLAGS = new Set([
 	'--offset',
 	'--note',
 	'--tags',
+	'--set-file',
+	'--set-text',
+	'--language',
+	'--method',
+	'--model',
+	'--duration',
+	'--out',
+	'--mode',
 	'--topic',
 	'--select',
 	'--query',

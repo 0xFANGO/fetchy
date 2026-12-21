@@ -1,6 +1,17 @@
 import {readFileSync} from 'node:fs';
+import {mkdtemp, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
 import {createInterface} from 'node:readline';
-import {libraryRoot, searchLibrary as defaultSearchLibrary} from '../library/index.mjs';
+import {downloadAudio} from '../audio.mjs';
+import {downloadVideo} from '../index.mjs';
+import {
+	importLibrary,
+	libraryRoot,
+	searchLibrary as defaultSearchLibrary,
+} from '../library/index.mjs';
+import {entryIdentity} from '../library/content.mjs';
+import {resolveTarget} from '../urls.mjs';
 
 export const JSON_RPC_ERRORS = Object.freeze({
 	PARSE_ERROR: -32700,
@@ -18,6 +29,20 @@ const READ_ONLY_ANNOTATIONS = Object.freeze({
 	destructiveHint: false,
 	idempotentHint: true,
 	openWorldHint: false,
+});
+
+const WRITE_ANNOTATIONS = Object.freeze({
+	readOnlyHint: false,
+	destructiveHint: false,
+	idempotentHint: true,
+	openWorldHint: false,
+});
+
+const DOWNLOAD_ANNOTATIONS = Object.freeze({
+	readOnlyHint: false,
+	destructiveHint: false,
+	idempotentHint: false,
+	openWorldHint: true,
 });
 
 export const TOOL_DEFINITIONS = Object.freeze([
@@ -95,7 +120,25 @@ export const TOOL_DEFINITIONS = Object.freeze([
 	{
 		name: 'get_collection_item',
 		description:
-			'Read full details of one bookmarked collection item by key (platform:id), including metadata, user notes, user tags, folder memberships, archived paths, and full archived text body when available offline.',
+			'Read full details of one bookmarked collection item by key (platform:id), including metadata, user notes, user tags, folder memberships, transcript, archived paths, and full archived text body when available offline.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				key: {
+					type: 'string',
+					minLength: 1,
+					description: 'Item key in platform:id format (e.g. bilibili:BV1xx411c7mD).',
+				},
+			},
+			required: ['key'],
+			additionalProperties: false,
+		},
+		annotations: READ_ONLY_ANNOTATIONS,
+	},
+	{
+		name: 'get_item_transcript',
+		description:
+			'Read the saved transcript for one item by key (platform:id), including full text, timestamped segments, language, method, modelId, and duration.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -147,6 +190,121 @@ export const TOOL_DEFINITIONS = Object.freeze([
 	},
 ]);
 
+export const WRITE_TOOL_DEFINITIONS = Object.freeze([
+	{
+		name: 'update_collection_notes',
+		description:
+			'Update user notes and/or user tags on an existing collection item by key (platform:id). Requires --allow-write.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				key: {
+					type: 'string',
+					minLength: 1,
+					description: 'Item key in platform:id format (e.g. bilibili:BV1xx411c7mD).',
+				},
+				userNotes: {
+					type: 'string',
+					description: 'Updated user notes text.',
+				},
+				userTags: {
+					type: 'array',
+					items: {type: 'string'},
+					description: 'Updated user tags list.',
+				},
+			},
+			required: ['key'],
+			additionalProperties: false,
+		},
+		annotations: WRITE_ANNOTATIONS,
+	},
+	{
+		name: 'save_item_transcript',
+		description:
+			'Save or update a transcript for one item key (platform:id). Requires --allow-write.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				key: {
+					type: 'string',
+					minLength: 1,
+					description: 'Item key in platform:id format (e.g. bilibili:BV1xx411c7mD).',
+				},
+				text: {
+					type: 'string',
+					description: 'Full transcript text.',
+				},
+				segments: {
+					type: 'array',
+					description: 'Optional timestamped transcript segments.',
+					items: {
+						type: 'object',
+						properties: {
+							start: {type: 'number', minimum: 0},
+							end: {type: 'number', minimum: 0},
+							text: {type: 'string'},
+						},
+						required: ['text'],
+						additionalProperties: false,
+					},
+				},
+				language: {
+					type: 'string',
+					description: 'Optional ISO language code (e.g. zh, en).',
+				},
+				method: {
+					type: 'string',
+					description: 'Optional transcription method (e.g. whisper, subtitle).',
+				},
+				modelId: {
+					type: 'string',
+					description: 'Optional transcription model identifier.',
+				},
+				durationSec: {
+					type: 'number',
+					minimum: 0,
+					description: 'Optional media duration in seconds.',
+				},
+			},
+			required: ['key'],
+			additionalProperties: false,
+		},
+		annotations: WRITE_ANNOTATIONS,
+	},
+]);
+
+export const DOWNLOAD_TOOL_DEFINITIONS = Object.freeze([
+	{
+		name: 'archive_item',
+		description:
+			'Download and archive a media URL or post into Fetchy local library. Requires --allow-download.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				url: {
+					type: 'string',
+					minLength: 1,
+					description: 'HTTP or HTTPS URL of the media item or post to archive.',
+				},
+				audioOnly: {
+					type: 'boolean',
+					description: 'When true, extract audio only (.m4a).',
+				},
+				fromBrowser: {
+					type: 'string',
+					description: 'Optional local browser cookie source (e.g. chrome, ego, safari).',
+				},
+			},
+			required: ['url'],
+			additionalProperties: false,
+		},
+		annotations: DOWNLOAD_ANNOTATIONS,
+	},
+]);
+
+const WRITE_TOOL_NAMES = new Set(WRITE_TOOL_DEFINITIONS.map((t) => t.name));
+const DOWNLOAD_TOOL_NAMES = new Set(DOWNLOAD_TOOL_DEFINITIONS.map((t) => t.name));
+
 class RpcError extends Error {
 	constructor(code, message) {
 		super(message);
@@ -183,7 +341,55 @@ async function loadCollectionsModule() {
 	return collectionsModulePromise;
 }
 
-function resolveStore(customStore) {
+async function defaultArchiveItem({url, audioOnly = false}, options = {}) {
+	const root = libraryRoot(options);
+	const tmp = await mkdtemp(path.join(tmpdir(), 'fetchy-mcp-archive-'));
+	try {
+		const target = await resolveTarget(url);
+		const downloaded = audioOnly
+			? await downloadAudio(target.url, {outputDir: tmp, audioFromVideo: true})
+			: await downloadVideo(target.url, {outputDir: tmp});
+		const isAudio = downloaded.kind === 'audio' || audioOnly;
+		const kind = isAudio ? 'audio' : 'video';
+		const entry = {
+			platform: downloaded.platform || target.platform,
+			id: downloaded.id || target.id,
+			sourceUrl: target.url,
+			title:
+				downloaded.title || path.basename(downloaded.filepath, path.extname(downloaded.filepath)),
+			kind,
+			body: '',
+			bodyComplete: true,
+			attachments: [
+				{
+					kind,
+					mimeType: isAudio ? 'audio/mp4' : 'video/mp4',
+					name: path.basename(downloaded.filepath),
+					path: path.relative(tmp, downloaded.filepath),
+				},
+			],
+		};
+		const task = await importLibrary({version: 1, items: [entry]}, {root, sourceDir: tmp});
+		const {key} = entryIdentity(entry);
+		const [record] = await defaultSearchLibrary({key}, {root});
+		const saved = record?.attachments.find((a) => a.kind === kind && a.path);
+		return {
+			platform: entry.platform,
+			id: record?.id ?? entry.id,
+			key,
+			title: record?.title || entry.title,
+			kind,
+			filepath: saved ? path.join(root, saved.path) : (record?.filepath ?? null),
+			offlinePage: record?.filepath ?? null,
+			taskId: task.id,
+			status: task.items[0]?.status ?? 'added',
+		};
+	} finally {
+		await rm(tmp, {recursive: true, force: true});
+	}
+}
+
+function resolveStore(customStore, customArchiveItem) {
 	return {
 		async listCollectionFolders(options) {
 			if (customStore?.listCollectionFolders) return customStore.listCollectionFolders(options);
@@ -201,9 +407,32 @@ function resolveStore(customStore) {
 			const mod = await loadCollectionsModule();
 			return mod.getCollectionItem(key, options);
 		},
+		async getCollectionItemTranscript(key, options) {
+			if (customStore?.getCollectionItemTranscript)
+				return customStore.getCollectionItemTranscript(key, options);
+			const mod = await loadCollectionsModule();
+			return mod.getCollectionItemTranscript(key, options);
+		},
+		async updateCollectionItemNotes(key, patch, options) {
+			if (customStore?.updateCollectionItemNotes)
+				return customStore.updateCollectionItemNotes(key, patch, options);
+			const mod = await loadCollectionsModule();
+			return mod.updateCollectionItemNotes(key, patch, options);
+		},
+		async saveCollectionItemTranscript(key, payload, options) {
+			if (customStore?.saveCollectionItemTranscript)
+				return customStore.saveCollectionItemTranscript(key, payload, options);
+			const mod = await loadCollectionsModule();
+			return mod.saveCollectionItemTranscript(key, payload, options);
+		},
 		async searchLibrary(filters, options) {
 			if (customStore?.searchLibrary) return customStore.searchLibrary(filters, options);
 			return defaultSearchLibrary(filters, options);
+		},
+		async archiveItem(params, options) {
+			if (typeof customArchiveItem === 'function') return customArchiveItem(params, options);
+			if (customStore?.archiveItem) return customStore.archiveItem(params, options);
+			return defaultArchiveItem(params, options);
 		},
 	};
 }
@@ -306,6 +535,106 @@ function formatLibraryWork(work) {
 	};
 }
 
+function optionalNumber(args, key, {min = 0} = {}) {
+	const value = args[key];
+	if (value === undefined) return undefined;
+	if (typeof value !== 'number' || !Number.isFinite(value) || value < min) {
+		throw new RpcError(
+			JSON_RPC_ERRORS.INVALID_PARAMS,
+			`Argument "${key}" must be a number >= ${min}.`,
+		);
+	}
+	return value;
+}
+
+function optionalStringArray(args, key) {
+	const value = args[key];
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+		throw new RpcError(
+			JSON_RPC_ERRORS.INVALID_PARAMS,
+			`Argument "${key}" must be an array of strings.`,
+		);
+	}
+	return value;
+}
+
+function optionalSegments(args, key) {
+	const value = args[key];
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value)) {
+		throw new RpcError(JSON_RPC_ERRORS.INVALID_PARAMS, `Argument "${key}" must be an array.`);
+	}
+	return value.map((seg) => {
+		if (!isPlainObject(seg)) {
+			throw new RpcError(
+				JSON_RPC_ERRORS.INVALID_PARAMS,
+				`Each entry in "${key}" must be an object.`,
+			);
+		}
+		assertAllowedKeys(seg, new Set(['start', 'end', 'text']), key);
+		if (typeof seg.text !== 'string') {
+			throw new RpcError(
+				JSON_RPC_ERRORS.INVALID_PARAMS,
+				`Each entry in "${key}" must include string "text".`,
+			);
+		}
+		const start = optionalNumber(seg, 'start', {min: 0});
+		const end = optionalNumber(seg, 'end', {min: 0});
+		return {
+			...(start !== undefined ? {start} : {}),
+			...(end !== undefined ? {end} : {}),
+			text: seg.text,
+		};
+	});
+}
+
+function validateHttpUrl(raw) {
+	if (typeof raw !== 'string' || !raw.trim() || /[\p{Cc}]/u.test(raw)) {
+		throw new RpcError(
+			JSON_RPC_ERRORS.INVALID_PARAMS,
+			'Argument "url" must be a valid http: or https: URL.',
+		);
+	}
+	let parsed;
+	try {
+		parsed = new URL(raw.trim());
+	} catch {
+		throw new RpcError(
+			JSON_RPC_ERRORS.INVALID_PARAMS,
+			'Argument "url" must be a valid http: or https: URL.',
+		);
+	}
+	if (!['http:', 'https:'].includes(parsed.protocol)) {
+		throw new RpcError(
+			JSON_RPC_ERRORS.INVALID_PARAMS,
+			'Argument "url" must use the http: or https: protocol.',
+		);
+	}
+	return parsed.href;
+}
+
+function sanitizePublicErrorMessage(message) {
+	if (typeof message !== 'string' || !message.trim()) return 'Tool execution failed.';
+	return message
+		.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+			try {
+				const u = new URL(match);
+				u.username = '';
+				u.password = '';
+				u.search = '';
+				u.hash = '';
+				return u.href;
+			} catch {
+				return '[redacted-url]';
+			}
+		})
+		.replace(
+			/\b(?:xsec_token|access_token|auth_token|token|signature|sig|sign|cookie|sessdata|bili_jct|ct0|web_session|x-amz-signature|x-goog-signature)\s*=\s*[^\s&;"']+/gi,
+			'[redacted]',
+		);
+}
+
 function isDomainError(err) {
 	return typeof err?.code === 'string' && /^[a-z][a-z0-9_]*$/.test(err.code);
 }
@@ -313,13 +642,24 @@ function isDomainError(err) {
 export function createMcpServer({
 	root,
 	store: customStore,
+	archiveItem: customArchiveItem,
+	allowWrite = false,
+	allowDownload = false,
 	version = readPackageVersion(),
 	input = process.stdin,
 	output = process.stdout,
 } = {}) {
-	const store = resolveStore(customStore);
+	const writeEnabled = allowWrite === true;
+	const downloadEnabled = allowDownload === true;
+	const activeTools = Object.freeze([
+		...TOOL_DEFINITIONS,
+		...(writeEnabled ? WRITE_TOOL_DEFINITIONS : []),
+		...(downloadEnabled ? DOWNLOAD_TOOL_DEFINITIONS : []),
+	]);
+	const store = resolveStore(customStore, customArchiveItem);
 	const resolvedRoot = root ? libraryRoot({root}) : undefined;
 	const storeOptions = () => ({...(resolvedRoot ? {root: resolvedRoot} : {}), readOnly: true});
+	const writeStoreOptions = () => (resolvedRoot ? {root: resolvedRoot} : {});
 
 	let initialized = false;
 	let rl = null;
@@ -442,6 +782,27 @@ export function createMcpServer({
 			return item;
 		},
 
+		async get_item_transcript(args) {
+			assertAllowedKeys(args, new Set(['key']), 'get_item_transcript');
+			const key = optionalString(args, 'key');
+			if (!key) {
+				throw new RpcError(
+					JSON_RPC_ERRORS.INVALID_PARAMS,
+					'Argument "key" is required and must be a non-empty string.',
+				);
+			}
+			const transcript = await store.getCollectionItemTranscript(key, storeOptions());
+			if (!transcript) {
+				return {
+					__toolError: {
+						code: 'not_found',
+						message: `Transcript not found for item: ${key}`,
+					},
+				};
+			}
+			return {key, ...transcript};
+		},
+
 		async search_library(args) {
 			assertAllowedKeys(
 				args,
@@ -470,6 +831,89 @@ export function createMcpServer({
 				limit,
 				items: list.slice(0, limit).map(formatLibraryWork),
 			};
+		},
+
+		async update_collection_notes(args) {
+			assertAllowedKeys(args, new Set(['key', 'userNotes', 'userTags']), 'update_collection_notes');
+			const key = optionalString(args, 'key');
+			if (!key) {
+				throw new RpcError(
+					JSON_RPC_ERRORS.INVALID_PARAMS,
+					'Argument "key" is required and must be a non-empty string.',
+				);
+			}
+			if (args.userNotes !== undefined && typeof args.userNotes !== 'string') {
+				throw new RpcError(
+					JSON_RPC_ERRORS.INVALID_PARAMS,
+					'Argument "userNotes" must be a string.',
+				);
+			}
+			const userTags = optionalStringArray(args, 'userTags');
+			if (args.userNotes === undefined && userTags === undefined) {
+				throw new RpcError(
+					JSON_RPC_ERRORS.INVALID_PARAMS,
+					'Provide at least one of "userNotes" or "userTags".',
+				);
+			}
+			const patch = {
+				...(args.userNotes !== undefined ? {userNotes: args.userNotes} : {}),
+				...(userTags !== undefined ? {userTags} : {}),
+			};
+			return store.updateCollectionItemNotes(key, patch, writeStoreOptions());
+		},
+
+		async save_item_transcript(args) {
+			assertAllowedKeys(
+				args,
+				new Set(['key', 'text', 'segments', 'language', 'method', 'modelId', 'durationSec']),
+				'save_item_transcript',
+			);
+			const key = optionalString(args, 'key');
+			if (!key) {
+				throw new RpcError(
+					JSON_RPC_ERRORS.INVALID_PARAMS,
+					'Argument "key" is required and must be a non-empty string.',
+				);
+			}
+			if (args.text !== undefined && typeof args.text !== 'string') {
+				throw new RpcError(JSON_RPC_ERRORS.INVALID_PARAMS, 'Argument "text" must be a string.');
+			}
+			const segments = optionalSegments(args, 'segments');
+			if (args.text === undefined && segments === undefined) {
+				throw new RpcError(
+					JSON_RPC_ERRORS.INVALID_PARAMS,
+					'Provide at least one of "text" or "segments".',
+				);
+			}
+			const language = optionalString(args, 'language');
+			const method = optionalString(args, 'method');
+			const modelId = optionalString(args, 'modelId');
+			const durationSec = optionalNumber(args, 'durationSec', {min: 0});
+			const payload = {
+				...(args.text !== undefined ? {text: args.text} : {}),
+				...(segments !== undefined ? {segments} : {}),
+				...(language !== undefined ? {language} : {}),
+				...(method !== undefined ? {method} : {}),
+				...(modelId !== undefined ? {modelId} : {}),
+				...(durationSec !== undefined ? {durationSec} : {}),
+			};
+			const saved = await store.saveCollectionItemTranscript(key, payload, writeStoreOptions());
+			return {key, ...saved};
+		},
+
+		async archive_item(args) {
+			assertAllowedKeys(args, new Set(['url', 'audioOnly', 'fromBrowser']), 'archive_item');
+			const url = validateHttpUrl(args.url);
+			const audioOnly = optionalBoolean(args, 'audioOnly') ?? false;
+			const fromBrowser = optionalString(args, 'fromBrowser');
+			return store.archiveItem(
+				{
+					url,
+					audioOnly,
+					...(fromBrowser ? {fromBrowser} : {}),
+				},
+				writeStoreOptions(),
+			);
 		},
 	};
 
@@ -544,7 +988,7 @@ export function createMcpServer({
 					return {
 						jsonrpc: '2.0',
 						id,
-						result: {tools: TOOL_DEFINITIONS},
+						result: {tools: activeTools},
 					};
 				}
 
@@ -568,6 +1012,54 @@ export function createMcpServer({
 							'tools/call arguments must be an object.',
 						);
 					}
+					if (WRITE_TOOL_NAMES.has(name) && !writeEnabled) {
+						return {
+							jsonrpc: '2.0',
+							id,
+							result: {
+								isError: true,
+								content: [
+									{
+										type: 'text',
+										text: JSON.stringify(
+											{
+												error: {
+													code: 'tool_disabled',
+													message: `Tool "${name}" is disabled in read-only mode. Start fetchy mcp with --allow-write to enable write tools.`,
+												},
+											},
+											null,
+											2,
+										),
+									},
+								],
+							},
+						};
+					}
+					if (DOWNLOAD_TOOL_NAMES.has(name) && !downloadEnabled) {
+						return {
+							jsonrpc: '2.0',
+							id,
+							result: {
+								isError: true,
+								content: [
+									{
+										type: 'text',
+										text: JSON.stringify(
+											{
+												error: {
+													code: 'tool_disabled',
+													message: `Tool "${name}" is disabled by default. Start fetchy mcp with --allow-download to enable download tools.`,
+												},
+											},
+											null,
+											2,
+										),
+									},
+								],
+							},
+						};
+					}
 					const handler = Object.hasOwn(toolHandlers, name) ? toolHandlers[name] : null;
 					if (!handler) {
 						throw new RpcError(JSON_RPC_ERRORS.INVALID_PARAMS, `Unknown tool: ${name}`);
@@ -590,10 +1082,7 @@ export function createMcpServer({
 												{
 													error: {
 														code: err.code,
-														message:
-															typeof err.message === 'string' && err.message
-																? err.message
-																: 'Tool execution failed.',
+														message: sanitizePublicErrorMessage(err.message),
 													},
 												},
 												null,
@@ -731,9 +1220,11 @@ export function createMcpServer({
 		get initialized() {
 			return initialized;
 		},
-		tools: TOOL_DEFINITIONS,
+		tools: activeTools,
 	};
 }
+
+export {createMcpServer as createMcpHandler};
 
 export async function startMcpServer(options = {}) {
 	const server = createMcpServer(options);

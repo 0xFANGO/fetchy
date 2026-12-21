@@ -22,7 +22,11 @@ const AUTH_FAILURE_REASONS = new Set([
 	'access_restricted',
 ]);
 const SENSITIVE_QUERY_PARAM_RE =
-	/^(?:.*(?:token|secret|cookie|session|credential|password|passwd|auth|signature).*|(?:.*[_-])?(?:sig|sign)(?:[_-].*)?|x-(?:amz|goog|oss|cos|bce|qiniu)-.*|ossaccesskeyid|api[_-]?key|access[_-]?key|key[_-]?pair[_-]?id|policy|expires?|wstime|ticket|pwd|sessdata|bili_jct|ct0|web_session)$/i;
+	/^(?:.*(?:token|secret|cookie|session|credential|password|passwd|auth|signature).*|(?:.*[_-])?(?:sig|sign)(?:[_-].*)?|x-(?:amz|goog|oss|cos|bce|qiniu)-.*|ossaccesskeyid|api[_-]?key|access[_-]?key|key[_-]?pair[_-]?id|key|policy|expires?|wstime|ticket|pwd|sessdata|bili_jct|ct0|web_session)$/i;
+const MAX_TRANSCRIPT_TEXT_LENGTH = 2_000_000;
+const MAX_TRANSCRIPT_SEGMENTS = 50_000;
+const LOCAL_PATH_KEY_RE = /(?:path|filepath|saveddir|savedfiles|filename|(?:^|[_-])dir$)/i;
+const ABSOLUTE_FS_PATH_RE = /^(?:\/(?!\/)|~\/|[A-Za-z]:[\\/]|\\\\)/;
 const SENSITIVE_META_KEY_RE =
 	/(?:token|cookie|auth|secret|signature|password|passwd|session|credential|header|sessdata|bili_jct|ct0|wssecret|wstime|policy|key[_-]?pair[_-]?id|x-(?:amz|goog|oss|cos|bce|qiniu)-|(?:^|[_-])(?:sig|sign|pwd|expires?)(?:$|[_-]))/i;
 const SENSITIVE_VALUE_RE =
@@ -240,6 +244,137 @@ function sanitizeRawMeta(meta) {
 	return json.length <= 4096 ? out : {};
 }
 
+function sanitizeExportUrl(raw, {httpsOnly = false} = {}) {
+	if (typeof raw !== 'string') return null;
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 4096) return null;
+	let u;
+	try {
+		u = new URL(trimmed);
+	} catch {
+		return null;
+	}
+	if (httpsOnly ? u.protocol !== 'https:' : !['http:', 'https:'].includes(u.protocol)) return null;
+	u.username = '';
+	u.password = '';
+	u.hash = '';
+	for (const key of Array.from(u.searchParams.keys())) {
+		if (SENSITIVE_QUERY_PARAM_RE.test(key)) u.searchParams.delete(key);
+	}
+	const href = u.href;
+	return href.length <= 4096 ? href : null;
+}
+
+function stripLocalPathsFromMeta(value, depth = 0) {
+	if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (ABSOLUTE_FS_PATH_RE.test(trimmed)) return undefined;
+		return value;
+	}
+	if (depth >= 4) return undefined;
+	if (Array.isArray(value)) {
+		const out = [];
+		for (const entry of value) {
+			const cleaned = stripLocalPathsFromMeta(entry, depth + 1);
+			if (cleaned !== undefined) out.push(cleaned);
+		}
+		return out;
+	}
+	if (typeof value === 'object') {
+		const out = {};
+		for (const [k, v] of Object.entries(value)) {
+			if (LOCAL_PATH_KEY_RE.test(k)) continue;
+			const cleaned = stripLocalPathsFromMeta(v, depth + 1);
+			if (cleaned !== undefined) out[k] = cleaned;
+		}
+		return out;
+	}
+	return undefined;
+}
+
+function normalizeTranscriptSegment(seg) {
+	if (!seg || typeof seg !== 'object' || Array.isArray(seg)) {
+		throw problem('invalid_options', 'Each transcript segment must be an object.');
+	}
+	if (typeof seg.text !== 'string') {
+		throw problem('invalid_options', 'Each transcript segment must include string text.');
+	}
+	const out = {text: seg.text};
+	if (seg.start !== undefined && seg.start !== null) {
+		const start = Number(seg.start);
+		if (!Number.isFinite(start) || start < 0) {
+			throw problem('invalid_options', 'Transcript segment start must be a non-negative number.');
+		}
+		out.start = start;
+	}
+	if (seg.end !== undefined && seg.end !== null) {
+		const end = Number(seg.end);
+		if (!Number.isFinite(end) || end < 0) {
+			throw problem('invalid_options', 'Transcript segment end must be a non-negative number.');
+		}
+		out.end = end;
+	}
+	return out;
+}
+
+function parseStoredSegments(raw) {
+	if (typeof raw !== 'string' || !raw) return [];
+	try {
+		const parsed = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		const out = [];
+		for (const seg of parsed) {
+			if (!seg || typeof seg !== 'object' || typeof seg.text !== 'string') continue;
+			const entry = {text: seg.text};
+			if (typeof seg.start === 'number' && Number.isFinite(seg.start) && seg.start >= 0) {
+				entry.start = seg.start;
+			}
+			if (typeof seg.end === 'number' && Number.isFinite(seg.end) && seg.end >= 0) {
+				entry.end = seg.end;
+			}
+			out.push(entry);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+function formatTranscriptRow(row) {
+	if (!row) return null;
+	const durationSec =
+		typeof row.duration_sec === 'number' && Number.isFinite(row.duration_sec)
+			? row.duration_sec
+			: null;
+	return {
+		text: typeof row.text === 'string' ? row.text : '',
+		segments: parseStoredSegments(row.segments_json),
+		language: typeof row.language === 'string' ? row.language : '',
+		method: typeof row.method === 'string' ? row.method : '',
+		modelId: typeof row.model_id === 'string' ? row.model_id : '',
+		durationSec,
+		updatedAt: row.updated_at,
+	};
+}
+
+function loadTranscriptsMap(db, keys) {
+	const map = new Map();
+	if (!keys.length || !hasTable(db, 'item_transcripts')) return map;
+	const chunkSize = 500;
+	for (let i = 0; i < keys.length; i += chunkSize) {
+		const slice = keys.slice(i, i + chunkSize);
+		const placeholders = slice.map(() => '?').join(',');
+		const rows = db
+			.prepare(`SELECT * FROM item_transcripts WHERE item_key IN (${placeholders})`)
+			.all(...slice);
+		for (const row of rows) {
+			map.set(row.item_key, formatTranscriptRow(row));
+		}
+	}
+	return map;
+}
+
 function parseJsonArray(raw) {
 	if (typeof raw !== 'string' || !raw) return [];
 	try {
@@ -386,7 +521,7 @@ function writeSyncSuccess(db, platform, {added, pages, cooldownMs, syncStartedAt
 	};
 }
 
-function hydrateItem(root, row, folderList, {detailed = false} = {}) {
+function hydrateItem(root, row, folderList, {detailed = false, transcript = undefined} = {}) {
 	let work = null;
 	if (row.work_record) {
 		try {
@@ -433,6 +568,7 @@ function hydrateItem(root, row, folderList, {detailed = false} = {}) {
 				}))
 			: [];
 		item.rawMeta = sanitizeRawMeta(parseJsonObject(row.raw_meta));
+		item.transcript = transcript ?? null;
 	}
 	return item;
 }
@@ -445,23 +581,27 @@ async function openForRead(options = {}) {
 function loadItemFoldersMap(db, keys) {
 	const map = new Map();
 	if (!keys.length) return map;
-	const placeholders = keys.map(() => '?').join(',');
-	const rows = db
-		.prepare(
-			`SELECT cfi.item_key, cf.key AS folder_key, cf.name AS folder_name
-			 FROM collection_folder_items cfi
-			 JOIN collection_folders cf ON cf.key = cfi.folder_key
-			 WHERE cfi.item_key IN (${placeholders})
-			 ORDER BY cf.name ASC, cf.key ASC`,
-		)
-		.all(...keys);
-	for (const r of rows) {
-		let list = map.get(r.item_key);
-		if (!list) {
-			list = [];
-			map.set(r.item_key, list);
+	const chunkSize = 500;
+	for (let i = 0; i < keys.length; i += chunkSize) {
+		const slice = keys.slice(i, i + chunkSize);
+		const placeholders = slice.map(() => '?').join(',');
+		const rows = db
+			.prepare(
+				`SELECT cfi.item_key, cf.key AS folder_key, cf.name AS folder_name
+				 FROM collection_folder_items cfi
+				 JOIN collection_folders cf ON cf.key = cfi.folder_key
+				 WHERE cfi.item_key IN (${placeholders})
+				 ORDER BY cf.name ASC, cf.key ASC`,
+			)
+			.all(...slice);
+		for (const r of rows) {
+			let list = map.get(r.item_key);
+			if (!list) {
+				list = [];
+				map.set(r.item_key, list);
+			}
+			list.push({key: r.folder_key, name: r.folder_name});
 		}
-		list.push({key: r.folder_key, name: r.folder_name});
 	}
 	return map;
 }
@@ -800,7 +940,390 @@ export async function getCollectionItem(key, options = {}) {
 			.get(key.trim());
 		if (!row) return null;
 		const foldersMap = loadItemFoldersMap(ctx.db, [row.key]);
-		return hydrateItem(ctx.root, row, foldersMap.get(row.key) ?? [], {detailed: true});
+		const transcriptRow = hasTable(ctx.db, 'item_transcripts')
+			? ctx.db.prepare('SELECT * FROM item_transcripts WHERE item_key = ?').get(row.key)
+			: null;
+		return hydrateItem(ctx.root, row, foldersMap.get(row.key) ?? [], {
+			detailed: true,
+			transcript: formatTranscriptRow(transcriptRow),
+		});
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function getCollectionItemTranscript(key, options = {}) {
+	if (typeof key !== 'string' || !key.trim()) return null;
+	const ctx = await openForRead(options);
+	if (!ctx) return null;
+	try {
+		if (!hasTable(ctx.db, 'item_transcripts')) return null;
+		const row = ctx.db.prepare('SELECT * FROM item_transcripts WHERE item_key = ?').get(key.trim());
+		return formatTranscriptRow(row);
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function saveCollectionItemTranscript(key, payload = {}, options = {}) {
+	if (typeof key !== 'string' || !key.trim()) {
+		throw problem('invalid_options', 'Collection item key is required.');
+	}
+	if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+		throw problem('invalid_options', 'Transcript payload must be an object.');
+	}
+	if (payload.text === undefined && payload.segments === undefined) {
+		throw problem('invalid_options', 'Transcript text or segments is required.');
+	}
+	if (payload.text !== undefined && typeof payload.text !== 'string') {
+		throw problem('invalid_options', 'Transcript text must be a string.');
+	}
+	let segments = [];
+	if (payload.segments !== undefined) {
+		if (!Array.isArray(payload.segments)) {
+			throw problem('invalid_options', 'Transcript segments must be an array.');
+		}
+		if (payload.segments.length > MAX_TRANSCRIPT_SEGMENTS) {
+			throw problem(
+				'invalid_options',
+				`Transcript segments exceed maximum count of ${MAX_TRANSCRIPT_SEGMENTS}.`,
+			);
+		}
+		segments = payload.segments.map(normalizeTranscriptSegment);
+	}
+	const text =
+		payload.text !== undefined
+			? payload.text
+			: segments
+					.map((s) => s.text.trim())
+					.filter(Boolean)
+					.join('\n');
+	if (text.length > MAX_TRANSCRIPT_TEXT_LENGTH) {
+		throw problem(
+			'invalid_options',
+			`Transcript text exceeds maximum length of ${MAX_TRANSCRIPT_TEXT_LENGTH} characters.`,
+		);
+	}
+	if (payload.language !== undefined && typeof payload.language !== 'string') {
+		throw problem('invalid_options', 'Transcript language must be a string.');
+	}
+	if (payload.method !== undefined && typeof payload.method !== 'string') {
+		throw problem('invalid_options', 'Transcript method must be a string.');
+	}
+	if (payload.modelId !== undefined && typeof payload.modelId !== 'string') {
+		throw problem('invalid_options', 'Transcript modelId must be a string.');
+	}
+	let durationSec = null;
+	if (payload.durationSec !== undefined && payload.durationSec !== null) {
+		const n = Number(payload.durationSec);
+		if (!Number.isFinite(n) || n < 0) {
+			throw problem('invalid_options', 'Transcript durationSec must be a non-negative number.');
+		}
+		durationSec = n;
+	}
+
+	const language = boundedText(payload.language ?? '', 64);
+	const method = boundedText(payload.method ?? '', 128);
+	const modelId = boundedText(payload.modelId ?? '', 256);
+	const trimmedKey = key.trim();
+	const now = nowTimestamp(options);
+	const ctx = await openLibrary(options);
+	try {
+		transaction(ctx.db, () => {
+			ctx.db
+				.prepare(
+					`INSERT INTO item_transcripts (
+						item_key, text, segments_json, language, method, model_id, duration_sec, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(item_key) DO UPDATE SET
+						text = excluded.text,
+						segments_json = excluded.segments_json,
+						language = excluded.language,
+						method = excluded.method,
+						model_id = excluded.model_id,
+						duration_sec = excluded.duration_sec,
+						updated_at = excluded.updated_at`,
+				)
+				.run(
+					trimmedKey,
+					text,
+					JSON.stringify(segments),
+					language,
+					method,
+					modelId,
+					durationSec,
+					now.iso,
+				);
+		});
+		const row = ctx.db.prepare('SELECT * FROM item_transcripts WHERE item_key = ?').get(trimmedKey);
+		return formatTranscriptRow(row);
+	} finally {
+		ctx.db.close();
+	}
+}
+
+export async function deleteCollectionItemTranscript(key, options = {}) {
+	if (typeof key !== 'string' || !key.trim()) {
+		throw problem('invalid_options', 'Collection item key is required.');
+	}
+	const trimmedKey = key.trim();
+	const ctx = await openLibrary(options);
+	try {
+		const info = transaction(ctx.db, () =>
+			ctx.db.prepare('DELETE FROM item_transcripts WHERE item_key = ?').run(trimmedKey),
+		);
+		return {
+			key: trimmedKey,
+			deleted: Number(info?.changes ?? 0) > 0,
+		};
+	} finally {
+		ctx.db.close();
+	}
+}
+
+function sanitizeExportWork(work, transcript = null) {
+	const rawAttachments = Array.isArray(work.attachments) ? work.attachments : [];
+	const attachments = rawAttachments.map((a) => ({
+		kind: typeof a?.kind === 'string' ? a.kind : 'file',
+		name: typeof a?.name === 'string' && a.name ? path.basename(a.name) : '',
+		mimeType: typeof a?.mimeType === 'string' ? a.mimeType : null,
+		alt: typeof a?.alt === 'string' ? a.alt : '',
+		missing: Boolean(a?.missing),
+	}));
+	const folders = Array.isArray(work.folders)
+		? work.folders
+				.map((f) => ({
+					platform: typeof f?.platform === 'string' ? f.platform : '',
+					id: typeof f?.id === 'string' ? f.id : '',
+					name: typeof f?.name === 'string' ? f.name : '',
+					savedAt: typeof f?.savedAt === 'string' ? f.savedAt : null,
+				}))
+				.sort(
+					(a, b) =>
+						a.platform.localeCompare(b.platform) ||
+						a.id.localeCompare(b.id) ||
+						a.name.localeCompare(b.name),
+				)
+		: [];
+	return {
+		key: String(work.key ?? ''),
+		platform: String(work.platform ?? ''),
+		id: String(work.id ?? ''),
+		kind: typeof work.kind === 'string' ? work.kind : 'post',
+		title: typeof work.title === 'string' ? work.title : '',
+		...(typeof work.customTitle === 'string' && work.customTitle
+			? {customTitle: work.customTitle}
+			: {}),
+		author: typeof work.author === 'string' ? work.author : '',
+		status: typeof work.status === 'string' ? work.status : 'complete',
+		sourceUrl: sanitizeExportUrl(work.sourceUrl) ?? '',
+		savedAt: typeof work.savedAt === 'string' ? work.savedAt : null,
+		body: typeof work.body === 'string' ? work.body : '',
+		bodyFormat: typeof work.bodyFormat === 'string' ? work.bodyFormat : 'plain',
+		bodyComplete: Boolean(work.bodyComplete),
+		notes: typeof work.notes === 'string' ? work.notes : '',
+		summary: typeof work.summary === 'string' ? work.summary : '',
+		translation: typeof work.translation === 'string' ? work.translation : '',
+		coverage: typeof work.coverage === 'string' ? work.coverage : null,
+		missing: Array.isArray(work.missing) ? work.missing.filter((m) => typeof m === 'string') : [],
+		folders,
+		topics: Array.isArray(work.topics) ? work.topics.filter((t) => typeof t === 'string') : [],
+		attachments,
+		filepath: '',
+		savedDir: null,
+		savedFiles: [],
+		transcript,
+	};
+}
+
+export async function exportCollectionsSnapshot(options = {}) {
+	const now = nowTimestamp(options);
+	const filterPlatform =
+		typeof options.platform === 'string' &&
+		options.platform.trim() &&
+		options.platform.trim().toLowerCase() !== 'all'
+			? options.platform.trim().toLowerCase()
+			: null;
+	const includeWorks = options.includeWorks === true;
+	const includeTranscripts = options.includeTranscripts !== false;
+	const rawLimit = options.limit;
+	let limit = null;
+	if (rawLimit !== undefined && rawLimit !== null) {
+		const n = Number(rawLimit);
+		if (!Number.isSafeInteger(n) || n < 1) {
+			throw problem('invalid_options', 'Export limit must be a positive integer.');
+		}
+		limit = n;
+	}
+
+	const readOpts = {...options, readOnly: options.readOnly ?? true};
+	const listing = await listCollectionFolders({
+		...readOpts,
+		...(filterPlatform ? {platform: filterPlatform} : {}),
+		now: now.ms,
+	});
+	const platforms = (listing.platforms ?? [])
+		.map((p) => ({
+			platform: p.platform,
+			label: p.label,
+			status: p.status,
+			reason: p.reason ?? null,
+			message: p.message ?? '',
+			lastSyncAt: p.lastSyncAt ?? null,
+			lastSuccessAt: p.lastSuccessAt ?? null,
+			cooldownUntil: p.cooldownUntil ?? null,
+			inCooldown: Boolean(p.inCooldown),
+			circuitBroken: Boolean(p.circuitBroken),
+			totalItems: Number(p.totalItems ?? 0),
+			recentCount: Number(p.recentCount ?? 0),
+			folders: (p.folders ?? [])
+				.map((f) => ({
+					key: f.key,
+					platform: f.platform,
+					folderId: f.folderId,
+					name: f.name,
+					url: sanitizeFolderUrl(f.url, f.platform),
+					total: f.total ?? null,
+					itemCount: Number(f.itemCount ?? 0),
+					anchorId: f.anchorId ?? null,
+					backfillCursor: f.backfillCursor ?? null,
+					backfillComplete: Boolean(f.backfillComplete),
+					lastSyncedAt: f.lastSyncedAt ?? null,
+				}))
+				.sort((a, b) => String(a.key).localeCompare(String(b.key))),
+		}))
+		.sort((a, b) => String(a.platform).localeCompare(String(b.platform)));
+
+	const ctx = await openForRead(readOpts);
+	if (!ctx) {
+		return {
+			schemaVersion: 1,
+			exportedAt: now.iso,
+			source: 'fetchy',
+			platforms,
+			items: [],
+			works: [],
+		};
+	}
+
+	try {
+		const hasWorks = hasTable(ctx.db, 'works');
+		const hasCollectionItems = hasTable(ctx.db, 'collection_items');
+		const hasFolders =
+			hasTable(ctx.db, 'collection_folders') && hasTable(ctx.db, 'collection_folder_items');
+
+		let items = [];
+		if (hasCollectionItems) {
+			const where = filterPlatform ? 'WHERE ci.platform = ?' : '';
+			const params = filterPlatform ? [filterPlatform] : [];
+			const sql = `SELECT ci.*, ${hasWorks ? 'w.record AS work_record' : 'NULL AS work_record'}
+				FROM collection_items ci
+				${hasWorks ? 'LEFT JOIN works w ON w.key = ci.key' : ''}
+				${where}
+				ORDER BY ci.updated_at DESC, ci.key ASC`;
+			const rows = ctx.db.prepare(sql).all(...params);
+			const sliced = limit !== null ? rows.slice(0, limit) : rows;
+			const keys = sliced.map((r) => r.key);
+			const foldersMap = hasFolders ? loadItemFoldersMap(ctx.db, keys) : new Map();
+			const transcriptsMap = includeTranscripts ? loadTranscriptsMap(ctx.db, keys) : new Map();
+
+			items = sliced.map((row) => {
+				let work = null;
+				if (row.work_record) {
+					try {
+						const parsed = JSON.parse(row.work_record);
+						if (parsed && !isEmptyPartialShell(parsed)) work = parsed;
+					} catch {}
+				}
+				const folders = (foldersMap.get(row.key) ?? [])
+					.map((f) => ({key: f.key, name: f.name}))
+					.sort((a, b) => String(a.key).localeCompare(String(b.key)));
+				const transcript = includeTranscripts ? (transcriptsMap.get(row.key) ?? null) : null;
+				const archivedBody = typeof work?.body === 'string' && work.body ? work.body : null;
+				const transcriptText = transcript?.text?.trim() ? transcript.text : null;
+				const archivedText = (includeTranscripts ? transcriptText : null) ?? archivedBody ?? null;
+				const cleanCoverUrl = sanitizeExportUrl(row.cover_url, {httpsOnly: true});
+				const cleanSourceUrl =
+					sanitizeExportUrl(row.source_url) ?? defaultSourceUrl(row.platform, row.item_id);
+				const cleanRawMeta =
+					stripLocalPathsFromMeta(sanitizeRawMeta(parseJsonObject(row.raw_meta))) ?? {};
+				const kind = row.kind || 'post';
+
+				return {
+					key: row.key,
+					platform: row.platform,
+					itemId: row.item_id,
+					kind,
+					title: row.title ?? '',
+					author: row.author ?? '',
+					summary: row.summary ?? '',
+					coverUrl: cleanCoverUrl,
+					coverPath: null,
+					sourceUrl: cleanSourceUrl,
+					collectedAt: row.collected_at ?? null,
+					firstSeenAt: row.first_seen_at,
+					updatedAt: row.updated_at,
+					userNotes: row.user_notes ?? '',
+					userTags: parseJsonArray(row.user_tags),
+					isTextOnly: !cleanCoverUrl && (kind === 'text' || kind === 'post'),
+					folders,
+					archived: Boolean(work),
+					archivedFilepath: null,
+					archivedPrimaryFile: null,
+					archivedSavedDir: null,
+					archivedFiles: [],
+					archivedAttachments: [],
+					archivedBody,
+					archivedText,
+					archivedTitle: work ? displayTitle(work) : null,
+					archivedAuthor: typeof work?.author === 'string' ? work.author : null,
+					rawMeta: cleanRawMeta,
+					transcript,
+				};
+			});
+		}
+
+		let works = [];
+		if (includeWorks && hasWorks) {
+			const workRows = ctx.db.prepare('SELECT key, record FROM works').all();
+			const parsedWorks = [];
+			for (const row of workRows) {
+				let work;
+				try {
+					work = JSON.parse(row.record);
+				} catch {
+					continue;
+				}
+				if (!work || isEmptyPartialShell(work)) continue;
+				if (filterPlatform && String(work.platform ?? '').toLowerCase() !== filterPlatform)
+					continue;
+				parsedWorks.push(work);
+			}
+			parsedWorks.sort(
+				(a, b) =>
+					String(b.savedAt ?? '').localeCompare(String(a.savedAt ?? '')) ||
+					String(a.key ?? '').localeCompare(String(b.key ?? '')),
+			);
+			const slicedWorks = limit !== null ? parsedWorks.slice(0, limit) : parsedWorks;
+			const workTranscripts = includeTranscripts
+				? loadTranscriptsMap(
+						ctx.db,
+						slicedWorks.map((w) => String(w.key ?? '')),
+					)
+				: new Map();
+			works = slicedWorks.map((w) =>
+				sanitizeExportWork(w, includeTranscripts ? (workTranscripts.get(w.key) ?? null) : null),
+			);
+		}
+
+		return {
+			schemaVersion: 1,
+			exportedAt: now.iso,
+			source: 'fetchy',
+			platforms,
+			items,
+			works,
+		};
 	} finally {
 		ctx.db.close();
 	}
@@ -869,7 +1392,13 @@ export async function updateCollectionItemNotes(key, patch = {}, options = {}) {
 			)
 			.get(trimmedKey);
 		const foldersMap = loadItemFoldersMap(ctx.db, [row.key]);
-		return hydrateItem(ctx.root, row, foldersMap.get(row.key) ?? [], {detailed: true});
+		const transcriptRow = hasTable(ctx.db, 'item_transcripts')
+			? ctx.db.prepare('SELECT * FROM item_transcripts WHERE item_key = ?').get(row.key)
+			: null;
+		return hydrateItem(ctx.root, row, foldersMap.get(row.key) ?? [], {
+			detailed: true,
+			transcript: formatTranscriptRow(transcriptRow),
+		});
 	} finally {
 		ctx.db.close();
 	}
