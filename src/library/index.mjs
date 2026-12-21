@@ -708,7 +708,14 @@ async function saveItem(ctx, input, old, options) {
 					if (!realSub.startsWith(actualTmp + path.sep)) continue;
 					const ext = path.extname(realSub).toLowerCase();
 					const mimeType = ext === '.srt' ? 'application/x-subrip' : 'text/vtt';
-					const stashed = await stashFile(ctx.root, realSub, 'subtitle', mimeType, options);
+					let stashed;
+					try {
+						stashed = await stashFile(ctx.root, realSub, 'subtitle', mimeType, options);
+					} catch (error) {
+						if (['invalid_attachment', 'empty_attachment', 'ENOENT'].includes(error?.code))
+							continue;
+						throw error;
+					}
 					if (!item.attachments.some((a) => a.kind === 'subtitle' && a.path === stashed)) {
 						item.attachments.push({
 							kind: 'subtitle',

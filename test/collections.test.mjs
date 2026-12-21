@@ -2525,3 +2525,126 @@ test('CLI collections sync youtube validates --playlist and routes cleanly', asy
 		{code: 'invalid_arguments'},
 	);
 });
+
+test('archivedPrimaryFile points to primary media file (never directory or sidecar subtitle) when archived with subtitles', async (t) => {
+	const {dir, root} = await setup(t);
+	const stageDir = path.join(dir, 'stage');
+	const outDir = path.join(dir, 'downloads');
+	const {mkdir, writeFile} = await import('node:fs/promises');
+	await mkdir(stageDir, {recursive: true});
+
+	const mp4Path = path.join(stageDir, 'Demo Video.mp4');
+	const {runProcess} = await import('../src/process.mjs');
+	const made = await runProcess('ffmpeg', [
+		'-v',
+		'error',
+		'-y',
+		'-f',
+		'lavfi',
+		'-i',
+		'color=size=16x16:rate=4',
+		'-t',
+		'0.5',
+		'-c:v',
+		'mpeg4',
+		mp4Path,
+	]);
+	assert.equal(made.code, 0);
+	await writeFile(
+		path.join(stageDir, 'Demo Video.en.vtt'),
+		'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nDemo cue\n',
+		'utf8',
+	);
+
+	await ingestCollectionPage(
+		{
+			platform: 'youtube',
+			folder: {id: 'PL_PRIMARY', name: 'Primary Check'},
+			items: [
+				{
+					id: 'demoPrimary1',
+					kind: 'video',
+					title: 'Demo Video',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary1',
+				},
+				{
+					id: 'demoPrimary2',
+					kind: 'video',
+					title: 'Archive Only Video',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary2',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root},
+	);
+
+	// 1. Published with outputDir: savedDir is null, files are Demo Video.mp4 + Demo Video.en.vtt, archivedPrimaryFile is the .mp4
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'youtube',
+					id: 'demoPrimary1',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary1',
+					title: 'Demo Video',
+					kind: 'video',
+					body: '',
+					bodyComplete: true,
+					attachments: [
+						{kind: 'video', mimeType: 'video/mp4', name: 'Demo Video.mp4', path: 'Demo Video.mp4'},
+						{
+							kind: 'subtitle',
+							mimeType: 'text/vtt',
+							name: 'Demo Video.en.vtt',
+							path: 'Demo Video.en.vtt',
+						},
+					],
+				},
+			],
+		},
+		{root, sourceDir: stageDir, outputDir: outDir},
+	);
+
+	const publishedItem = await getCollectionItem('youtube:demoPrimary1', {root});
+	assert.equal(publishedItem.archived, true);
+	assert.equal(publishedItem.archivedSavedDir, null);
+	assert.equal(path.basename(publishedItem.archivedPrimaryFile), 'Demo Video.mp4');
+	assert.deepEqual(
+		publishedItem.archivedFiles.map((f) => path.basename(f)),
+		['Demo Video.mp4', 'Demo Video.en.vtt'],
+	);
+
+	// 2. Archived without outputDir with leading subtitle attachment: archivedPrimaryFile still picks the .mp4
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'youtube',
+					id: 'demoPrimary2',
+					sourceUrl: 'https://www.youtube.com/watch?v=demoPrimary2',
+					title: 'Archive Only Video',
+					kind: 'video',
+					body: '',
+					bodyComplete: true,
+					attachments: [
+						{
+							kind: 'subtitle',
+							mimeType: 'text/vtt',
+							name: 'Demo Video.en.vtt',
+							path: 'Demo Video.en.vtt',
+						},
+						{kind: 'video', mimeType: 'video/mp4', name: 'Demo Video.mp4', path: 'Demo Video.mp4'},
+					],
+				},
+			],
+		},
+		{root, sourceDir: stageDir},
+	);
+
+	const archiveOnlyItem = await getCollectionItem('youtube:demoPrimary2', {root});
+	assert.equal(archiveOnlyItem.archived, true);
+	assert.ok(archiveOnlyItem.archivedPrimaryFile.endsWith('.mp4'));
+});

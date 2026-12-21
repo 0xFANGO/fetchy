@@ -107,6 +107,7 @@ const MIME = {
 };
 const SUBTITLE_EXTS = new Set(['.vtt', '.srt']);
 const SUBTITLE_MIMES = new Set(['text/vtt', 'application/x-subrip']);
+const HEADER_SNIFF_BYTES = 256;
 function matchesAttachmentKind(kind, mime, ext) {
 	if (kind === 'subtitle') return SUBTITLE_MIMES.has(mime) && SUBTITLE_EXTS.has(ext);
 	return mime.startsWith(kind + '/') && MIME[mime] === ext;
@@ -121,7 +122,7 @@ function matchesMediaHeader(bytes, ext) {
 		if (bytes.includes(0)) return false;
 		const headText = stripUtf8Bom(bytes).toString('utf8');
 		if (ext === '.vtt') return /^WEBVTT(?:$|[ \t\r\n])/.test(headText);
-		return /^\s*(?:\d+\r?\n)?\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->/.test(headText);
+		return /^\s*(?:[^\r\n]+\r?\n)?\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}[ \t]*-->/.test(headText);
 	}
 	const sig = bytes.subarray(0, 12);
 	const brand = bytes.subarray(4, 8).toString('ascii');
@@ -222,7 +223,8 @@ async function stash(root, stream, ext, options = {}) {
 			new Transform({
 				transform(chunk, enc, cb) {
 					size += chunk.length;
-					if (head.length < 64) head = Buffer.concat([head, chunk.subarray(0, 64 - head.length)]);
+					if (head.length < HEADER_SNIFF_BYTES)
+						head = Buffer.concat([head, chunk.subarray(0, HEADER_SNIFF_BYTES - head.length)]);
 					hash.update(chunk);
 					cb(null, chunk);
 				},
@@ -273,8 +275,8 @@ export async function stashFile(root, file, kind, mimeType, options = {}) {
 async function sniffMime(file, kind) {
 	const handle = await open(file, 'r');
 	try {
-		const bytes = Buffer.alloc(64);
-		const {bytesRead} = await handle.read(bytes, 0, 64, 0);
+		const bytes = Buffer.alloc(HEADER_SNIFF_BYTES);
+		const {bytesRead} = await handle.read(bytes, 0, HEADER_SNIFF_BYTES, 0);
 		const head = bytes.subarray(0, bytesRead);
 		for (const [mime, ext] of Object.entries(MIME))
 			if (
@@ -640,25 +642,50 @@ export function renderPostMarkdown(item, attachmentRelNames = []) {
 	return lines.join('\n').trimEnd() + '\n';
 }
 
+function subtitlePublishedSuffix(a) {
+	const ext =
+		path.extname(a.path || '').toLowerCase() || path.extname(a.name || '').toLowerCase() || '.vtt';
+	const langMatch = /\.([A-Za-z0-9_-]{1,32})\.(?:vtt|srt)$/i.exec(a.name || '');
+	return langMatch ? `.${langMatch[1]}${ext}` : ext;
+}
+
+async function placeUniqueFile(src, directory, stem, ext) {
+	let target;
+	for (let attempt = 0; attempt < 5; attempt++) {
+		target = await uniqueFile(directory, stem, ext);
+		try {
+			await placeFile(src, target);
+			return target;
+		} catch (error) {
+			if (error.code === 'EEXIST' && attempt < 4) continue;
+			throw error;
+		}
+	}
+	return target;
+}
+
 /**
  * Materialize verified media attachments and text/article posts directly into the user's
  * downloads folder with readable filenames:
  * - Pure text/article posts (e.g. X text/article) -> `<outputDir>/<title>.md`
  * - Image+text posts (X/Threads/Zhihu/Xiaohongshu/Instagram) -> `<outputDir>/<title>/<title>.md` + `01.<ext>...`
- * - Single-media items (video/audio/bodyless photo) -> `<outputDir>/<title>.<ext>`
+ * - Single-media items (video/audio/bodyless photo, with optional subtitle sidecars) -> `<outputDir>/<title>.<ext>` (+ `<title>.<lang>.vtt`)
  * - Multi-media galleries without text -> `<outputDir>/<title>/01.<ext>, 02.<ext>...`
  */
 export async function publishLibraryMedia(root, item, outputDir) {
 	if (!outputDir) return {savedFiles: [], savedDir: null};
 	const ready = (item.attachments ?? []).filter((a) => typeof a.path === 'string' && a.path);
+	const mediaReady = ready.filter((a) => a.kind !== 'subtitle');
+	const subtitleReady = ready.filter((a) => a.kind === 'subtitle');
+	const orderedReady = [...mediaReady, ...subtitleReady];
 	const hasBody = Boolean(typeof item.body === 'string' && item.body.trim());
-	if (!ready.length && !hasBody) return {savedFiles: [], savedDir: null};
+	if (!orderedReady.length && !hasBody) return {savedFiles: [], savedDir: null};
 	await mkdir(outputDir, {recursive: true});
 	const baseDir = await realpath(outputDir);
 	const stem = mediaStem(item);
 
 	// Pure text / article post with no media attachments -> direct Markdown file.
-	if (!ready.length) {
+	if (!orderedReady.length) {
 		const prev = Array.isArray(item.savedFiles) ? item.savedFiles[0] : null;
 		if (typeof prev === 'string' && prev.endsWith('.md') && prev.startsWith(baseDir + path.sep)) {
 			try {
@@ -676,12 +703,13 @@ export async function publishLibraryMedia(root, item, outputDir) {
 	const includeMarkdown =
 		['x', 'threads', 'zhihu', 'xiaohongshu', 'instagram'].includes(item.platform) &&
 		hasBody &&
-		ready.every((a) => a.kind === 'image');
+		mediaReady.length > 0 &&
+		mediaReady.every((a) => a.kind === 'image');
 
 	// Reuse already-published files if every attachment (and markdown if needed) still exists.
 	const existing = [];
-	let allPresent = ready.length > 0;
-	for (const a of ready) {
+	let allPresent = orderedReady.length > 0;
+	for (const a of orderedReady) {
 		if (typeof a.savedPath === 'string' && a.savedPath.startsWith(baseDir + path.sep)) {
 			try {
 				if ((await stat(a.savedPath)).isFile()) {
@@ -695,7 +723,7 @@ export async function publishLibraryMedia(root, item, outputDir) {
 	}
 	if (allPresent) {
 		const savedDir =
-			(ready.length > 1 || includeMarkdown) &&
+			(mediaReady.length > 1 || includeMarkdown) &&
 			typeof item.savedDir === 'string' &&
 			item.savedDir.startsWith(baseDir + path.sep)
 				? item.savedDir
@@ -709,31 +737,39 @@ export async function publishLibraryMedia(root, item, outputDir) {
 		return {savedFiles: existing, savedDir};
 	}
 
-	if (ready.length === 1 && !includeMarkdown) {
-		const a = ready[0];
-		const src = path.join(root, a.path);
-		const ext =
-			path.extname(a.path) || (a.kind === 'audio' ? '.m4a' : a.kind === 'video' ? '.mp4' : '.jpg');
-		let target;
-		for (let attempt = 0; attempt < 5; attempt++) {
-			target = await uniqueFile(baseDir, stem, ext);
-			try {
-				await placeFile(src, target);
-				break;
-			} catch (error) {
-				if (error.code === 'EEXIST' && attempt < 4) continue;
-				throw error;
-			}
+	if (mediaReady.length <= 1 && !includeMarkdown) {
+		const savedFiles = [];
+		let sidecarStem = stem;
+		if (mediaReady.length === 1) {
+			const a = mediaReady[0];
+			const src = path.join(root, a.path);
+			const ext =
+				path.extname(a.path) ||
+				(a.kind === 'audio' ? '.m4a' : a.kind === 'video' ? '.mp4' : '.jpg');
+			const target = await placeUniqueFile(src, baseDir, stem, ext);
+			a.savedPath = target;
+			sidecarStem = path.basename(target, path.extname(target));
+			savedFiles.push(target);
 		}
-		a.savedPath = target;
-		return {savedFiles: [target], savedDir: null};
+		for (const sub of subtitleReady) {
+			const subSrc = path.join(root, sub.path);
+			const subTarget = await placeUniqueFile(
+				subSrc,
+				baseDir,
+				sidecarStem,
+				subtitlePublishedSuffix(sub),
+			);
+			sub.savedPath = subTarget;
+			savedFiles.push(subTarget);
+		}
+		return {savedFiles, savedDir: null};
 	}
 
 	const folder = await uniqueDir(baseDir, stem);
 	const savedFiles = [];
 	const relNames = [];
-	const pad = String(ready.length).length < 2 ? 2 : String(ready.length).length;
-	for (const [i, a] of ready.entries()) {
+	const pad = String(mediaReady.length).length < 2 ? 2 : String(mediaReady.length).length;
+	for (const [i, a] of mediaReady.entries()) {
 		const src = path.join(root, a.path);
 		const ext =
 			path.extname(a.path) || (a.kind === 'audio' ? '.m4a' : a.kind === 'video' ? '.mp4' : '.jpg');
@@ -743,6 +779,13 @@ export async function publishLibraryMedia(root, item, outputDir) {
 		a.savedPath = target;
 		savedFiles.push(target);
 		relNames.push(name);
+	}
+	for (const sub of subtitleReady) {
+		const subSrc = path.join(root, sub.path);
+		const subTarget = await placeUniqueFile(subSrc, folder, stem, subtitlePublishedSuffix(sub));
+		sub.savedPath = subTarget;
+		savedFiles.push(subTarget);
+		relNames.push(path.basename(subTarget));
 	}
 	if (includeMarkdown) {
 		const mdTarget = path.join(folder, stem + '.md');
@@ -801,7 +844,7 @@ export async function renamePublishedMedia(item) {
 		} catch {}
 		return;
 	}
-	if (Array.isArray(item.savedFiles) && item.savedFiles.length === 1) {
+	if (Array.isArray(item.savedFiles) && item.savedFiles.length >= 1) {
 		const current = item.savedFiles[0];
 		try {
 			if ((await stat(current)).isFile()) {
@@ -811,10 +854,31 @@ export async function renamePublishedMedia(item) {
 				if (desired !== current) {
 					const target = await uniqueFile(parent, stem, ext);
 					await rename(current, target);
-					item.savedFiles = [target];
+					const nextStem = path.basename(target, path.extname(target));
+					const nextFiles = [target];
 					for (const a of item.attachments ?? []) {
 						if (a.savedPath === current) a.savedPath = target;
 					}
+					for (const extraFile of item.savedFiles.slice(1)) {
+						const att = (item.attachments ?? []).find((a) => a.savedPath === extraFile);
+						if (att?.kind === 'subtitle') {
+							try {
+								if ((await stat(extraFile)).isFile()) {
+									const subTarget = await uniqueFile(
+										parent,
+										nextStem,
+										subtitlePublishedSuffix(att),
+									);
+									await rename(extraFile, subTarget);
+									att.savedPath = subTarget;
+									nextFiles.push(subTarget);
+									continue;
+								}
+							} catch {}
+						}
+						nextFiles.push(extraFile);
+					}
+					item.savedFiles = nextFiles;
 				}
 			}
 		} catch {}

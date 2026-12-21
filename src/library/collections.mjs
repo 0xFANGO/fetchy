@@ -455,11 +455,22 @@ function workFiles(root, work) {
 	return (work.attachments ?? []).filter((a) => a.path).map((a) => path.join(root, a.path));
 }
 
+const SUBTITLE_EXT_RE = /\.(?:vtt|srt)$/i;
+
 function primaryFileFor(root, work) {
+	const attachments = work.attachments ?? [];
+	const primaryMedia = attachments.find((a) => a.path && a.kind !== 'subtitle');
+	if (primaryMedia?.savedPath && !work.savedDir) return primaryMedia.savedPath;
 	if (typeof work.savedDir === 'string' && work.savedDir) return work.savedDir;
-	if (Array.isArray(work.savedFiles) && work.savedFiles.length) return work.savedFiles[0];
-	const media = (work.attachments ?? []).find((a) => a.path);
-	if (media) return path.join(root, media.path);
+	if (Array.isArray(work.savedFiles) && work.savedFiles.length) {
+		const nonSubtitle = work.savedFiles.find(
+			(f) => typeof f === 'string' && !SUBTITLE_EXT_RE.test(f),
+		);
+		return nonSubtitle ?? work.savedFiles[0];
+	}
+	if (primaryMedia) return path.join(root, primaryMedia.path);
+	const anyAttachment = attachments.find((a) => a.path);
+	if (anyAttachment) return path.join(root, anyAttachment.path);
 	return workFile(root, work);
 }
 
