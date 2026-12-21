@@ -692,16 +692,55 @@ async function moveEntryNoClobber(src, dst, {deferredCleanup, rollbackOps}) {
 	}
 
 	const tryCrossVolumeCopy = async () => {
-		// Fail closed with EEXIST before arming destination deletion so a pre-existing file
-		// is never deleted if a later transaction fails.
-		try {
-			await lstat(dst);
-			const existsErr = new Error('Destination already exists');
-			existsErr.code = 'EEXIST';
-			throw existsErr;
-		} catch (statErr) {
-			if (statErr?.code !== 'ENOENT') throw statErr;
+		if (info.isDirectory()) {
+			// Copy into an exclusively-owned staging directory on the destination volume,
+			// verify completely, then atomically rename into `dst` (never merging into an existing dir).
+			const stagingDir = path.join(path.dirname(dst), `.fetchy-stage-${randomUUID().slice(0, 12)}`);
+			await mkdir(stagingDir);
+			let renamedToDst = false;
+			const undo = async () => {
+				if (renamedToDst) {
+					await rm(dst, {recursive: true, force: true}).catch(() => {});
+				} else {
+					await rm(stagingDir, {recursive: true, force: true}).catch(() => {});
+				}
+			};
+			rollbackOps.push(undo);
+			try {
+				const subEntries = await readdir(src, {withFileTypes: true});
+				for (const sub of subEntries) {
+					await cp(path.join(src, sub.name), path.join(stagingDir, sub.name), {
+						recursive: true,
+						errorOnExist: true,
+						force: false,
+					});
+				}
+				await verifyTreeSizesMatch(src, stagingDir);
+				try {
+					await lstat(dst);
+					const existsErr = new Error('Destination already exists');
+					existsErr.code = 'EEXIST';
+					throw existsErr;
+				} catch (statErr) {
+					if (statErr?.code !== 'ENOENT') throw statErr;
+				}
+				await rename(stagingDir, dst);
+				renamedToDst = true;
+			} catch (copyErr) {
+				if (copyErr?.code === 'EEXIST') {
+					rollbackOps.pop();
+					await rm(stagingDir, {recursive: true, force: true}).catch(() => {});
+				}
+				throw copyErr;
+			}
+			deferredCleanup.push(async () => {
+				await rm(src, {recursive: true, force: true});
+			});
+			return {crossVolume: true};
 		}
+
+		// Regular file cross-volume copy: copyFile(COPYFILE_EXCL) atomically fails with EEXIST
+		// without touching any pre-existing destination.
 		let dstOwned = false;
 		rollbackOps.push(async () => {
 			if (dstOwned) {
@@ -709,19 +748,13 @@ async function moveEntryNoClobber(src, dst, {deferredCleanup, rollbackOps}) {
 			}
 		});
 		try {
-			if (info.isDirectory()) {
-				await cp(src, dst, {recursive: true, errorOnExist: true, force: false});
-			} else {
-				await copyFile(src, dst, constants.COPYFILE_EXCL);
-			}
+			await copyFile(src, dst, constants.COPYFILE_EXCL);
 			dstOwned = true;
 		} catch (copyErr) {
 			if (copyErr?.code === 'EEXIST') {
 				rollbackOps.pop();
 				throw copyErr;
 			}
-			// Partial destination created by a failed copy must be cleaned up on rollback.
-			dstOwned = true;
 			throw copyErr;
 		}
 		await verifyTreeSizesMatch(src, dst);
@@ -1247,48 +1280,85 @@ async function writeMigrationJournal(root, data) {
 export async function recoverPendingMigration(options = {}) {
 	const ctx = await openLibrary(options);
 	const journalPath = path.join(ctx.root, MIGRATION_JOURNAL_NAME);
-	ctx.db.close();
 	let raw;
 	try {
 		raw = await readFile(journalPath, 'utf8');
 	} catch (err) {
+		ctx.db.close();
 		if (err?.code === 'ENOENT') return null;
 		throw err;
 	}
+	let journal;
 	try {
-		const journal = JSON.parse(raw);
-		if (journal?.phase === 'settings_persisted' && Array.isArray(journal.deferredSourceRemovals)) {
-			for (const src of journal.deferredSourceRemovals) {
-				await rm(src, {recursive: true, force: true}).catch(() => {});
-			}
-			await unlink(journalPath).catch(() => {});
-			return {recovered: true, phase: 'settings_persisted', newDir: journal.newDir};
-		}
-		if (journal?.phase === 'moving' && Array.isArray(journal.movedPairs)) {
-			// Roll back uncommitted moves from a crashed migration so SQLite and disk stay consistent.
-			for (const [src, dst, crossVolume] of [...journal.movedPairs].reverse()) {
-				if (crossVolume) {
-					await rm(dst, {recursive: true, force: true}).catch(() => {});
-				} else {
-					await safeRollbackMove(dst, src);
-				}
-			}
-			await unlink(journalPath).catch(() => {});
-			return {recovered: true, phase: 'rolled_back', oldDir: journal.oldDir};
-		}
-		// phase === 'committed' means SQLite updated but state.json save did not finish before exit:
-		// never delete original files until settings persistence is verified by the controller.
-		return {
-			recovered: false,
-			phase: journal?.phase || 'unknown',
-			newDir: journal?.newDir,
-			deferredSourceRemovals: journal?.deferredSourceRemovals ?? [],
-			journalPath,
-		};
+		journal = JSON.parse(raw);
 	} catch {
+		ctx.db.close();
 		await unlink(journalPath).catch(() => {});
 		return null;
 	}
+	// Check SQLite's authoritative atomic commit marker first so recovery NEVER rolls back committed moves.
+	let sqliteCommitted = false;
+	try {
+		ctx.db.exec(
+			'CREATE TABLE IF NOT EXISTS migration_commits (id TEXT PRIMARY KEY, new_dir TEXT NOT NULL, committed_at TEXT NOT NULL)',
+		);
+		if (typeof journal?.migrationId === 'string' && journal.migrationId) {
+			const hit = ctx.db
+				.prepare('SELECT id FROM migration_commits WHERE id = ?')
+				.get(journal.migrationId);
+			sqliteCommitted = Boolean(hit?.id);
+		}
+	} finally {
+		ctx.db.close();
+	}
+
+	if (journal?.phase === 'settings_persisted' && Array.isArray(journal.deferredSourceRemovals)) {
+		const remaining = [];
+		for (const src of journal.deferredSourceRemovals) {
+			try {
+				await rm(src, {recursive: true, force: true});
+			} catch {
+				remaining.push(src);
+			}
+		}
+		if (remaining.length === 0) {
+			await unlink(journalPath).catch(() => {});
+			return {recovered: true, phase: 'settings_persisted', newDir: journal.newDir};
+		}
+		await writeMigrationJournal(path.dirname(journalPath), {
+			...journal,
+			deferredSourceRemovals: remaining,
+		});
+		return {
+			recovered: false,
+			phase: 'settings_persisted',
+			newDir: journal.newDir,
+			remainingCleanup: remaining,
+		};
+	}
+
+	if (journal?.phase === 'moving' && !sqliteCommitted) {
+		const pairs = Array.isArray(journal.movedPairs) ? [...journal.movedPairs] : [];
+		if (Array.isArray(journal.pendingPair)) pairs.push(journal.pendingPair);
+		for (const [src, dst, crossVolume] of pairs.reverse()) {
+			if (!src || !dst) continue;
+			if (crossVolume) {
+				await rm(dst, {recursive: true, force: true}).catch(() => {});
+			} else {
+				await safeRollbackMove(dst, src);
+			}
+		}
+		await unlink(journalPath).catch(() => {});
+		return {recovered: true, phase: 'rolled_back', oldDir: journal.oldDir};
+	}
+
+	return {
+		recovered: false,
+		phase: 'committed',
+		newDir: journal?.newDir,
+		deferredSourceRemovals: journal?.deferredSourceRemovals ?? [],
+		journalPath,
+	};
 }
 
 export async function migrateOutputDirectory(
@@ -1334,9 +1404,14 @@ export async function migrateOutputDirectory(
 
 	const ctx = await openLibrary(options);
 	const journalPath = path.join(ctx.root, MIGRATION_JOURNAL_NAME);
+	const migrationId = randomUUID();
 	const movedPairs = [];
 	try {
+		ctx.db.exec(
+			'CREATE TABLE IF NOT EXISTS migration_commits (id TEXT PRIMARY KEY, new_dir TEXT NOT NULL, committed_at TEXT NOT NULL)',
+		);
 		await writeMigrationJournal(ctx.root, {
+			migrationId,
 			phase: 'moving',
 			oldDir: oldReal,
 			newDir: newReal,
@@ -1350,6 +1425,16 @@ export async function migrateOutputDirectory(
 			const src = path.join(oldReal, entry.name);
 			const isDir = entry.isDirectory();
 			const preLen = deferredCleanup.length;
+			const expectedDst = path.join(newReal, entry.name);
+			await writeMigrationJournal(ctx.root, {
+				migrationId,
+				phase: 'moving',
+				oldDir: oldReal,
+				newDir: newReal,
+				movedPairs,
+				pendingPair: [path.resolve(src), path.resolve(expectedDst), false],
+				startedAt: new Date().toISOString(),
+			});
 			const dst = await moveIntoDirUnique(src, newReal, entry.name, isDir, {
 				deferredCleanup,
 				rollbackOps,
@@ -1362,15 +1447,17 @@ export async function migrateOutputDirectory(
 			replacements.push([path.resolve(src), path.resolve(dst)]);
 			movedEntries++;
 			await writeMigrationJournal(ctx.root, {
+				migrationId,
 				phase: 'moving',
 				oldDir: oldReal,
 				newDir: newReal,
 				movedPairs,
+				deferredSourceRemovals,
 				startedAt: new Date().toISOString(),
 			});
 		}
 
-		// Re-read fresh rows inside BEGIN IMMEDIATE transaction.
+		// Re-read fresh rows AND record the migration commit marker in the SAME atomic SQLite transaction.
 		transaction(ctx.db, () => {
 			const freshRows = ctx.db.prepare('SELECT key, record FROM works').all();
 			const update = ctx.db.prepare('UPDATE works SET record=? WHERE key=?');
@@ -1381,11 +1468,15 @@ export async function migrateOutputDirectory(
 					updatedWorks++;
 				}
 			}
+			ctx.db
+				.prepare('INSERT INTO migration_commits (id, new_dir, committed_at) VALUES (?, ?, ?)')
+				.run(migrationId, newReal, new Date().toISOString());
 		});
 		committed = true;
 		rollbackOps.length = 0;
 
 		await writeMigrationJournal(ctx.root, {
+			migrationId,
 			phase: 'committed',
 			oldDir: oldReal,
 			newDir: newReal,
@@ -1407,6 +1498,7 @@ export async function migrateOutputDirectory(
 		await onBeforeCleanup({oldDir: oldReal, newDir: newReal});
 	}
 	await writeMigrationJournal(path.dirname(journalPath), {
+		migrationId,
 		phase: 'settings_persisted',
 		oldDir: oldReal,
 		newDir: newReal,
@@ -1414,15 +1506,32 @@ export async function migrateOutputDirectory(
 		persistedAt: new Date().toISOString(),
 	});
 
-	for (const cleanup of deferredCleanup) {
-		await cleanup().catch(() => {});
+	const remainingSources = [];
+	for (let i = 0; i < deferredCleanup.length; i++) {
+		try {
+			await deferredCleanup[i]();
+		} catch {
+			if (deferredSourceRemovals[i]) remainingSources.push(deferredSourceRemovals[i]);
+		}
 	}
-	await unlink(journalPath).catch(() => {});
+	if (remainingSources.length === 0) {
+		await unlink(journalPath).catch(() => {});
+	} else {
+		await writeMigrationJournal(path.dirname(journalPath), {
+			migrationId,
+			phase: 'settings_persisted',
+			oldDir: oldReal,
+			newDir: newReal,
+			deferredSourceRemovals: remainingSources,
+			persistedAt: new Date().toISOString(),
+		});
+	}
 
 	return {
 		oldDir: oldReal,
 		newDir: newReal,
 		movedEntries,
 		updatedWorks,
+		...(remainingSources.length ? {pendingCleanup: remainingSources} : {}),
 	};
 }

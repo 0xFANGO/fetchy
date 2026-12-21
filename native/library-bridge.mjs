@@ -1475,26 +1475,32 @@ export class LibraryBridge {
 						subfolder: failed.folder || '',
 					});
 				}
-				const task = await getLibraryTask(params.id, this.options);
-				if (
-					params.selected !== undefined &&
-					(!Array.isArray(params.selected) || !params.selected.every((k) => typeof k === 'string'))
-				)
-					fail();
-				if (this.active.has(task.id)) throw new EngineError('busy', '这个任务还在保存中。');
-				await markLibraryTaskQueued(
-					task.id,
-					this.options,
-					method === 'libraryRetry' ? {selected: params.selected} : undefined,
-				);
-				this.markDirty();
-				const queuedTask = this.queue(
-					{...task, status: 'queued'},
-					method === 'libraryRetry',
-					params.selected,
-				);
-				this.scheduleStatePush({immediate: true});
-				return queuedTask;
+				this.preparing++;
+				try {
+					const task = await getLibraryTask(params.id, this.options);
+					if (
+						params.selected !== undefined &&
+						(!Array.isArray(params.selected) ||
+							!params.selected.every((k) => typeof k === 'string'))
+					)
+						fail();
+					if (this.active.has(task.id)) throw new EngineError('busy', '这个任务还在保存中。');
+					await markLibraryTaskQueued(
+						task.id,
+						this.options,
+						method === 'libraryRetry' ? {selected: params.selected} : undefined,
+					);
+					this.markDirty();
+					const queuedTask = this.queue(
+						{...task, status: 'queued'},
+						method === 'libraryRetry',
+						params.selected,
+					);
+					this.scheduleStatePush({immediate: true});
+					return queuedTask;
+				} finally {
+					this.preparing--;
+				}
 			}
 			case 'libraryStart': {
 				this.assertNotMutating();

@@ -277,13 +277,8 @@ export class NativeController extends EventEmitter {
 			...tools,
 		};
 	}
-	async request(method, params = {}) {
-		if (!params || typeof params !== 'object' || Array.isArray(params))
-			throw bridgeError('invalid_request');
-		if (
-			typeof method === 'string' &&
-			(method.startsWith('library') || method.startsWith('collections'))
-		) {
+	async ensureLibrary() {
+		if (!this.library) {
 			const {LibraryBridge} = await import('./library-bridge.mjs');
 			this.library ??= new LibraryBridge(this.directory, {
 				engineOptions: this.engineOptions,
@@ -297,7 +292,18 @@ export class NativeController extends EventEmitter {
 				onState: (libraryState) => this.broadcastLibrary(libraryState),
 				onCollectionsState: (collectionsState) => this.broadcastCollections(collectionsState),
 			});
-			return this.library.request(method, params);
+		}
+		return this.library;
+	}
+	async request(method, params = {}) {
+		if (!params || typeof params !== 'object' || Array.isArray(params))
+			throw bridgeError('invalid_request');
+		if (
+			typeof method === 'string' &&
+			(method.startsWith('library') || method.startsWith('collections'))
+		) {
+			const lib = await this.ensureLibrary();
+			return lib.request(method, params);
 		}
 		switch (method) {
 			case 'hello':
@@ -329,14 +335,14 @@ export class NativeController extends EventEmitter {
 				return this.dependencies();
 			case 'webSave': {
 				this.library?.assertNotMutating?.();
-				const {getOne} = await import('../bin/get.mjs');
-				const url = checkedInput(params.url);
-				const outputDir = await validateDirectory(this.settings.outputDir, {
-					createDefault: true,
-					defaultDirectory: this.defaultDirectory,
-				});
 				this.webSaves++;
 				try {
+					const {getOne} = await import('../bin/get.mjs');
+					const url = checkedInput(params.url);
+					const outputDir = await validateDirectory(this.settings.outputDir, {
+						createDefault: true,
+						defaultDirectory: this.defaultDirectory,
+					});
 					const result = await getOne('get', url, {
 						...this.engineOptions,
 						outputDir,
@@ -730,10 +736,8 @@ export class NativeController extends EventEmitter {
 				migration,
 			};
 		};
-		if (this.library?.withMutationLock) {
-			return this.library.withMutationLock(runChange);
-		}
-		return runChange();
+		const lib = await this.ensureLibrary();
+		return lib.withMutationLock(runChange);
 	}
 	async reveal({taskId}) {
 		if (this.task?.id !== taskId || this.task.status !== 'completed' || !this.task.result?.filepath)
