@@ -8,7 +8,12 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {downloadAudio, resolveAudio} from '../src/audio.mjs';
 import {downloadVideo, resolveVideo} from '../src/index.mjs';
-import {classifyEngineError, downloadWithYtDlp, resolveWithYtDlp} from '../src/yt-dlp.mjs';
+import {
+	DEFAULT_SUBTITLE_LANGS,
+	classifyEngineError,
+	downloadWithYtDlp,
+	resolveWithYtDlp,
+} from '../src/yt-dlp.mjs';
 import {runProcess} from '../src/process.mjs';
 
 const target = {
@@ -884,4 +889,91 @@ test('Bilibili yt-dlp invokes --http-chunk-size 10M upfront and HTTP Error 567 r
 	assert.equal(retryCalls.length, 2);
 	assert.equal(retryCalls[0].includes('--http-chunk-size'), false);
 	assert.equal(retryCalls[1][retryCalls[1].indexOf('--http-chunk-size') + 1], '10M');
+});
+
+test('opt-in subtitle extraction passes yt-dlp flags, discovers .vtt/.srt files, and leaves default downloads unchanged', async (t) => {
+	// 1. Default behavior: subtitles off -> no subtitle flags and no subtitles field
+	const baseFixture = await fixture(t);
+	const defaultResult = await downloadWithYtDlp(target, baseFixture.options);
+	assert.equal('subtitles' in defaultResult, false);
+	const baseCalls = (await readFile(baseFixture.trace, 'utf8')).trim().split('\n').map(JSON.parse);
+	for (const args of baseCalls) {
+		assert.equal(args.includes('--write-subs'), false);
+		assert.equal(args.includes('--write-auto-subs'), false);
+		assert.equal(args.includes('--sub-format'), false);
+		assert.equal(args.includes('--sub-langs'), false);
+	}
+
+	// 2. Opt-in subtitles: true -> default langs, metadata pass stays clean, .vtt and .srt published alongside media
+	const subScript = [
+		'if (args.includes("--no-simulate")) {',
+		'  const outTpl = args[args.indexOf("--output") + 1].replaceAll("%%", "%");',
+		'  await writeFile(outTpl.replace("%(ext)s", "zh-Hans.vtt"), "WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\n你好\\n");',
+		'  await writeFile(outTpl.replace("%(ext)s", "en.srt"), "1\\n00:00:00,000 --> 00:00:01,000\\nHello\\n");',
+		'  await writeFile(outTpl.replace("%(ext)s", "empty.vtt"), "");',
+		'}',
+	].join('\n');
+	const subFixture = await fixture(t, {before: subScript});
+	const withSubs = await downloadWithYtDlp(target, {
+		...subFixture.options,
+		subtitles: true,
+	});
+	assert.equal(path.basename(withSubs.filepath), 'Test video.mp4');
+	assert.equal(withSubs.validation.video, true);
+	assert.deepEqual(
+		withSubs.subtitles.map((p) => path.basename(p)),
+		['Test video.en.srt', 'Test video.zh-Hans.vtt'],
+	);
+	assert.match(await readFile(withSubs.subtitles[0], 'utf8'), /Hello/);
+	assert.match(await readFile(withSubs.subtitles[1], 'utf8'), /^WEBVTT/);
+	assert.deepEqual((await readdir(subFixture.options.outputDir)).sort(), [
+		'Test video.en.srt',
+		'Test video.mp4',
+		'Test video.zh-Hans.vtt',
+	]);
+
+	const subCalls = (await readFile(subFixture.trace, 'utf8')).trim().split('\n').map(JSON.parse);
+	const metaArgs = subCalls.find((args) => args.includes('--dump-single-json'));
+	const dlArgs = subCalls.find((args) => args.includes('--no-simulate'));
+	assert.equal(
+		metaArgs.includes('--write-subs'),
+		false,
+		'metadata pass must not write sidecar subtitles',
+	);
+	assert.ok(dlArgs.includes('--write-subs'));
+	assert.ok(dlArgs.includes('--write-auto-subs'));
+	assert.equal(dlArgs[dlArgs.indexOf('--sub-format') + 1], 'vtt/srt/best');
+	assert.equal(dlArgs[dlArgs.indexOf('--sub-langs') + 1], DEFAULT_SUBTITLE_LANGS);
+
+	// 3. Custom subtitleLangs and empty subtitle result when none exist
+	const customFixture = await fixture(t);
+	const customResult = await downloadWithYtDlp(target, {
+		...customFixture.options,
+		subtitles: true,
+		subtitleLangs: 'ja, en.*',
+	});
+	assert.deepEqual(customResult.subtitles, []);
+	const customCalls = (await readFile(customFixture.trace, 'utf8'))
+		.trim()
+		.split('\n')
+		.map(JSON.parse);
+	const customDlArgs = customCalls.find((args) => args.includes('--no-simulate'));
+	assert.equal(customDlArgs[customDlArgs.indexOf('--sub-langs') + 1], 'ja,en.*');
+
+	// 4. Invalid subtitle options fail fast with invalid_options
+	await assert.rejects(downloadWithYtDlp(target, {...customFixture.options, subtitles: 'yes'}), {
+		code: 'invalid_options',
+	});
+	await assert.rejects(
+		downloadWithYtDlp(target, {...customFixture.options, subtitles: true, subtitleLangs: '  '}),
+		{code: 'invalid_options'},
+	);
+	await assert.rejects(
+		downloadWithYtDlp(target, {
+			...customFixture.options,
+			subtitles: true,
+			subtitleLangs: '--exec=bad',
+		}),
+		{code: 'invalid_options'},
+	);
 });

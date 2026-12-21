@@ -92,7 +92,9 @@ async function execute(action, input, options = {}) {
 		const requestedEngine = options.engine ?? 'auto';
 		if (
 			requestedEngine === 'bilibili-native' ||
-			(requestedEngine === 'auto' && target.platform === 'bilibili')
+			(requestedEngine === 'auto' &&
+				target.platform === 'bilibili' &&
+				!(action === 'download' && options.subtitles === true))
 		) {
 			const nativeFn =
 				action === 'resolve' ? resolveWithBilibiliNative : downloadWithBilibiliNative;

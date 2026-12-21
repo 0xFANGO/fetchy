@@ -47,12 +47,14 @@ export {
 	ingestCollectionPage,
 	listCollectionFolders,
 	parseInterceptedCollectionResponse,
+	parseYoutubePlaylistUrl,
 	queryCollectionItems,
 	recordSyncFailure,
 	sanitizeCoverUrl,
 	sanitizeFolderUrl,
 	saveCollectionItemTranscript,
 	syncBilibiliCollections,
+	syncYoutubePlaylistCollections,
 	updateCollectionItemNotes,
 } from './collections.mjs';
 
@@ -656,6 +658,8 @@ async function saveItem(ctx, input, old, options) {
 					...(options.ffmpegLocation !== undefined ? {ffmpegLocation: options.ffmpegLocation} : {}),
 					...(options.ffprobePath !== undefined ? {ffprobePath: options.ffprobePath} : {}),
 					...(options.maxHeight !== undefined ? {maxHeight: options.maxHeight} : {}),
+					...(options.subtitles !== undefined ? {subtitles: options.subtitles} : {}),
+					...(options.subtitleLangs !== undefined ? {subtitleLangs: options.subtitleLangs} : {}),
 					onProgress: ({stage, bytes, totalBytes}) =>
 						options.onItemEvent?.({
 							stage:
@@ -692,6 +696,28 @@ async function saveItem(ctx, input, old, options) {
 			const slot = item.attachments.findIndex((a) => a.kind === 'video');
 			if (slot === -1) item.attachments.push(attachment);
 			else item.attachments[slot] = attachment;
+			if (Array.isArray(res.subtitles)) {
+				for (const subPath of res.subtitles) {
+					if (typeof subPath !== 'string' || !subPath) continue;
+					let realSub;
+					try {
+						realSub = await realpath(subPath);
+					} catch {
+						continue;
+					}
+					if (!realSub.startsWith(actualTmp + path.sep)) continue;
+					const ext = path.extname(realSub).toLowerCase();
+					const mimeType = ext === '.srt' ? 'application/x-subrip' : 'text/vtt';
+					const stashed = await stashFile(ctx.root, realSub, 'subtitle', mimeType, options);
+					if (!item.attachments.some((a) => a.kind === 'subtitle' && a.path === stashed)) {
+						item.attachments.push({
+							kind: 'subtitle',
+							name: path.basename(subPath),
+							path: stashed,
+						});
+					}
+				}
+			}
 			item.title ||= res.title;
 		} finally {
 			await rm(tmp, {recursive: true, force: true});

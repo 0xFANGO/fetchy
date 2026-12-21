@@ -102,8 +102,27 @@ const MIME = {
 	'video/mp4': '.mp4',
 	'video/webm': '.webm',
 	'video/quicktime': '.mov',
+	'text/vtt': '.vtt',
+	'application/x-subrip': '.srt',
 };
+const SUBTITLE_EXTS = new Set(['.vtt', '.srt']);
+const SUBTITLE_MIMES = new Set(['text/vtt', 'application/x-subrip']);
+function matchesAttachmentKind(kind, mime, ext) {
+	if (kind === 'subtitle') return SUBTITLE_MIMES.has(mime) && SUBTITLE_EXTS.has(ext);
+	return mime.startsWith(kind + '/') && MIME[mime] === ext;
+}
+function stripUtf8Bom(bytes) {
+	return bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+		? bytes.subarray(3)
+		: bytes;
+}
 function matchesMediaHeader(bytes, ext) {
+	if (SUBTITLE_EXTS.has(ext)) {
+		if (bytes.includes(0)) return false;
+		const headText = stripUtf8Bom(bytes).toString('utf8');
+		if (ext === '.vtt') return /^WEBVTT(?:$|[ \t\r\n])/.test(headText);
+		return /^\s*(?:\d+\r?\n)?\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->/.test(headText);
+	}
 	const sig = bytes.subarray(0, 12);
 	const brand = bytes.subarray(4, 8).toString('ascii');
 	switch (ext) {
@@ -211,7 +230,8 @@ async function stash(root, stream, ext, options = {}) {
 			createWriteStream(tmp, {flags: 'wx', mode: 0o600}),
 		);
 		if (!size) throw problem('empty_attachment', 'Attachment is empty.');
-		if (head.length < 8 || !matchesMediaHeader(head, ext))
+		const isSubtitle = SUBTITLE_EXTS.has(ext);
+		if (head.length < (isSubtitle ? 6 : 8) || !matchesMediaHeader(head, ext))
 			throw problem('invalid_attachment', 'Media header differs from its declared type.');
 		const relative = path.join('media', hash.digest('hex') + ext);
 		const existingPath = path.join(root, relative);
@@ -225,7 +245,7 @@ async function stash(root, stream, ext, options = {}) {
 		} catch (e) {
 			if (e.code !== 'ENOENT') throw e;
 		}
-		await probeStashedMedia(tmp, ext, options);
+		if (!isSubtitle) await probeStashedMedia(tmp, ext, options);
 		try {
 			await link(tmp, existingPath);
 		} catch (e) {
@@ -245,7 +265,7 @@ export async function stashFile(root, file, kind, mimeType, options = {}) {
 	if (!ext || !(await stat(file)).isFile())
 		throw problem('invalid_attachment', 'Unsupported attachment file.');
 	const valid = Object.entries(MIME).some(
-		([mime, suffix]) => mime.startsWith(kind + '/') && suffix === ext,
+		([mime, extForMime]) => extForMime === ext && matchesAttachmentKind(kind, mime, ext),
 	);
 	if (!valid) throw problem('invalid_attachment', 'Attachment type differs from its file type.');
 	return stash(root, createReadStream(file), ext, options);
@@ -257,7 +277,11 @@ async function sniffMime(file, kind) {
 		const {bytesRead} = await handle.read(bytes, 0, 64, 0);
 		const head = bytes.subarray(0, bytesRead);
 		for (const [mime, ext] of Object.entries(MIME))
-			if (mime.startsWith(kind + '/') && head.length >= 8 && matchesMediaHeader(head, ext))
+			if (
+				matchesAttachmentKind(kind, mime, ext) &&
+				head.length >= (SUBTITLE_EXTS.has(ext) ? 6 : 8) &&
+				matchesMediaHeader(head, ext)
+			)
 				return mime;
 	} finally {
 		await handle.close();
@@ -293,9 +317,9 @@ async function downloadCandidate(root, url, kind, options = {}) {
 					throw problem('timeout', 'Attachment download timed out.');
 				throw error;
 			});
-			if (!MIME[mimeType] || !mimeType.startsWith(kind + '/'))
+			if (!MIME[mimeType] || !matchesAttachmentKind(kind, mimeType, MIME[mimeType]))
 				mimeType = await sniffMime(file, kind);
-			if (!mimeType.startsWith(kind + '/'))
+			if (!MIME[mimeType] || !matchesAttachmentKind(kind, mimeType, MIME[mimeType]))
 				throw problem('invalid_attachment', 'Downloaded media has another type.');
 			return await stashFile(root, file, kind, mimeType, options);
 		} catch (error) {
@@ -390,7 +414,7 @@ export async function normalizeEntry(raw, folder, root, options = {}) {
 	if (raw.attachments !== undefined && raw.attachments !== null && !Array.isArray(raw.attachments))
 		throw problem('invalid_entry', 'Attachments must be ordered in an array.');
 	for (const a of raw.attachments ?? []) {
-		const kind = ['audio', 'video'].includes(a?.kind) ? a.kind : 'image';
+		const kind = ['audio', 'video', 'subtitle'].includes(a?.kind) ? a.kind : 'image';
 		const item = {kind, name: text(a?.name, 256), alt: text(a?.alt, 1024)};
 		// Import manifests can reference files only beneath a caller-selected export directory.
 		try {
@@ -401,7 +425,7 @@ export async function normalizeEntry(raw, folder, root, options = {}) {
 				/^[a-zA-Z0-9+/]*={0,2}$/.test(a.data)
 			) {
 				const ext = MIME[a.mimeType];
-				if (typeof ext !== 'string' || !a.mimeType.startsWith(kind + '/'))
+				if (typeof ext !== 'string' || !matchesAttachmentKind(kind, a.mimeType, ext))
 					throw problem('invalid_attachment', 'Unsupported inline media type.');
 				item.path = await stash(root, Readable.from([Buffer.from(a.data, 'base64')]), ext, options);
 			} else if (typeof a?.path === 'string' && options.sourceDir && !path.isAbsolute(a.path)) {
@@ -499,6 +523,10 @@ export async function renderWork(root, item, file = workFile(root, item)) {
 				.join('/');
 			if (a.kind === 'audio')
 				return '<audio controls preload="metadata" src="' + url + '"></audio>';
+			if (a.kind === 'subtitle')
+				return (
+					'<p><a href="' + url + '">Subtitle: ' + html(a.name || path.basename(a.path)) + '</a></p>'
+				);
 			return a.kind === 'video'
 				? '<video controls preload="metadata" src="' + url + '"></video>'
 				: '<img loading="lazy" alt="' + html(a.alt || a.name) + '" src="' + url + '">';

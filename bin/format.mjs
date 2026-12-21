@@ -139,6 +139,9 @@ export function formatGetResult(result, {usedOutputDir = false} = {}) {
 		);
 	}
 	if (specs.length) lines.push(`  规格: ${specs.join(' · ')}`);
+	if (Array.isArray(result.subtitles) && result.subtitles.length) {
+		lines.push(`  字幕: ${result.subtitles.join(', ')}`);
+	}
 	if (result.cookieFallback === 'anonymous') {
 		lines.push(`  说明: ${dim(out, '带登录态解析失败，已自动切换匿名方式完成')}`);
 	}

@@ -32,7 +32,9 @@ async function audio(input, options, action, nativeAction, defaultTimeout) {
 		};
 		if (
 			requestedEngine === 'bilibili-native' ||
-			(requestedEngine === 'auto' && target.platform === 'bilibili')
+			(requestedEngine === 'auto' &&
+				target.platform === 'bilibili' &&
+				!(action === downloadWithYtDlp && options.subtitles === true))
 		) {
 			try {
 				const nativeResult = await nativeAction(target, runOpts, 'audio');

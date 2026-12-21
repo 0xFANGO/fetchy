@@ -19,10 +19,11 @@ export const COLLECTIONS_HELP = `用法: fetchy collections <子命令> [参数]
   transcript <key>                  读取、写入或删除单条收藏的转写文本
   export                            导出脱敏后的便携收藏快照 JSON（schema v1）
   status                            查看各平台收藏同步健康与冷却状态
-  sync [bilibili]                   同步收藏夹索引（默认 bilibili，incremental）
+  sync [bilibili|youtube]           同步收藏夹索引（默认 bilibili，incremental；youtube 需配合 --playlist）
 
 选项:
   --platform <平台>                 按平台过滤（如 bilibili、xiaohongshu、douyin、x、youtube）
+  --playlist <链接>                 YouTube 播放列表链接（sync youtube 必填）
   --folder <名称或ID>                按收藏夹名称或 ID 过滤（search）
   --folder-key <platform:id>        按精确收藏夹键过滤（search）
   --kind <类型>                     按条目类型过滤（video / post / audio，search）
@@ -113,6 +114,11 @@ function resolveStore(customStore) {
 		async syncBilibiliCollections(options) {
 			if (customStore?.syncBilibiliCollections) return customStore.syncBilibiliCollections(options);
 			return (await loadCollectionsModule()).syncBilibiliCollections(options);
+		},
+		async syncYoutubePlaylistCollections(options) {
+			if (customStore?.syncYoutubePlaylistCollections)
+				return customStore.syncYoutubePlaylistCollections(options);
+			return (await loadCollectionsModule()).syncYoutubePlaylistCollections(options);
 		},
 	};
 }
@@ -414,6 +420,7 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 			'no-transcripts': {type: 'boolean'},
 			out: {type: 'string'},
 			mode: {type: 'string'},
+			playlist: {type: 'string'},
 			force: {type: 'boolean'},
 			'from-browser': {type: 'string', short: 'b'},
 			'cookies-file': {type: 'string'},
@@ -630,10 +637,10 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 
 		case 'sync': {
 			const target = (arg1 || 'bilibili').toLowerCase();
-			if (target !== 'bilibili') {
+			if (target !== 'bilibili' && target !== 'youtube') {
 				throw problem(
 					'unsupported_platform',
-					'命令行收藏索引同步目前仅支持 bilibili。其他平台请在桌面端或浏览器扩展中同步。',
+					'命令行收藏索引同步目前支持 bilibili 与 youtube。其他平台请在桌面端或浏览器扩展中同步。',
 				);
 			}
 			const mode = values.mode === undefined ? 'incremental' : values.mode.trim().toLowerCase();
@@ -647,32 +654,79 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 				...(signal ? {signal} : {}),
 			};
 			let output;
-			if (values['cookies-file']) {
-				output = await store.syncBilibiliCollections({
+			if (target === 'youtube') {
+				if (mode !== 'incremental') {
+					throw problem(
+						'invalid_arguments',
+						'--mode backfill 不适用于 youtube，YouTube 播放列表同步固定拉取完整列表。',
+					);
+				}
+				if (!values.playlist || !values.playlist.trim()) {
+					throw problem(
+						'invalid_arguments',
+						'同步 YouTube 播放列表必须提供 --playlist <播放列表链接>。',
+					);
+				}
+				const {parseYoutubePlaylistUrl} = await loadCollectionsModule();
+				const {url: playlistUrl} = parseYoutubePlaylistUrl(values.playlist);
+				const ytSyncBase = {
 					...syncBase,
-					cookiesFile: values['cookies-file'],
-				});
-			} else if (customStore?.syncBilibiliCollections) {
-				output = await store.syncBilibiliCollections(syncBase);
+					playlistUrl,
+					...(values['from-browser'] ? {fromBrowser: values['from-browser']} : {}),
+				};
+				if (values['cookies-file']) {
+					output = await store.syncYoutubePlaylistCollections({
+						...ytSyncBase,
+						cookiesFile: values['cookies-file'],
+					});
+				} else if (customStore?.syncYoutubePlaylistCollections) {
+					output = await store.syncYoutubePlaylistCollections(ytSyncBase);
+				} else {
+					output = await withSiteCookies(
+						playlistUrl,
+						(cookiesFile) =>
+							store.syncYoutubePlaylistCollections({
+								...ytSyncBase,
+								...(cookiesFile ? {cookiesFile} : {}),
+							}),
+						{fromBrowser: values['from-browser']},
+					);
+				}
 			} else {
-				output = await withSiteCookies(
-					'https://www.bilibili.com/',
-					(cookiesFile) =>
-						store.syncBilibiliCollections({
-							...syncBase,
-							...(cookiesFile ? {cookiesFile} : {}),
-						}),
-					{fromBrowser: values['from-browser']},
-				);
+				if (values.playlist !== undefined) {
+					throw problem(
+						'invalid_arguments',
+						'--playlist 仅适用于 fetchy collections sync youtube。',
+					);
+				}
+				if (values['cookies-file']) {
+					output = await store.syncBilibiliCollections({
+						...syncBase,
+						cookiesFile: values['cookies-file'],
+					});
+				} else if (customStore?.syncBilibiliCollections) {
+					output = await store.syncBilibiliCollections(syncBase);
+				} else {
+					output = await withSiteCookies(
+						'https://www.bilibili.com/',
+						(cookiesFile) =>
+							store.syncBilibiliCollections({
+								...syncBase,
+								...(cookiesFile ? {cookiesFile} : {}),
+							}),
+						{fromBrowser: values['from-browser']},
+					);
+				}
 			}
+			const label = target === 'youtube' ? 'YouTube 播放列表' : 'B站收藏索引';
 			if (output?.ok === false) {
 				if (human) {
 					const detail = output.message || output.reason || 'sync_failed';
 					const prefix = output.circuitBroken
-						? '✗ B站收藏索引同步已熔断暂停'
+						? `✗ ${label}同步已熔断暂停`
 						: output.inCooldown
-							? '✗ B站收藏索引同步处于冷却期'
-							: '✗ B站收藏索引同步未完成';
+							? `✗ ${label}同步处于冷却期`
+							: `✗ ${label}同步未完成`;
 					emit(`${prefix}（${detail}）`);
 				} else {
 					emit(JSON.stringify(output, null, 2));
@@ -682,7 +736,7 @@ export async function runCollectionsCommand(args = [], {store: customStore, sign
 			}
 			if (human) {
 				const synced = output?.syncedItems ?? output?.itemsSynced ?? output?.added ?? 0;
-				emit(`✓ B站收藏索引同步完成${Number.isFinite(synced) ? `（处理 ${synced} 条）` : ''}`);
+				emit(`✓ ${label}同步完成${Number.isFinite(synced) ? `（处理 ${synced} 条）` : ''}`);
 			} else {
 				emit(JSON.stringify(output, null, 2));
 			}

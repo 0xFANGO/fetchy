@@ -7,7 +7,7 @@ import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {startServer} from '../native/server.mjs';
-import {extractCliUrl, getOne} from '../bin/get.mjs';
+import {GET_HELP, extractCliUrl, getOne} from '../bin/get.mjs';
 import {
 	createProgress,
 	errorHint,
@@ -678,4 +678,141 @@ test('doctor checks bundled/app-managed runtime bins, detects stale runtime.json
 	assert.match(runtimeCheck?.error ?? '', /stale runtime\.json nodePath/);
 	assert.match(runtimeCheck?.error ?? '', /stale running daemon v0\.0\.1/);
 	await chmod(path.join(appMacOS, 'Fetchy'), 0o755);
+});
+
+test('CLI get --subtitles / --subtitle-langs parsing, help text, and archive + outputDir pipeline', async (t) => {
+	assert.match(GET_HELP.get, /--subtitles/);
+	assert.match(GET_HELP.get, /--subtitle-langs/);
+	assert.match(GET_HELP.batch, /--subtitles/);
+
+	const {dir, env} = await cliEnv(t);
+
+	// Leading --subtitles --subtitle-langs <value> routes cleanly to get command instead of treating lang as subcommand
+	const badUrlRes = await runCli(
+		['--subtitles', '--subtitle-langs', 'en', '--no-cookies', 'http://user:pw@example.com/v'],
+		{env},
+	);
+	assert.equal(badUrlRes.code, 1);
+	assert.equal(JSON.parse(badUrlRes.stderr).error.code, 'invalid_url');
+
+	const emptyLangsRes = await runCli(
+		['get', '--subtitles', '--subtitle-langs', '  ', 'https://www.youtube.com/watch?v=jNQXAC9IVRw'],
+		{env},
+	);
+	assert.equal(emptyLangsRes.code, 1);
+	assert.equal(JSON.parse(emptyLangsRes.stderr).error.code, 'invalid_arguments');
+
+	// Verify collections sync youtube --playlist routes via bin/fetchy.mjs without misparsing --playlist value
+	const missingPlaylist = await runCli(['collections', 'sync', 'youtube', '--json'], {env});
+	assert.equal(missingPlaylist.code, 1);
+	assert.equal(JSON.parse(missingPlaylist.stderr).error.code, 'invalid_arguments');
+
+	const invalidPlaylist = await runCli(
+		[
+			'collections',
+			'sync',
+			'youtube',
+			'--playlist',
+			'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+			'--json',
+		],
+		{env},
+	);
+	assert.equal(invalidPlaylist.code, 1);
+	assert.equal(JSON.parse(invalidPlaylist.stderr).error.code, 'invalid_url');
+
+	// End-to-end getOne with mocked yt-dlp + ffprobe producing MP4 + .vtt + .srt
+	const fakeMp4 = path.join(dir, 'sample.mp4');
+	// Minimal ftyp header so content.mjs header check passes
+	await writeFile(
+		fakeMp4,
+		Buffer.from([
+			0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02,
+			0x00,
+		]),
+	);
+	const fakeYtDlp = path.join(dir, 'yt-dlp.mjs');
+	const fakeFfprobe = path.join(dir, 'ffprobe.mjs');
+	const traceFile = path.join(dir, 'trace.jsonl');
+	const videoInfo = {
+		id: 'jNQXAC9IVRw',
+		extractor_key: 'Youtube',
+		title: 'Me at the zoo',
+		duration: 19,
+		vcodec: 'h264',
+		acodec: 'aac',
+		formats: [
+			{
+				format_id: '18',
+				ext: 'mp4',
+				vcodec: 'h264',
+				acodec: 'aac',
+				width: 480,
+				height: 360,
+				url: 'https://cdn.test/zoo.mp4',
+			},
+		],
+		requested_formats: [{vcodec: 'h264', acodec: 'aac'}],
+	};
+	await writeFile(
+		fakeYtDlp,
+		[
+			'#!/usr/bin/env node',
+			"import {appendFile, copyFile, writeFile} from 'node:fs/promises';",
+			'const args = process.argv.slice(2);',
+			`await appendFile(${JSON.stringify(traceFile)}, JSON.stringify(args) + '\\n');`,
+			`if (args.includes('--dump-single-json')) { console.log(${JSON.stringify(JSON.stringify(videoInfo))}); process.exit(0); }`,
+			'const outTpl = args[args.indexOf("--output") + 1].replaceAll("%%", "%");',
+			'const mediaPath = outTpl.replace("%(ext)s", "mp4");',
+			`await copyFile(${JSON.stringify(fakeMp4)}, mediaPath);`,
+			'if (args.includes("--write-subs")) {',
+			'  await writeFile(outTpl.replace("%(ext)s", "en.vtt"), "WEBVTT\\n\\n00:00:00.000 --> 00:00:02.000\\nAll right, here we are\\n");',
+			'  await writeFile(outTpl.replace("%(ext)s", "zh-Hans.srt"), "1\\n00:00:00,000 --> 00:00:02,000\\n好吧，我们到了\\n");',
+			'}',
+			'const receipt = args[args.indexOf("--print-to-file") + 2].replaceAll("%%", "%");',
+			'await writeFile(receipt, JSON.stringify({filepath: mediaPath, id: "jNQXAC9IVRw", extractor_key: "Youtube"}) + "\\n");',
+		].join('\n'),
+		{mode: 0o755},
+	);
+	await writeFile(
+		fakeFfprobe,
+		`#!/usr/bin/env node\nconsole.log(${JSON.stringify(
+			JSON.stringify({
+				streams: [
+					{
+						codec_type: 'video',
+						codec_name: 'h264',
+						pix_fmt: 'yuv420p',
+						width: 480,
+						height: 360,
+						disposition: {attached_pic: 0},
+					},
+					{codec_type: 'audio', codec_name: 'aac', channels: 2},
+				],
+				format: {duration: '19.000', format_name: 'mov,mp4,m4a,3gp,3g2,mj2'},
+			}),
+		)});\n`,
+		{mode: 0o755},
+	);
+
+	const outDir = path.join(dir, 'saved');
+	const saved = await getOne('get', 'https://www.youtube.com/watch?v=jNQXAC9IVRw', {
+		root: path.join(dir, 'library'),
+		outputDir: outDir,
+		subtitles: true,
+		subtitleLangs: 'zh-Hans,en',
+		ytDlpPath: fakeYtDlp,
+		ffprobePath: fakeFfprobe,
+		_withSiteCookies: async (_input, run) => run(undefined),
+		_hasSession: async () => false,
+	});
+	assert.equal(path.basename(saved.filepath), 'Me at the zoo.mp4');
+	assert.deepEqual(
+		saved.subtitles.map((p) => path.basename(p)),
+		['Me at the zoo.en.vtt', 'Me at the zoo.zh-Hans.srt'],
+	);
+	assert.match(await readFile(saved.subtitles[0], 'utf8'), /here we are/);
+	assert.match(await readFile(saved.subtitles[1], 'utf8'), /我们到了/);
+	const humanText = formatGetResult(saved, {usedOutputDir: true});
+	assert.match(humanText, /字幕:/);
 });

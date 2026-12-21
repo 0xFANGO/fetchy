@@ -1,5 +1,10 @@
+import {chmod, copyFile, mkdtemp, rm, stat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {ytDlpCommand} from '../dependencies.mjs';
+import {runProcess} from '../process.mjs';
+import {classifyEngineError} from '../yt-dlp.mjs';
 import {discoverBilibiliFolders, readBilibiliPage} from './bilibili.mjs';
 import {displayTitle, keyFor, publicUrl, workFile} from './content.mjs';
 import {hasTable, openLibrary, openLibraryReadOnly, problem, transaction} from './storage.mjs';
@@ -39,8 +44,17 @@ const SENSITIVE_VALUE_RE =
 const SAFE_FOLDER_QUERY_PARAMS = Object.freeze({
 	xiaohongshu: ['tab', 'subTab', 'board_id'],
 	bilibili: ['fid'],
+	youtube: ['list'],
 	default: ['fid', 'tab', 'subTab'],
 });
+
+const YOUTUBE_PLAYLIST_HOSTS = new Set([
+	'youtube.com',
+	'www.youtube.com',
+	'm.youtube.com',
+	'music.youtube.com',
+	'youtu.be',
+]);
 
 export const COLLECTION_PLATFORMS = Object.freeze([
 	Object.freeze({
@@ -63,6 +77,13 @@ export const COLLECTION_PLATFORMS = Object.freeze([
 		englishLabel: 'X',
 		syncMode: 'browser_intercept',
 		collectionsUrl: 'https://x.com/i/bookmarks',
+	}),
+	Object.freeze({
+		platform: 'youtube',
+		label: 'YouTube',
+		englishLabel: 'YouTube',
+		syncMode: 'yt-dlp',
+		collectionsUrl: 'https://www.youtube.com/feed/playlists',
 	}),
 ]);
 
@@ -153,6 +174,8 @@ export function sanitizeFolderUrl(raw, platform = '') {
 		allowed = SAFE_FOLDER_QUERY_PARAMS.xiaohongshu;
 	} else if (platform === 'bilibili' || host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
 		allowed = SAFE_FOLDER_QUERY_PARAMS.bilibili;
+	} else if (platform === 'youtube' || host === 'youtube.com' || host.endsWith('.youtube.com')) {
+		allowed = SAFE_FOLDER_QUERY_PARAMS.youtube;
 	}
 	const qs = new URLSearchParams();
 	for (const name of allowed) {
@@ -171,6 +194,7 @@ function defaultSourceUrl(platform, itemId) {
 	if (platform === 'bilibili') return `https://www.bilibili.com/video/${encoded}/`;
 	if (platform === 'xiaohongshu') return `https://www.xiaohongshu.com/explore/${encoded}`;
 	if (platform === 'x') return `https://x.com/i/status/${encoded}`;
+	if (platform === 'youtube') return `https://www.youtube.com/watch?v=${encoded}`;
 	return '';
 }
 
@@ -1507,7 +1531,11 @@ function normalizeCollectionItem(platform, raw) {
 	const itemId = itemIdRaw.trim();
 	const key = keyFor(platform, itemId);
 	const rawKind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : '';
-	const kind = VALID_KINDS.has(rawKind) ? rawKind : platform === 'bilibili' ? 'video' : 'post';
+	const kind = VALID_KINDS.has(rawKind)
+		? rawKind
+		: platform === 'bilibili' || platform === 'youtube'
+			? 'video'
+			: 'post';
 	const coverUrl = sanitizeCoverUrl(raw.coverUrl ?? raw.cover ?? null);
 	const sourceUrl = sanitizeSourceUrl(raw.sourceUrl ?? raw.url ?? '', platform, itemId);
 	return {
@@ -2345,6 +2373,383 @@ export async function syncBilibiliCollections(options = {}) {
 		reachedTotalPageBudget: totalPagesRead >= maxTotalPages,
 		cooldownUntil: syncOutcome.cooldownUntil,
 		folders: folderResults,
+	};
+}
+
+export function parseYoutubePlaylistUrl(raw) {
+	if (typeof raw !== 'string') {
+		throw problem('invalid_url', '请提供有效的 YouTube 播放列表链接（包含 list= 参数）。');
+	}
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 4096) {
+		throw problem('invalid_url', '请提供有效的 YouTube 播放列表链接（包含 list= 参数）。');
+	}
+	let u;
+	try {
+		u = new URL(trimmed);
+	} catch {
+		throw problem('invalid_url', '请提供有效的 YouTube 播放列表链接（包含 list= 参数）。');
+	}
+	const host = u.hostname.toLowerCase();
+	if (
+		u.protocol !== 'https:' ||
+		u.username ||
+		u.password ||
+		u.port ||
+		!YOUTUBE_PLAYLIST_HOSTS.has(host)
+	) {
+		throw problem('invalid_url', '无效的 YouTube 播放列表链接，仅支持 HTTPS YouTube 链接。');
+	}
+	const validPath =
+		host === 'youtu.be'
+			? /^\/[\w-]{11}\/?$/.test(u.pathname)
+			: u.pathname === '/playlist' || u.pathname === '/watch';
+	const playlistId = u.searchParams.get('list')?.trim() ?? '';
+	if (!validPath || !/^[A-Za-z0-9_-]{2,128}$/.test(playlistId)) {
+		throw problem('invalid_url', '无效的 YouTube 播放列表链接，需要包含合法的 list= 参数。');
+	}
+	return {
+		playlistId,
+		url: `https://www.youtube.com/playlist?list=${playlistId}`,
+	};
+}
+
+function extractYoutubeEntryId(entry) {
+	if (typeof entry?.id === 'string' && entry.id.trim()) return entry.id.trim();
+	for (const candidate of [entry?.webpage_url, entry?.url]) {
+		if (typeof candidate !== 'string' || !candidate.trim()) continue;
+		try {
+			const u = new URL(candidate.trim());
+			const host = u.hostname.toLowerCase();
+			if (host === 'youtu.be') {
+				const part = u.pathname.split('/')[1]?.trim();
+				if (part) return part;
+			}
+			const v = u.searchParams.get('v')?.trim();
+			if (v) return v;
+			const match = /^\/(?:shorts|embed|live)\/([^/]+)/.exec(u.pathname);
+			if (match?.[1]) return match[1].trim();
+		} catch {}
+	}
+	return '';
+}
+
+function pickYoutubeThumbnail(entry) {
+	const candidates = [];
+	if (Array.isArray(entry?.thumbnails)) {
+		for (let i = entry.thumbnails.length - 1; i >= 0; i--) {
+			if (entry.thumbnails[i]?.url) candidates.push(entry.thumbnails[i].url);
+		}
+	}
+	if (entry?.thumbnail) candidates.push(entry.thumbnail);
+	for (const raw of candidates) {
+		const clean = sanitizeCoverUrl(raw);
+		if (clean) return clean;
+	}
+	return null;
+}
+
+async function withPlaylistCookies(cookiesFile, customRunner, action) {
+	if (!cookiesFile) return action(null);
+	if (typeof cookiesFile !== 'string' || cookiesFile.includes('\0')) {
+		throw problem('invalid_options', 'cookiesFile 必须是有效路径。');
+	}
+	if (customRunner) return action(cookiesFile);
+	let directory;
+	try {
+		const source = path.resolve(cookiesFile);
+		const sourceStat = await stat(source);
+		if (!sourceStat.isFile() || sourceStat.size > 16 * 1024 * 1024) {
+			throw new Error('invalid cookies file');
+		}
+		directory = await mkdtemp(path.join(tmpdir(), 'fetchy-yt-playlist-cookies-'));
+		await chmod(directory, 0o700);
+		const destination = path.join(directory, 'cookies.txt');
+		await copyFile(source, destination);
+		await chmod(destination, 0o600);
+		return await action(destination);
+	} catch (error) {
+		if (error?.code && !error.code.startsWith('ERR_')) throw error;
+		throw problem('invalid_options', '无法读取 cookiesFile，必须是有效的 Netscape cookies 文件。');
+	} finally {
+		if (directory) await rm(directory, {recursive: true, force: true});
+	}
+}
+
+export async function syncYoutubePlaylistCollections(options = {}) {
+	const parsed = parseYoutubePlaylistUrl(options.playlistUrl);
+	const startedAt = nowTimestamp(options);
+	const force = options.force === true;
+	const runner = typeof options.runner === 'function' ? options.runner : runProcess;
+	const customRunner = typeof options.runner === 'function';
+
+	const statusSnapshot = await getSyncStatus(options);
+	const currentState = statusSnapshot.byPlatform.youtube;
+	let hasExistingFolder = false;
+	const checkCtx = await openLibraryReadOnly(options);
+	if (checkCtx) {
+		try {
+			if (hasTable(checkCtx.db, 'collection_folders')) {
+				const row = checkCtx.db
+					.prepare('SELECT 1 AS ok FROM collection_folders WHERE key = ?')
+					.get(`youtube:${parsed.playlistId}`);
+				hasExistingFolder = Boolean(row?.ok);
+			}
+		} finally {
+			checkCtx.db.close();
+		}
+	}
+
+	if (!force && (currentState.circuitBroken || (currentState.inCooldown && hasExistingFolder))) {
+		return {
+			ok: false,
+			skipped: true,
+			platform: 'youtube',
+			playlistId: parsed.playlistId,
+			reason: currentState.circuitBroken ? currentState.reason || 'circuit_broken' : 'cooldown',
+			status: currentState.status,
+			circuitBroken: currentState.circuitBroken,
+			inCooldown: currentState.inCooldown,
+			cooldownUntil: currentState.cooldownUntil,
+			pagesRead: 0,
+			added: 0,
+			updated: 0,
+			folders: [],
+		};
+	}
+
+	const command = ytDlpCommand({ytDlpPath: options.ytDlpPath});
+	let procResult;
+	try {
+		procResult = await withPlaylistCookies(
+			options.cookiesFile,
+			customRunner,
+			(effectiveCookiesFile) => {
+				const args = [
+					'--ignore-config',
+					'--no-plugin-dirs',
+					'--flat-playlist',
+					'--dump-single-json',
+					'--no-warnings',
+					'--no-color',
+					'--no-cache-dir',
+					'--no-cookies-from-browser',
+					'--no-remote-components',
+					'--js-runtimes',
+					`node:${process.execPath}`,
+					...(effectiveCookiesFile ? ['--cookies', effectiveCookiesFile] : ['--no-cookies']),
+					'--',
+					parsed.url,
+				];
+				return runner(command, args, {
+					signal: options.signal,
+					timeoutMs: options.timeoutMs ?? 60_000,
+				});
+			},
+		);
+	} catch (error) {
+		if (options.signal?.aborted) throw error;
+		if (error?.code === 'invalid_options') throw error;
+		const reason =
+			typeof error?.code === 'string' && !error.code.startsWith('ERR_')
+				? error.code
+				: 'engine_error';
+		const failure = await recordSyncFailure(
+			'youtube',
+			{
+				reason,
+				message: error?.message || 'YouTube playlist sync failed.',
+				cooldownMs: options.cooldownMs,
+			},
+			options,
+		);
+		return {
+			ok: false,
+			skipped: false,
+			platform: 'youtube',
+			playlistId: parsed.playlistId,
+			circuitBroken: true,
+			reason: failure.reason,
+			status: failure.status,
+			message: failure.message,
+			cooldownUntil: failure.cooldownUntil,
+			pagesRead: 0,
+			added: 0,
+			updated: 0,
+			folders: [],
+		};
+	}
+
+	if (!procResult || procResult.code !== 0) {
+		const classified = classifyEngineError(procResult?.stderr || '');
+		const failure = await recordSyncFailure(
+			'youtube',
+			{
+				reason: classified.code,
+				message: classified.message,
+				cooldownMs: options.cooldownMs,
+			},
+			options,
+		);
+		return {
+			ok: false,
+			skipped: false,
+			platform: 'youtube',
+			playlistId: parsed.playlistId,
+			circuitBroken: true,
+			reason: failure.reason,
+			status: failure.status,
+			message: failure.message,
+			cooldownUntil: failure.cooldownUntil,
+			pagesRead: 0,
+			added: 0,
+			updated: 0,
+			folders: [],
+		};
+	}
+
+	let data;
+	try {
+		data = JSON.parse(String(procResult.stdout || ''));
+		if (!data || typeof data !== 'object' || Array.isArray(data)) {
+			throw new Error('invalid playlist json');
+		}
+	} catch {
+		const failure = await recordSyncFailure(
+			'youtube',
+			{
+				reason: 'invalid_response',
+				message: 'yt-dlp did not return valid playlist metadata JSON.',
+				cooldownMs: options.cooldownMs,
+			},
+			options,
+		);
+		return {
+			ok: false,
+			skipped: false,
+			platform: 'youtube',
+			playlistId: parsed.playlistId,
+			circuitBroken: true,
+			reason: failure.reason,
+			status: failure.status,
+			message: failure.message,
+			cooldownUntil: failure.cooldownUntil,
+			pagesRead: 0,
+			added: 0,
+			updated: 0,
+			folders: [],
+		};
+	}
+
+	const rawPlaylistId = typeof data.id === 'string' ? data.id.trim() : '';
+	const playlistId = /^[A-Za-z0-9_-]{2,128}$/.test(rawPlaylistId)
+		? rawPlaylistId
+		: parsed.playlistId;
+	const playlistTitle = boundedText(data.title || playlistId, 512) || playlistId;
+	const folderUrl = sanitizeFolderUrl(data.webpage_url || parsed.url, 'youtube') || parsed.url;
+	const rawEntries = Array.isArray(data.entries) ? data.entries : [];
+
+	const items = [];
+	const seenVideoIds = new Set();
+	for (const entry of rawEntries) {
+		if (!entry || typeof entry !== 'object') continue;
+		const videoId = extractYoutubeEntryId(entry);
+		if (!videoId || seenVideoIds.has(videoId)) continue;
+		seenVideoIds.add(videoId);
+		const duration =
+			typeof entry.duration === 'number' && Number.isFinite(entry.duration) && entry.duration >= 0
+				? Math.round(entry.duration)
+				: null;
+		const author = boundedText(entry.uploader ?? entry.channel ?? '', 512);
+		const title = boundedText(entry.title || videoId, 1024);
+		items.push({
+			id: videoId,
+			kind: 'video',
+			title,
+			author,
+			summary: boundedText(entry.description ?? '', 4096),
+			coverUrl: pickYoutubeThumbnail(entry),
+			sourceUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
+			collectedAt: parseIsoDate(entry.timestamp ?? entry.release_timestamp ?? null),
+			rawMeta: {
+				...(duration !== null ? {duration} : {}),
+				...(typeof entry.channel_id === 'string' && entry.channel_id.trim()
+					? {channelId: entry.channel_id.trim()}
+					: {}),
+			},
+		});
+	}
+
+	const declaredTotal = finiteNonNegInt(data.playlist_count) ?? items.length;
+	const ingested = await ingestCollectionPage(
+		{
+			platform: 'youtube',
+			folder: {
+				id: playlistId,
+				name: playlistTitle,
+				url: folderUrl,
+				total: declaredTotal,
+			},
+			items,
+			cursor: null,
+			nextCursor: null,
+			mode: 'incremental',
+			pageIndex: 0,
+			maxPages: 1,
+			syncStartedAt: startedAt.iso,
+			force,
+		},
+		options,
+	);
+
+	if (ingested.ok === false || ingested.circuitBroken) {
+		return {
+			ok: false,
+			skipped: false,
+			platform: 'youtube',
+			playlistId,
+			circuitBroken: true,
+			anomaly: ingested.anomaly ?? ingested.reason ?? 'circuit_broken',
+			reason: ingested.reason ?? ingested.anomaly ?? 'circuit_broken',
+			status: ingested.status ?? 'cooldown',
+			message: ingested.message,
+			cooldownUntil: ingested.cooldownUntil,
+			pagesRead: 1,
+			added: 0,
+			updated: 0,
+			folders: [],
+		};
+	}
+
+	return {
+		ok: true,
+		skipped: false,
+		platform: 'youtube',
+		playlistId,
+		folderKey: ingested.folderKey,
+		title: playlistTitle,
+		url: folderUrl,
+		circuitBroken: false,
+		pagesRead: 1,
+		added: ingested.added,
+		updated: ingested.updated,
+		skippedItems: ingested.skipped,
+		itemCount: ingested.itemCount,
+		syncedItems: ingested.added + ingested.updated,
+		cooldownUntil: ingested.cooldownUntil,
+		folders: [
+			{
+				folderId: playlistId,
+				folderKey: ingested.folderKey,
+				name: playlistTitle,
+				url: folderUrl,
+				pagesRead: 1,
+				added: ingested.added,
+				updated: ingested.updated,
+				itemCount: ingested.itemCount,
+				backfillComplete: ingested.backfillComplete,
+			},
+		],
 	};
 }
 

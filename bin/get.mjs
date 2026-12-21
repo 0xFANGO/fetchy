@@ -83,6 +83,8 @@ export const GET_HELP = {
 选项:
   -o, --output <目录>             另存一份到指定目录
   --audio                         只提取音频（.m4a）
+  --subtitles                     同时下载可用字幕（.vtt / .srt）
+  --subtitle-langs <语言列表>     字幕语言代码（默认 zh-Hans,zh-Hant,zh,en.*,en）
   -b, --from-browser <浏览器>     临时借用本机浏览器登录态（如 ego、chrome、chrome:Profile 1）
   --no-cookies                    匿名访问，忽略已保存登录态
   --cookies-file <文件>           显式提供 Netscape Cookie 文件
@@ -117,6 +119,8 @@ export const GET_HELP = {
   -i, --input <文件或 ->          每行一个链接或 JSON URL 数组（- 表示标准输入）
   -o, --output <目录>             另存一份到指定目录
   --audio                         只提取音频（.m4a）
+  --subtitles                     同时下载可用字幕（.vtt / .srt）
+  --subtitle-langs <语言列表>     字幕语言代码（默认 zh-Hans,zh-Hant,zh,en.*,en）
   -b, --from-browser <浏览器>     临时借用本机浏览器登录态
   --no-cookies                    匿名访问
   --max-height <像素>             视频帧高度上限
@@ -400,6 +404,35 @@ async function copyResult(source, dir, record, ext) {
 	throw new EngineError('output_exists', '保存目录有过多同名文件。');
 }
 
+function subtitleOutputSuffix(name, archivePath) {
+	const ext = path.extname(archivePath).toLowerCase() || path.extname(name || '').toLowerCase();
+	const langMatch = /\.([A-Za-z0-9_-]{1,32})\.(?:vtt|srt)$/i.exec(name || '');
+	return langMatch ? `.${langMatch[1]}${ext}` : ext;
+}
+
+async function copySubtitleResult(source, dir, mediaFilepath, attachmentName) {
+	await mkdir(dir, {recursive: true});
+	const stem = path.basename(mediaFilepath, path.extname(mediaFilepath));
+	const suffix = subtitleOutputSuffix(attachmentName, source);
+	const size = (await stat(source)).size;
+	for (let n = 1; n <= 1000; n++) {
+		const file = path.resolve(dir, stem + (n === 1 ? '' : ' (' + n + ')') + suffix);
+		try {
+			await cloneFile(source, file);
+			return file;
+		} catch (e) {
+			if (e.code !== 'EEXIST') throw e;
+		}
+		const existing = await lstat(file);
+		if (existing.isFile() && existing.size === size) {
+			const digest = createHash('sha256');
+			for await (const bytes of createReadStream(file)) digest.update(bytes);
+			if (digest.digest('hex') === path.basename(source, path.extname(source))) return file;
+		}
+	}
+	throw new EngineError('output_exists', '保存目录有过多同名文件。');
+}
+
 async function exportPost(record, root, destination) {
 	const output = path.resolve(destination);
 	await mkdir(output, {recursive: true});
@@ -627,6 +660,19 @@ export async function getOne(action, input, options = {}) {
 			throw new EngineError('identity_mismatch', '媒体与所请求的作品不符。');
 		const isAudio = result.kind === 'audio',
 			kind = isAudio ? 'audio' : 'video';
+		const subtitleAttachments = Array.isArray(result.subtitles)
+			? result.subtitles
+					.filter((subPath) => typeof subPath === 'string' && subPath)
+					.map((subPath) => {
+						const ext = path.extname(subPath).toLowerCase();
+						return {
+							kind: 'subtitle',
+							mimeType: ext === '.srt' ? 'application/x-subrip' : 'text/vtt',
+							name: path.basename(subPath),
+							path: path.relative(tmp, subPath),
+						};
+					})
+			: [];
 		const entry = {
 			platform: target.platform,
 			id: target.id,
@@ -645,6 +691,7 @@ export async function getOne(action, input, options = {}) {
 					name: path.basename(result.filepath),
 					path: path.relative(tmp, result.filepath),
 				},
+				...subtitleAttachments,
 			],
 		};
 		try {
@@ -656,6 +703,7 @@ export async function getOne(action, input, options = {}) {
 				root,
 				sourceDir: tmp,
 				signal: options.signal,
+				...(options.ffprobePath !== undefined ? {ffprobePath: options.ffprobePath} : {}),
 				outputDir: options.directFiles ? options.outputDir : undefined,
 			},
 		);
@@ -665,16 +713,34 @@ export async function getOne(action, input, options = {}) {
 		if (!saved) throw new EngineError('output_invalid', '媒体未能写入资料库。');
 		const archivePath = path.join(root, saved.path);
 		const filepath = options.directFiles
-			? record.savedFiles?.[0] || archivePath
+			? saved.savedPath || record.savedFiles?.[0] || archivePath
 			: options.outputDir
 				? await copyResult(archivePath, options.outputDir, record, isAudio ? '.m4a' : '.mp4')
 				: archivePath;
+		let outputSubtitles;
+		if (options.subtitles === true || Array.isArray(result.subtitles)) {
+			const savedSubs = (record?.attachments ?? []).filter((a) => a.kind === 'subtitle' && a.path);
+			outputSubtitles = [];
+			for (const sub of savedSubs) {
+				const subArchivePath = path.join(root, sub.path);
+				if (options.directFiles) {
+					outputSubtitles.push(sub.savedPath || subArchivePath);
+				} else if (options.outputDir) {
+					outputSubtitles.push(
+						await copySubtitleResult(subArchivePath, options.outputDir, filepath, sub.name),
+					);
+				} else {
+					outputSubtitles.push(subArchivePath);
+				}
+			}
+		}
 		return {
 			...result,
 			platform: entry.platform,
 			id: record.id,
 			title: record.title || entry.title,
 			filepath,
+			...(outputSubtitles !== undefined ? {subtitles: outputSubtitles} : {}),
 			taskId: task.id,
 			offlinePage: record.filepath,
 			status: task.items[0].status,
@@ -737,6 +803,8 @@ export async function runGetCommand(action, args) {
 			input: {type: 'string', short: 'i'},
 			output: {type: 'string', short: 'o'},
 			audio: {type: 'boolean'},
+			subtitles: {type: 'boolean'},
+			'subtitle-langs': {type: 'string'},
 			'allow-local': {type: 'boolean'},
 			'max-height': {type: 'string'},
 			'cookies-file': {type: 'string'},
@@ -759,6 +827,8 @@ export async function runGetCommand(action, args) {
 	if (values['from-browser'] && publicOnly)
 		throw invalid('不能同时使用 --from-browser 与 --no-cookies。');
 	if (values['from-browser']) normalizeBrowserSpec(values['from-browser']);
+	if (values['subtitle-langs'] !== undefined && !values['subtitle-langs'].trim())
+		throw invalid('--subtitle-langs 不能为空。');
 
 	const numericOpts = {};
 	for (const [name, key] of [
@@ -792,6 +862,10 @@ export async function runGetCommand(action, args) {
 				const opt = {
 					outputDir: values.output,
 					audio: values.audio,
+					subtitles: Boolean(values.subtitles),
+					...(values['subtitle-langs'] !== undefined
+						? {subtitleLangs: values['subtitle-langs']}
+						: {}),
 					allowLocal: values['allow-local'],
 					cookiesFile: values['cookies-file'],
 					fromBrowser: values['from-browser'],
