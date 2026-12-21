@@ -39,7 +39,10 @@ export {
 	HUMAN_DELAY_MIN_MS,
 	MAX_ALLOWED_PAGES,
 	clearSyncCircuitBreaker,
+	deleteCollectionItemTranscript,
+	exportCollectionsSnapshot,
 	getCollectionItem,
+	getCollectionItemTranscript,
 	getSyncStatus,
 	ingestCollectionPage,
 	listCollectionFolders,
@@ -48,6 +51,7 @@ export {
 	recordSyncFailure,
 	sanitizeCoverUrl,
 	sanitizeFolderUrl,
+	saveCollectionItemTranscript,
 	syncBilibiliCollections,
 	updateCollectionItemNotes,
 } from './collections.mjs';

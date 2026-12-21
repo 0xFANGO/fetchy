@@ -127,6 +127,16 @@ export async function openLibrary(options) {
 				circuit_broken INTEGER DEFAULT 0,
 				updated_at TEXT NOT NULL
 			);
+			CREATE TABLE IF NOT EXISTS item_transcripts (
+				item_key TEXT PRIMARY KEY,
+				text TEXT NOT NULL DEFAULT '',
+				segments_json TEXT NOT NULL DEFAULT '[]',
+				language TEXT DEFAULT '',
+				method TEXT DEFAULT '',
+				model_id TEXT DEFAULT '',
+				duration_sec REAL,
+				updated_at TEXT NOT NULL
+			);
 			CREATE INDEX IF NOT EXISTS collection_items_platform_updated ON collection_items(platform, updated_at);
 			CREATE INDEX IF NOT EXISTS collection_folder_items_item ON collection_folder_items(item_key);
 			CREATE INDEX IF NOT EXISTS collection_folders_platform ON collection_folders(platform, updated_at);`);

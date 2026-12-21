@@ -9,12 +9,18 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {runCollectionsCommand} from '../bin/collections.mjs';
 import {importLibrary} from '../src/library/index.mjs';
-import {ingestCollectionPage, recordSyncFailure} from '../src/library/collections.mjs';
+import {
+	ingestCollectionPage,
+	recordSyncFailure,
+	saveCollectionItemTranscript,
+} from '../src/library/collections.mjs';
 import {
 	createMcpServer,
+	DOWNLOAD_TOOL_DEFINITIONS,
 	JSON_RPC_ERRORS,
 	startMcpServer,
 	TOOL_DEFINITIONS,
+	WRITE_TOOL_DEFINITIONS,
 } from '../src/mcp/index.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -89,11 +95,29 @@ function makeMockStore() {
 		],
 	]);
 
+	const transcripts = new Map([
+		[
+			'bilibili:BV1xx411c7mD',
+			{
+				text: 'Raymarching uses signed distance functions.',
+				segments: [{start: 0, end: 2.5, text: 'Raymarching uses signed distance functions.'}],
+				language: 'en',
+				method: 'whisper',
+				modelId: 'whisper-large-v3',
+				durationSec: 2.5,
+				updatedAt: '2026-04-03T10:00:00.000Z',
+			},
+		],
+	]);
+
 	const calls = {
 		listCollectionFolders: [],
 		queryCollectionItems: [],
 		getCollectionItem: [],
+		getCollectionItemTranscript: [],
 		updateCollectionItemNotes: [],
+		saveCollectionItemTranscript: [],
+		archiveItem: [],
 		getSyncStatus: [],
 		syncBilibiliCollections: [],
 	};
@@ -207,6 +231,11 @@ function makeMockStore() {
 			return items.get(key) ?? null;
 		},
 
+		async getCollectionItemTranscript(key, options = {}) {
+			calls.getCollectionItemTranscript.push({key, options});
+			return transcripts.get(key) ?? null;
+		},
+
 		async updateCollectionItemNotes(key, patch, options = {}) {
 			calls.updateCollectionItemNotes.push({key, patch, options});
 			const item = items.get(key);
@@ -214,6 +243,36 @@ function makeMockStore() {
 			if (patch.userNotes !== undefined) item.userNotes = patch.userNotes;
 			if (patch.userTags !== undefined) item.userTags = patch.userTags;
 			return item;
+		},
+
+		async saveCollectionItemTranscript(key, payload, options = {}) {
+			calls.saveCollectionItemTranscript.push({key, payload, options});
+			const saved = {
+				text: payload.text ?? '',
+				segments: payload.segments ?? [],
+				language: payload.language ?? '',
+				method: payload.method ?? '',
+				modelId: payload.modelId ?? '',
+				durationSec: payload.durationSec ?? null,
+				updatedAt: '2026-04-06T10:00:00.000Z',
+			};
+			transcripts.set(key, saved);
+			return saved;
+		},
+
+		async archiveItem(params, options = {}) {
+			calls.archiveItem.push({params, options});
+			return {
+				platform: 'bilibili',
+				id: 'BV1xx411c7mD',
+				key: 'bilibili:BV1xx411c7mD',
+				title: 'Archived Test Item',
+				kind: params.audioOnly ? 'audio' : 'video',
+				filepath: '/tmp/library/media/archived.mp4',
+				offlinePage: '/tmp/library/works/bilibili-BV1xx411c7mD/index.html',
+				taskId: 'task-1',
+				status: 'added',
+			};
 		},
 
 		async getSyncStatus(options = {}) {
@@ -339,7 +398,13 @@ test('MCP JSON-RPC 2.0 handshake, ping, notifications silence, and read-only too
 	const listedTools = lines[2].result.tools;
 	assert.deepEqual(
 		listedTools.map((t) => t.name),
-		['list_collections', 'search_collections', 'get_collection_item', 'search_library'],
+		[
+			'list_collections',
+			'search_collections',
+			'get_collection_item',
+			'get_item_transcript',
+			'search_library',
+		],
 	);
 	for (const tool of listedTools) {
 		assert.equal(tool.inputSchema.type, 'object');
@@ -745,6 +810,7 @@ test('MCP read-only tools create zero files on missing dir and mutate nothing on
 		['list_collections', {}],
 		['search_collections', {query: 'anything'}],
 		['get_collection_item', {key: 'x:1'}],
+		['get_item_transcript', {key: 'x:1'}],
 		['search_library', {query: 'anything'}],
 	]) {
 		const res = await missingServer.handleMessage({
@@ -894,7 +960,7 @@ test('MCP JSON-RPC 2.0 batches, filtered recentCount, and CLI failed sync exit s
 	assert.equal(outLines[1].length, 3);
 	assert.deepEqual(outLines[1][0], {jsonrpc: '2.0', id: 'b1', result: {}});
 	assert.equal(outLines[1][1].id, 'b2');
-	assert.equal(outLines[1][1].result.tools.length, 4);
+	assert.equal(outLines[1][1].result.tools.length, TOOL_DEFINITIONS.length);
 	assert.equal(outLines[1][2].id, 'b3');
 	assert.equal(outLines[1][2].error.code, JSON_RPC_ERRORS.INVALID_REQUEST);
 
@@ -1079,4 +1145,295 @@ test('Agent Skill, Claude plugin manifests, package.json files, and zero-depende
 			);
 		}
 	}
+});
+
+test('MCP read-only default gating vs --allow-write and --allow-download opt-in tools', async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), 'fy-mcp-optin-'));
+	t.after(() => rm(dir, {recursive: true, force: true}));
+
+	await ingestCollectionPage(
+		{
+			platform: 'bilibili',
+			folder: {id: '2001', name: 'OptIn'},
+			items: [
+				{
+					id: 'BV1opt000001',
+					kind: 'video',
+					title: 'Opt-in Test Video',
+					author: 'Author',
+					sourceUrl: 'https://www.bilibili.com/video/BV1opt000001/',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root: dir},
+	);
+	await saveCollectionItemTranscript(
+		'bilibili:BV1opt000001',
+		{text: 'Initial transcript text', language: 'en', method: 'whisper'},
+		{root: dir},
+	);
+
+	// 1. Default read-only server: get_item_transcript works, write/download tools are hidden and rejected
+	const roServer = createMcpServer({root: dir});
+	const roTools = (await roServer.handleMessage({jsonrpc: '2.0', id: 1, method: 'tools/list'}))
+		.result.tools;
+	assert.equal(roTools.length, TOOL_DEFINITIONS.length);
+	assert.ok(roTools.some((tool) => tool.name === 'get_item_transcript'));
+	assert.ok(!roTools.some((tool) => tool.name === 'update_collection_notes'));
+	assert.ok(!roTools.some((tool) => tool.name === 'save_item_transcript'));
+	assert.ok(!roTools.some((tool) => tool.name === 'archive_item'));
+
+	const readTr = await roServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 2,
+		method: 'tools/call',
+		params: {name: 'get_item_transcript', arguments: {key: 'bilibili:BV1opt000001'}},
+	});
+	assert.equal(readTr.result.isError, undefined);
+	assert.equal(readTr.result.structuredContent.text, 'Initial transcript text');
+
+	const missingTr = await roServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 3,
+		method: 'tools/call',
+		params: {name: 'get_item_transcript', arguments: {key: 'bilibili:missing'}},
+	});
+	assert.equal(missingTr.result.isError, true);
+	assert.equal(JSON.parse(missingTr.result.content[0].text).error.code, 'not_found');
+
+	for (const [disabledName, disabledArgs] of [
+		['update_collection_notes', {key: 'bilibili:BV1opt000001', userNotes: 'nope'}],
+		['save_item_transcript', {key: 'bilibili:BV1opt000001', text: 'nope'}],
+		['archive_item', {url: 'https://www.bilibili.com/video/BV1opt000001/'}],
+	]) {
+		const res = await roServer.handleMessage({
+			jsonrpc: '2.0',
+			id: disabledName,
+			method: 'tools/call',
+			params: {name: disabledName, arguments: disabledArgs},
+		});
+		assert.equal(res.result.isError, true, `${disabledName} must be rejected when disabled`);
+		assert.equal(JSON.parse(res.result.content[0].text).error.code, 'tool_disabled');
+	}
+
+	// 2. allowWrite: true exposes write tools with readOnlyHint: false and persists to real SQLite
+	const writeServer = createMcpServer({root: dir, allowWrite: true});
+	const writeTools = (
+		await writeServer.handleMessage({jsonrpc: '2.0', id: 10, method: 'tools/list'})
+	).result.tools;
+	assert.equal(writeTools.length, TOOL_DEFINITIONS.length + WRITE_TOOL_DEFINITIONS.length);
+	for (const writeName of ['update_collection_notes', 'save_item_transcript']) {
+		const def = writeTools.find((tool) => tool.name === writeName);
+		assert.ok(def, `expected ${writeName} in tools/list`);
+		assert.equal(def.annotations.readOnlyHint, false);
+	}
+	assert.ok(!writeTools.some((tool) => tool.name === 'archive_item'));
+
+	const notesRes = await writeServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 11,
+		method: 'tools/call',
+		params: {
+			name: 'update_collection_notes',
+			arguments: {
+				key: 'bilibili:BV1opt000001',
+				userNotes: 'Written via MCP',
+				userTags: ['mcp', 'notes'],
+			},
+		},
+	});
+	assert.equal(notesRes.result.isError, undefined);
+	assert.equal(notesRes.result.structuredContent.userNotes, 'Written via MCP');
+	assert.deepEqual(notesRes.result.structuredContent.userTags, ['mcp', 'notes']);
+
+	const saveTrRes = await writeServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 12,
+		method: 'tools/call',
+		params: {
+			name: 'save_item_transcript',
+			arguments: {
+				key: 'bilibili:BV1opt000001',
+				text: 'Updated transcript via MCP',
+				segments: [{start: 0, end: 3.5, text: 'Updated transcript via MCP'}],
+				language: 'en',
+				method: 'whisper',
+				modelId: 'whisper-large-v3',
+				durationSec: 3.5,
+			},
+		},
+	});
+	assert.equal(saveTrRes.result.isError, undefined);
+	assert.equal(saveTrRes.result.structuredContent.text, 'Updated transcript via MCP');
+
+	// Verify persisted via read-only server
+	const verifyItem = await roServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 13,
+		method: 'tools/call',
+		params: {name: 'get_collection_item', arguments: {key: 'bilibili:BV1opt000001'}},
+	});
+	assert.equal(verifyItem.result.structuredContent.userNotes, 'Written via MCP');
+	assert.equal(verifyItem.result.structuredContent.transcript.text, 'Updated transcript via MCP');
+
+	// 3. allowDownload: true exposes archive_item, validates URLs, delegates cleanly, and never leaks signed URLs
+	const archiveCalls = [];
+	const downloadServer = createMcpServer({
+		root: dir,
+		allowDownload: true,
+		archiveItem: async (params, opts) => {
+			archiveCalls.push({params, opts});
+			if (params.url.includes('fail-signed')) {
+				throw Object.assign(
+					new Error(
+						'Download failed for https://cdn.example.com/v.mp4?xsec_token=TOPSECRET&sig=BADSIG&x-amz-signature=AMZSECRET',
+					),
+					{code: 'network_error'},
+				);
+			}
+			return {
+				platform: 'bilibili',
+				id: 'BV1opt000001',
+				key: 'bilibili:BV1opt000001',
+				title: 'Opt-in Test Video',
+				kind: params.audioOnly ? 'audio' : 'video',
+				filepath: path.join(dir, 'media', 'test.m4a'),
+				offlinePage: path.join(dir, 'works', 'bilibili-BV1opt000001', 'index.html'),
+				taskId: 'task-99',
+				status: 'added',
+			};
+		},
+	});
+	const dlTools = (
+		await downloadServer.handleMessage({jsonrpc: '2.0', id: 20, method: 'tools/list'})
+	).result.tools;
+	assert.equal(dlTools.length, TOOL_DEFINITIONS.length + DOWNLOAD_TOOL_DEFINITIONS.length);
+	const archiveDef = dlTools.find((tool) => tool.name === 'archive_item');
+	assert.ok(archiveDef);
+	assert.equal(archiveDef.annotations.readOnlyHint, false);
+
+	// Reject non-http(s) URLs and URLs with embedded credentials
+	for (const badUrl of [
+		'file:///etc/passwd',
+		'javascript:alert(1)',
+		'not a url',
+		'https://user:pass@example.com/video',
+		'https://tokenonly@example.com/video',
+	]) {
+		const badRes = await downloadServer.handleMessage({
+			jsonrpc: '2.0',
+			id: badUrl,
+			method: 'tools/call',
+			params: {name: 'archive_item', arguments: {url: badUrl}},
+		});
+		assert.equal(badRes.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+	}
+
+	// Reject malformed fromBrowser specs
+	for (const badBrowser of ['../chrome', 'chrome:..', 'chrome:.', 'chrome:a/b', 'chrome;id']) {
+		const badRes = await downloadServer.handleMessage({
+			jsonrpc: '2.0',
+			id: badBrowser,
+			method: 'tools/call',
+			params: {
+				name: 'archive_item',
+				arguments: {url: 'https://www.bilibili.com/video/BV1opt000001/', fromBrowser: badBrowser},
+			},
+		});
+		assert.equal(badRes.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+	}
+
+	// Default Node API archive_item without browser adapter rejects fromBrowser explicitly
+	const defaultDownloadServer = createMcpServer({root: dir, allowDownload: true});
+	const noAdapterRes = await defaultDownloadServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 'no-adapter',
+		method: 'tools/call',
+		params: {
+			name: 'archive_item',
+			arguments: {
+				url: 'https://www.bilibili.com/video/BV1opt000001/',
+				fromBrowser: 'chrome',
+			},
+		},
+	});
+	assert.equal(noAdapterRes.result.isError, true);
+	assert.equal(JSON.parse(noAdapterRes.result.content[0].text).error.code, 'invalid_options');
+
+	// Clean delegation
+	const dlRes = await downloadServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 21,
+		method: 'tools/call',
+		params: {
+			name: 'archive_item',
+			arguments: {
+				url: 'https://www.bilibili.com/video/BV1opt000001/',
+				audioOnly: true,
+				fromBrowser: 'chrome',
+			},
+		},
+	});
+	assert.equal(dlRes.result.isError, undefined);
+	assert.equal(dlRes.result.structuredContent.kind, 'audio');
+	assert.equal(archiveCalls[0].params.audioOnly, true);
+	assert.equal(archiveCalls[0].params.fromBrowser, 'chrome');
+	assert.equal(archiveCalls[0].opts.root, dir);
+
+	// Signed URL leakage guard in error messages
+	const errRes = await downloadServer.handleMessage({
+		jsonrpc: '2.0',
+		id: 22,
+		method: 'tools/call',
+		params: {
+			name: 'archive_item',
+			arguments: {url: 'https://example.com/fail-signed'},
+		},
+	});
+	assert.equal(errRes.result.isError, true);
+	const errText = errRes.result.content[0].text;
+	assert.equal(JSON.parse(errText).error.code, 'network_error');
+	assert.doesNotMatch(errText, /TOPSECRET|BADSIG|AMZSECRET|xsec_token|x-amz-signature/);
+
+	// 4. Child process CLI flag forwarding (--allow-write, --allow-download)
+	const listReq = [{jsonrpc: '2.0', id: 1, method: 'tools/list'}];
+	const cliWrite = await runSubprocess(CLI_ENTRY, ['mcp', '--root', dir, '--allow-write'], {
+		stdinLines: listReq,
+	});
+	assert.equal(cliWrite.code, 0, cliWrite.stderr);
+	const cliWriteNames = JSON.parse(cliWrite.stdout.trim()).result.tools.map((x) => x.name);
+	assert.ok(cliWriteNames.includes('update_collection_notes'));
+	assert.ok(cliWriteNames.includes('save_item_transcript'));
+	assert.ok(!cliWriteNames.includes('archive_item'));
+
+	const cliBoth = await runSubprocess(
+		MCP_ENTRY,
+		['--root', dir, '--allow-write', '--allow-download'],
+		{stdinLines: listReq},
+	);
+	assert.equal(cliBoth.code, 0, cliBoth.stderr);
+	const cliBothNames = JSON.parse(cliBoth.stdout.trim()).result.tools.map((x) => x.name);
+	assert.ok(cliBothNames.includes('update_collection_notes'));
+	assert.ok(cliBothNames.includes('save_item_transcript'));
+	assert.ok(cliBothNames.includes('archive_item'));
+
+	// 5. End-to-end bin/fetchy.mjs CLI routing for collections transcript & export
+	const cliTr = await runSubprocess(CLI_ENTRY, [
+		'collections',
+		'transcript',
+		'bilibili:BV1opt000001',
+		'--root',
+		dir,
+		'--json',
+	]);
+	assert.equal(cliTr.code, 0, cliTr.stderr);
+	assert.equal(JSON.parse(cliTr.stdout).text, 'Updated transcript via MCP');
+
+	const cliExport = await runSubprocess(CLI_ENTRY, ['collections', 'export', '--root', dir]);
+	assert.equal(cliExport.code, 0, cliExport.stderr);
+	const exportedSnap = JSON.parse(cliExport.stdout);
+	assert.equal(exportedSnap.schemaVersion, 1);
+	assert.equal(exportedSnap.items[0].key, 'bilibili:BV1opt000001');
+	assert.equal(exportedSnap.items[0].transcript.text, 'Updated transcript via MCP');
 });

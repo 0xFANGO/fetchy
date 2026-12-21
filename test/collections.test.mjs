@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdtemp, realpath, rm} from 'node:fs/promises';
+import {chmod, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {runCollectionsCommand} from '../bin/collections.mjs';
 import {NativeController} from '../native/controller.mjs';
 import {startServer} from '../native/server.mjs';
 import {
@@ -17,7 +18,10 @@ import {
 	HUMAN_DELAY_MIN_MS,
 	MAX_ALLOWED_PAGES,
 	clearSyncCircuitBreaker,
+	deleteCollectionItemTranscript,
+	exportCollectionsSnapshot,
 	getCollectionItem,
+	getCollectionItemTranscript,
 	getSyncStatus,
 	ingestCollectionPage,
 	listCollectionFolders,
@@ -26,6 +30,7 @@ import {
 	recordSyncFailure,
 	sanitizeCoverUrl,
 	sanitizeFolderUrl,
+	saveCollectionItemTranscript,
 	syncBilibiliCollections,
 	updateCollectionItemNotes,
 } from '../src/library/collections.mjs';
@@ -88,6 +93,7 @@ test('openLibrary creates collections tables and indexes', async (t) => {
 		assert.ok(tables.has('collection_items'));
 		assert.ok(tables.has('collection_folder_items'));
 		assert.ok(tables.has('collection_sync_state'));
+		assert.ok(tables.has('item_transcripts'));
 
 		const indexes = new Set(
 			ctx.db
@@ -1647,4 +1653,554 @@ test('detects non-zero empty page, all-invalid item batch, and empty Bilibili fo
 	assert.equal(emptyDiscovery.ok, false);
 	assert.equal(emptyDiscovery.anomaly, 'empty_anomaly');
 	assert.equal(emptyDiscovery.circuitBroken, true);
+});
+
+test('item_transcripts CRUD, getCollectionItem attachment, and legacy read-only DB compatibility', async (t) => {
+	const {root} = await setup(t);
+	const t0 = Date.parse('2026-07-01T10:00:00.000Z');
+
+	await ingestCollectionPage(
+		{
+			platform: 'bilibili',
+			folder: {id: '101', name: 'Talks'},
+			items: [
+				{
+					id: 'BV1tr0000001',
+					kind: 'video',
+					title: 'Transcript Target',
+					author: 'Speaker',
+					sourceUrl: 'https://www.bilibili.com/video/BV1tr0000001/',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root, now: t0},
+	);
+
+	assert.equal(await getCollectionItemTranscript('bilibili:BV1tr0000001', {root}), null);
+	const before = await getCollectionItem('bilibili:BV1tr0000001', {root});
+	assert.equal(before.transcript, null);
+
+	const saved = await saveCollectionItemTranscript(
+		'bilibili:BV1tr0000001',
+		{
+			text: 'Hello world.\nSecond sentence.',
+			segments: [
+				{start: 0, end: 1.5, text: 'Hello world.'},
+				{start: 1.5, end: 3.2, text: 'Second sentence.'},
+			],
+			language: 'en',
+			method: 'whisper',
+			modelId: 'whisper-large-v3',
+			durationSec: 3.2,
+		},
+		{root, now: t0 + 1000},
+	);
+	assert.equal(saved.text, 'Hello world.\nSecond sentence.');
+	assert.equal(saved.segments.length, 2);
+	assert.equal(saved.language, 'en');
+	assert.equal(saved.method, 'whisper');
+	assert.equal(saved.modelId, 'whisper-large-v3');
+	assert.equal(saved.durationSec, 3.2);
+	assert.equal(saved.updatedAt, new Date(t0 + 1000).toISOString());
+
+	const fetched = await getCollectionItemTranscript('bilibili:BV1tr0000001', {
+		root,
+		readOnly: true,
+	});
+	assert.deepEqual(fetched, saved);
+
+	const detailed = await getCollectionItem('bilibili:BV1tr0000001', {root, readOnly: true});
+	assert.deepEqual(detailed.transcript, saved);
+
+	// Segment-only upsert derives text automatically
+	const updated = await saveCollectionItemTranscript(
+		'bilibili:BV1tr0000001',
+		{
+			segments: [{start: 0, end: 2, text: 'Derived line'}],
+			language: 'en',
+		},
+		{root, now: t0 + 2000},
+	);
+	assert.equal(updated.text, 'Derived line');
+	assert.equal(updated.segments.length, 1);
+
+	// Validation checks
+	await assert.rejects(() => saveCollectionItemTranscript('', {text: 'x'}, {root}), {
+		code: 'invalid_options',
+	});
+	await assert.rejects(() => saveCollectionItemTranscript('bilibili:BV1tr0000001', {}, {root}), {
+		code: 'invalid_options',
+	});
+	await assert.rejects(
+		() =>
+			saveCollectionItemTranscript('bilibili:BV1tr0000001', {text: 'x', durationSec: -1}, {root}),
+		{code: 'invalid_options'},
+	);
+
+	// Delete transcript
+	const del1 = await deleteCollectionItemTranscript('bilibili:BV1tr0000001', {root});
+	assert.deepEqual(del1, {key: 'bilibili:BV1tr0000001', deleted: true});
+	const del2 = await deleteCollectionItemTranscript('bilibili:BV1tr0000001', {root});
+	assert.deepEqual(del2, {key: 'bilibili:BV1tr0000001', deleted: false});
+	assert.equal((await getCollectionItem('bilibili:BV1tr0000001', {root})).transcript, null);
+
+	// Legacy read-only DB without item_transcripts table must degrade gracefully
+	const legacyCtx = await openLibrary({root});
+	try {
+		legacyCtx.db.exec('DROP TABLE item_transcripts;');
+	} finally {
+		legacyCtx.db.close();
+	}
+	const dbFile = path.join(root, 'library.sqlite');
+	await chmod(dbFile, 0o400);
+	await chmod(root, 0o500);
+	try {
+		const legacyItem = await getCollectionItem('bilibili:BV1tr0000001', {root, readOnly: true});
+		assert.equal(legacyItem.key, 'bilibili:BV1tr0000001');
+		assert.equal(legacyItem.transcript, null);
+		assert.equal(
+			await getCollectionItemTranscript('bilibili:BV1tr0000001', {root, readOnly: true}),
+			null,
+		);
+	} finally {
+		await chmod(root, 0o700).catch(() => {});
+		await chmod(dbFile, 0o600).catch(() => {});
+	}
+});
+
+test('exportCollectionsSnapshot produces schema v1 with deterministic sort and strict sanitization', async (t) => {
+	const {root} = await setup(t);
+	const t1 = Date.parse('2026-07-01T10:00:00.000Z');
+	const t2 = Date.parse('2026-07-02T10:00:00.000Z');
+
+	await ingestCollectionPage(
+		{
+			platform: 'bilibili',
+			folder: {id: '10', name: 'Systems'},
+			items: [
+				{
+					id: 'BV1exp000001',
+					kind: 'video',
+					title: 'Video A',
+					author: 'Creator A',
+					sourceUrl: 'https://www.bilibili.com/video/BV1exp000001/?p=2',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root, now: t1},
+	);
+	await ingestCollectionPage(
+		{
+			platform: 'x',
+			folder: {id: 'bookmarks', name: 'Bookmarks'},
+			items: [
+				{
+					id: '200',
+					kind: 'article',
+					title: 'Article B',
+					author: 'Author B',
+					sourceUrl: 'https://x.com/author/status/200',
+				},
+				{
+					id: '100',
+					kind: 'text',
+					title: 'Note A',
+					author: 'Author A',
+					sourceUrl: 'https://x.com/author/status/100',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root, now: t2},
+	);
+
+	await saveCollectionItemTranscript(
+		'bilibili:BV1exp000001',
+		{
+			text: 'Spoken transcript content for video A.',
+			segments: [{start: 0, end: 2.5, text: 'Spoken transcript content for video A.'}],
+			language: 'en',
+			method: 'whisper',
+			modelId: 'whisper-small',
+			durationSec: 2.5,
+		},
+		{root, now: t2},
+	);
+
+	await importLibrary(
+		{
+			version: 1,
+			items: [
+				{
+					platform: 'x',
+					id: '200',
+					sourceUrl: 'https://x.com/author/status/200',
+					title: 'Article B',
+					author: 'Author B',
+					body: 'Full offline body for Article B.',
+					bodyComplete: true,
+				},
+			],
+		},
+		{root},
+	);
+
+	// Directly inject tainted local paths & sensitive query parameters into SQLite to prove export strips them
+	const ctx = await openLibrary({root});
+	try {
+		ctx.db
+			.prepare(
+				`UPDATE collection_items
+				 SET cover_path = ?,
+				     cover_url = ?,
+				     source_url = ?,
+				     raw_meta = ?
+				 WHERE key = ?`,
+			)
+			.run(
+				'/Users/alice/private/cover.jpg',
+				'https://cdn.example.com/pic.jpg?xsec_token=SECRET_XSEC&sig=SECRET_SIG&key=SECRET_KEY&expires=1700000000&w=640',
+				'https://www.bilibili.com/video/BV1exp000001/?p=2&xsec_token=SECRET_SRC&token=SECRET_TOK&auth=SECRET_AUTH&signature=SECRET_SIGN&cookie=SECRET_CK&access_token=SECRET_AT&sign=SECRET_SN&x-amz-signature=SECRET_AMZ&key=SECRET_K',
+				JSON.stringify({
+					safeField: 'ok',
+					localPath: '/Users/alice/private/movie.mp4',
+					secret_token: 'SECRET_META',
+					nestedPath: '/tmp/secret/file.txt',
+					fileUrl: 'file:///Users/alice/private/movie.mp4',
+					note: 'cached at /Users/alice/cache/a.bin',
+				}),
+				'bilibili:BV1exp000001',
+			);
+
+		ctx.db
+			.prepare(
+				`UPDATE collection_sync_state
+				 SET message = ?
+				 WHERE platform = ?`,
+			)
+			.run(
+				'Failed reading /Users/alice/private/cookies.txt for https://api.bilibili.com/x?xsec_token=SECRET123&SESSDATA=COOKIE456&p=1 (Bearer secret_bearer_999)',
+				'bilibili',
+			);
+
+		const workRow = ctx.db.prepare('SELECT record FROM works WHERE key = ?').get('x:200');
+		const work = JSON.parse(workRow.record);
+		work.savedDir = '/Users/alice/Downloads/saved-post';
+		work.savedFiles = ['/Users/alice/Downloads/saved-post/index.html'];
+		work.sourceUrl = 'https://x.com/author/status/200?xsec_token=WORK_SECRET&sig=WORK_SIG';
+		work.attachments = [
+			{
+				kind: 'image',
+				name: '/Users/alice/Downloads/photo.jpg',
+				mimeType: 'image/jpeg',
+				path: 'media/0123456789abcdef.jpg',
+			},
+		];
+		ctx.db.prepare('UPDATE works SET record = ? WHERE key = ?').run(JSON.stringify(work), 'x:200');
+	} finally {
+		ctx.db.close();
+	}
+
+	const snap = await exportCollectionsSnapshot({
+		root,
+		includeWorks: true,
+		includeTranscripts: true,
+		now: t2 + 5000,
+	});
+	assert.equal(snap.schemaVersion, 1);
+	assert.equal(snap.source, 'fetchy');
+	assert.equal(snap.exportedAt, new Date(t2 + 5000).toISOString());
+
+	// Deterministic ordering: items sorted by updatedAt DESC, key ASC (t2 ties: x:100 before x:200, then t1 bilibili)
+	assert.deepEqual(
+		snap.items.map((i) => i.key),
+		['x:100', 'x:200', 'bilibili:BV1exp000001'],
+	);
+	assert.deepEqual(
+		snap.platforms.map((p) => p.platform),
+		COLLECTION_PLATFORMS.map((p) => p.platform).sort(),
+	);
+	const biliPlatform = snap.platforms.find((p) => p.platform === 'bilibili');
+	assert.equal(biliPlatform.message.includes('https://api.bilibili.com/x?p=1'), true);
+	assert.equal(biliPlatform.message.includes('[redacted-path]'), true);
+
+	// Verify item sanitization and transcript / archivedText population
+	const bili = snap.items.find((i) => i.key === 'bilibili:BV1exp000001');
+	assert.equal(bili.coverPath, null);
+	assert.equal(bili.archivedFilepath, null);
+	assert.equal(bili.archivedPrimaryFile, null);
+	assert.equal(bili.archivedSavedDir, null);
+	assert.deepEqual(bili.archivedFiles, []);
+	assert.deepEqual(bili.archivedAttachments, []);
+	assert.equal(bili.coverUrl, 'https://cdn.example.com/pic.jpg?w=640');
+	assert.equal(bili.sourceUrl, 'https://www.bilibili.com/video/BV1exp000001/?p=2');
+	assert.equal(bili.transcript.text, 'Spoken transcript content for video A.');
+	assert.equal(bili.archivedText, 'Spoken transcript content for video A.');
+	assert.deepEqual(bili.rawMeta, {safeField: 'ok', note: 'cached at [redacted-path]'});
+
+	const x200 = snap.items.find((i) => i.key === 'x:200');
+	assert.equal(x200.archived, true);
+	assert.equal(x200.archivedFilepath, null);
+	assert.equal(x200.archivedPrimaryFile, null);
+	assert.equal(x200.archivedSavedDir, null);
+	assert.deepEqual(x200.archivedFiles, []);
+	assert.deepEqual(x200.archivedAttachments, []);
+	assert.equal(x200.transcript, null);
+	assert.equal(x200.archivedText, 'Full offline body for Article B.');
+
+	// Verify work sanitization
+	assert.equal(snap.works.length, 1);
+	assert.equal(snap.works[0].key, 'x:200');
+	assert.equal(snap.works[0].filepath, '');
+	assert.equal(snap.works[0].savedDir, null);
+	assert.deepEqual(snap.works[0].savedFiles, []);
+	assert.equal(snap.works[0].sourceUrl, 'https://x.com/author/status/200');
+	assert.equal(snap.works[0].attachments[0].name, 'photo.jpg');
+	assert.equal(snap.works[0].attachments[0].path, undefined);
+
+	// Global zero-leak assertion across entire serialized snapshot
+	const serialized = JSON.stringify(snap);
+	for (const forbidden of [
+		'/Users/',
+		'file://',
+		'/tmp/secret',
+		'cookies.txt',
+		'cache/a.bin',
+		root,
+		'xsec_token',
+		'SESSDATA',
+		'COOKIE456',
+		'secret_bearer_999',
+		'SECRET_',
+		'SECRET123',
+		'WORK_SECRET',
+		'WORK_SIG',
+		'x-amz-signature',
+		'access_token',
+		'media/0123456789abcdef.jpg',
+	]) {
+		assert.equal(
+			serialized.includes(forbidden),
+			false,
+			`Export snapshot must not leak "${forbidden}"`,
+		);
+	}
+
+	// includeTranscripts: false and includeWorks: false (default)
+	const compact = await exportCollectionsSnapshot({
+		root,
+		platform: 'bilibili',
+		limit: 1,
+		includeTranscripts: false,
+	});
+	assert.equal(compact.works.length, 0);
+	assert.equal(compact.items.length, 1);
+	assert.equal(compact.items[0].transcript, null);
+	assert.equal(compact.items[0].archivedText, null);
+});
+
+test('collections CLI handles transcript (.json/.srt/.vtt/.txt), export (--out), and sync bilibili --mode backfill', async (t) => {
+	const {dir, root} = await setup(t);
+	const t0 = Date.parse('2026-07-03T10:00:00.000Z');
+
+	await ingestCollectionPage(
+		{
+			platform: 'bilibili',
+			folder: {id: '88', name: 'CLI Test'},
+			items: [
+				{
+					id: 'BV1cli000001',
+					kind: 'video',
+					title: 'CLI Transcript Item',
+					sourceUrl: 'https://www.bilibili.com/video/BV1cli000001/',
+				},
+			],
+			pageIndex: 0,
+		},
+		{root, now: t0},
+	);
+
+	const capture = async (args, store) => {
+		const lines = [];
+		const result = await runCollectionsCommand(args, {
+			...(store ? {store} : {}),
+			write: (line) => lines.push(line),
+		});
+		return {result, text: lines.join('\n')};
+	};
+
+	// 1. --set-text and read back
+	const setTextOut = await capture([
+		'transcript',
+		'bilibili:BV1cli000001',
+		'--set-text',
+		'Direct text transcript',
+		'--language',
+		'en',
+		'--method',
+		'manual',
+		'--model',
+		'none',
+		'--duration',
+		'42.5',
+		'--root',
+		root,
+		'--json',
+	]);
+	const setTextJson = JSON.parse(setTextOut.text);
+	assert.equal(setTextJson.text, 'Direct text transcript');
+	assert.equal(setTextJson.language, 'en');
+	assert.equal(setTextJson.durationSec, 42.5);
+
+	const readOut = await capture(['transcript', 'bilibili:BV1cli000001', '--root', root, '--json']);
+	assert.equal(JSON.parse(readOut.text).text, 'Direct text transcript');
+
+	// 2. --set-file .srt
+	const srtFile = path.join(dir, 'sample.srt');
+	await writeFile(
+		srtFile,
+		`1\n00:00:01,250 --> 00:00:03,500\nFirst subtitle line\n\n2\n00:00:04,000 --> 00:00:06,750\nSecond line\n`,
+		'utf8',
+	);
+	const srtOut = await capture([
+		'transcript',
+		'bilibili:BV1cli000001',
+		'--set-file',
+		srtFile,
+		'--method',
+		'subtitle',
+		'--root',
+		root,
+		'--json',
+	]);
+	const srtJson = JSON.parse(srtOut.text);
+	assert.equal(srtJson.segments.length, 2);
+	assert.equal(srtJson.segments[0].start, 1.25);
+	assert.equal(srtJson.segments[1].end, 6.75);
+	assert.equal(srtJson.durationSec, 6.75);
+	assert.equal(srtJson.text, 'First subtitle line\nSecond line');
+
+	// 3. --set-file .vtt
+	const vttFile = path.join(dir, 'sample.vtt');
+	await writeFile(
+		vttFile,
+		`WEBVTT\n\nNOTE ignore this\n\n00:00.500 --> 00:02.000 align:start\n<c>Hello</c> VTT\n`,
+		'utf8',
+	);
+	const vttOut = await capture([
+		'transcript',
+		'bilibili:BV1cli000001',
+		'--set-file',
+		vttFile,
+		'--root',
+		root,
+		'--json',
+	]);
+	const vttJson = JSON.parse(vttOut.text);
+	assert.equal(vttJson.segments.length, 1);
+	assert.equal(vttJson.segments[0].start, 0.5);
+	assert.equal(vttJson.segments[0].text, 'Hello VTT');
+
+	// 4. --set-file .json with CLI override
+	const jsonFile = path.join(dir, 'sample.json');
+	await writeFile(
+		jsonFile,
+		JSON.stringify({
+			text: 'JSON transcript',
+			segments: [{start: 0, end: 1, text: 'JSON transcript'}],
+			language: 'zh',
+			method: 'whisper',
+			modelId: 'whisper-v3',
+			durationSec: 1,
+		}),
+		'utf8',
+	);
+	const jsonOut = await capture([
+		'transcript',
+		'bilibili:BV1cli000001',
+		'--set-file',
+		jsonFile,
+		'--language',
+		'en',
+		'--root',
+		root,
+		'--json',
+	]);
+	assert.equal(JSON.parse(jsonOut.text).language, 'en');
+	assert.equal(JSON.parse(jsonOut.text).modelId, 'whisper-v3');
+
+	// 5. --set-file .txt
+	const txtFile = path.join(dir, 'sample.txt');
+	await writeFile(txtFile, 'Plain text file transcript\n', 'utf8');
+	const txtOut = await capture([
+		'transcript',
+		'bilibili:BV1cli000001',
+		'--set-file',
+		txtFile,
+		'--root',
+		root,
+		'--json',
+	]);
+	assert.equal(JSON.parse(txtOut.text).text, 'Plain text file transcript');
+
+	// 6. export --out <file>
+	const exportFile = path.join(dir, 'out', 'snapshot.json');
+	const exportOut = await capture([
+		'export',
+		'--include-works',
+		'--include-transcripts',
+		'--out',
+		exportFile,
+		'--root',
+		root,
+		'--json',
+	]);
+	const exportSummary = JSON.parse(exportOut.text);
+	assert.equal(exportSummary.ok, true);
+	assert.equal(exportSummary.schemaVersion, 1);
+	assert.equal(exportSummary.items, 1);
+	const writtenSnap = JSON.parse(await readFile(exportFile, 'utf8'));
+	assert.equal(writtenSnap.schemaVersion, 1);
+	assert.equal(writtenSnap.items[0].transcript.text, 'Plain text file transcript');
+	assert.equal(writtenSnap.items[0].coverPath, null);
+
+	// 7. --delete transcript
+	const delOut = await capture([
+		'transcript',
+		'bilibili:BV1cli000001',
+		'--delete',
+		'--root',
+		root,
+		'--json',
+	]);
+	assert.equal(JSON.parse(delOut.text).deleted, true);
+	await assert.rejects(() => capture(['transcript', 'bilibili:BV1cli000001', '--root', root]), {
+		code: 'not_found',
+	});
+
+	// 8. sync bilibili --mode backfill / default incremental / strict validation
+	const syncCalls = [];
+	const mockSyncStore = {
+		async syncBilibiliCollections(opts) {
+			syncCalls.push(opts);
+			return {ok: true, platform: 'bilibili', mode: opts.mode, added: 0};
+		},
+	};
+	const defaultSync = await capture(['sync', 'bilibili', '--json'], mockSyncStore);
+	assert.equal(JSON.parse(defaultSync.text).mode, 'incremental');
+	assert.equal(syncCalls.at(-1).mode, 'incremental');
+
+	const backfillSync = await capture(
+		['sync', 'bilibili', '--mode', 'backfill', '--force', '--json'],
+		mockSyncStore,
+	);
+	assert.equal(JSON.parse(backfillSync.text).mode, 'backfill');
+	assert.equal(syncCalls.at(-1).mode, 'backfill');
+	assert.equal(syncCalls.at(-1).force, true);
+
+	await assert.rejects(() => capture(['sync', 'bilibili', '--mode', 'full'], mockSyncStore), {
+		code: 'invalid_arguments',
+	});
 });
