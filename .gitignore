@@ -6,3 +6,5 @@ dist/
 *.cookies.txt
 .DS_Store
 __pycache__/
+desktop/.build/
+.swiftpm/

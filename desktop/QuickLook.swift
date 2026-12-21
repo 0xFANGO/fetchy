@@ -84,6 +84,15 @@ final class FetchyMainWindow: NSWindow {
     panel.reloadData()
   }
 
+  func dismissIfVisible() -> Bool {
+    guard QLPreviewPanel.sharedPreviewPanelExists(),
+      let panel = QLPreviewPanel.shared(),
+      panel.isVisible
+    else { return false }
+    panel.orderOut(nil)
+    return true
+  }
+
   // MARK: - QLPreviewPanelDataSource
 
   nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {

@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import ImageIO
+import KubaiIcons
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -19,7 +20,7 @@ struct CoverImage: View {
 
   var body: some View {
     ZStack {
-      Rectangle().fill(Color.primary.opacity(0.06))
+      Rectangle().fill(FetchyTheme.subtleSurface)
       if let image {
         Image(nsImage: image).resizable().scaledToFill()
       } else {
@@ -72,11 +73,11 @@ struct CoverImage: View {
   }
 }
 
+/// Apple Photos / Finder inspired grid card: clean cover, zero hover action clutter.
 struct EntryCard: View {
   let entry: LibraryEntry
   let selected: Bool
-  let onReveal: () -> Void
-  let onQuickLook: () -> Void
+  let showFolderTag: Bool
   @State private var hovering = false
 
   var body: some View {
@@ -92,8 +93,8 @@ struct EntryCard: View {
         .overlay {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
             .strokeBorder(
-              selected ? fetchyAccent : Color.primary.opacity(0.08),
-              lineWidth: selected ? 2.5 : 1)
+              selected ? fetchyAccent : FetchyTheme.hairline,
+              lineWidth: selected ? 2.5 : 0.5)
         }
         .overlay(alignment: .topLeading) { kindBadge }
         .overlay(alignment: .topTrailing) {
@@ -101,40 +102,33 @@ struct EntryCard: View {
             Image(systemName: "checkmark.circle.fill")
               .symbolRenderingMode(.palette)
               .foregroundStyle(.white, fetchyAccent)
-              .font(.title2).padding(6)
-          } else if hovering {
-            HStack(spacing: 4) {
-              if !entry.quickLookTargets.isEmpty {
-                Button(action: onQuickLook) {
-                  Image(systemName: "eye.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(6)
-                    .background(Circle().fill(Color.black.opacity(0.6)))
-                }
-                .buttonStyle(.plain)
-                .help("快速查看 (Space)")
-              }
-              Button(action: onReveal) {
-                Image(systemName: "folder.fill")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(.white)
-                  .padding(6)
-                  .background(Circle().fill(Color.black.opacity(0.6)))
-              }
-              .buttonStyle(.plain)
-              .help("在访达中显示文件")
-            }
-            .padding(6)
+              .font(.title3)
+              .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
+              .padding(6)
           }
         }
+
       VStack(alignment: .leading, spacing: 3) {
-        Text(entry.title).font(.callout.weight(.medium)).lineLimit(2, reservesSpace: true)
+        Text(entry.title)
+          .font(.callout.weight(.medium))
+          .lineLimit(2, reservesSpace: true)
         HStack(spacing: 4) {
-          Text(entry.meta).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+          Text(entry.meta)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+          if showFolderTag, let folder = entry.localFolder, !folder.isEmpty {
+            Text("· \(folder.split(separator: "/").last.map(String.init) ?? folder)")
+              .font(.caption2)
+              .foregroundStyle(.tertiary)
+              .lineLimit(1)
+          }
           if !entry.relativeDateText.isEmpty {
             Spacer(minLength: 4)
-            Text(entry.relativeDateText).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+            Text(entry.relativeDateText)
+              .font(.caption2)
+              .foregroundStyle(.tertiary)
+              .lineLimit(1)
           }
         }
       }
@@ -142,12 +136,13 @@ struct EntryCard: View {
     }
     .padding(6)
     .background {
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
+      RoundedRectangle(cornerRadius: FetchyTheme.cardCornerRadius, style: .continuous)
         .fill(
           selected
-            ? fetchyAccent.opacity(0.12) : hovering ? Color.primary.opacity(0.05) : Color.clear)
+            ? FetchyTheme.selectionFill
+            : (hovering ? FetchyTheme.hoverSurface : Color.clear))
     }
-    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .contentShape(RoundedRectangle(cornerRadius: FetchyTheme.cardCornerRadius, style: .continuous))
     .onHover { hovering = $0 }
     .help(entry.title)
   }
@@ -155,33 +150,33 @@ struct EntryCard: View {
   @ViewBuilder var kindBadge: some View {
     if entry.kind == "video" || entry.kind == "audio" {
       Image(systemName: entry.kind == "video" ? "play.fill" : "waveform")
-        .font(.caption2.weight(.bold)).foregroundStyle(.white)
+        .font(.system(size: 10, weight: .bold))
+        .foregroundStyle(.white)
         .padding(5)
-        .background(Circle().fill(Color.black.opacity(0.58)))
+        .background(Circle().fill(Color.black.opacity(0.55)))
         .padding(6)
     } else if entry.mediaCount > 1 {
-      Text("\(entry.mediaCount) 张图")
-        .font(.caption2.weight(.semibold)).monospacedDigit()
+      Text("\(entry.mediaCount) 图")
+        .font(.system(size: 10, weight: .semibold)).monospacedDigit()
         .foregroundStyle(.white)
-        .padding(.horizontal, 6).padding(.vertical, 3)
-        .background(Capsule().fill(Color.black.opacity(0.58)))
+        .padding(.horizontal, 6).padding(.vertical, 2.5)
+        .background(Capsule().fill(Color.black.opacity(0.55)))
         .padding(6)
     }
   }
 }
 
+/// Finder-clean list row: zero permanent trailing action buttons.
 private struct EntryListRow: View {
   let entry: LibraryEntry
   let selected: Bool
-  let onOpen: () -> Void
-  let onReveal: () -> Void
-  let onQuickLook: () -> Void
+  let showFolderTag: Bool
   @State private var hovering = false
 
   var body: some View {
     HStack(spacing: 12) {
       Color.clear
-        .frame(width: 72, height: 45)
+        .frame(width: 68, height: 42)
         .overlay {
           CoverImage(
             url: entry.cover,
@@ -191,10 +186,10 @@ private struct EntryListRow: View {
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay {
           RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            .strokeBorder(FetchyTheme.hairline, lineWidth: 0.5)
         }
 
-      VStack(alignment: .leading, spacing: 4) {
+      VStack(alignment: .leading, spacing: 3) {
         Text(entry.title)
           .font(.callout.weight(.medium))
           .lineLimit(1)
@@ -203,10 +198,8 @@ private struct EntryListRow: View {
           Text(platformName(entry.platform))
             .font(.caption2.weight(.semibold))
             .foregroundStyle(fetchyAccent)
-            .padding(.horizontal, 6).padding(.vertical, 1)
-            .background(Capsule().fill(fetchyAccent.opacity(0.12)))
 
-          Text(kindDetail)
+          Text("· \(kindDetail)")
             .font(.caption)
             .foregroundStyle(.secondary)
             .lineLimit(1)
@@ -217,10 +210,20 @@ private struct EntryListRow: View {
               .foregroundStyle(.secondary)
               .lineLimit(1)
           }
+
+          if showFolderTag, let folder = entry.localFolder, !folder.isEmpty {
+            Label(
+              folder.split(separator: "/").last.map(String.init) ?? folder,
+              systemImage: "folder"
+            )
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .lineLimit(1)
+          }
         }
       }
 
-      Spacer(minLength: 8)
+      Spacer(minLength: 12)
 
       if !entry.relativeDateText.isEmpty {
         Text(entry.relativeDateText)
@@ -228,39 +231,17 @@ private struct EntryListRow: View {
           .foregroundStyle(.tertiary)
           .monospacedDigit()
       }
-
-      HStack(spacing: 6) {
-        if !entry.quickLookTargets.isEmpty {
-          Button(action: onQuickLook) {
-            Image(systemName: "eye")
-          }
-          .buttonStyle(.borderless)
-          .foregroundStyle(.secondary)
-          .help("快速查看 (Space)")
-        }
-        Button("打开", action: onOpen).controlSize(.small)
-        Button(action: onReveal) {
-          Image(systemName: "folder")
-        }
-        .buttonStyle(.borderless)
-        .foregroundStyle(.secondary)
-        .help("在访达中显示")
-      }
     }
-    .padding(.horizontal, 10).padding(.vertical, 7)
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
     .background {
-      RoundedRectangle(cornerRadius: 9, style: .continuous)
+      RoundedRectangle(cornerRadius: FetchyTheme.listRowCornerRadius, style: .continuous)
         .fill(
           selected
-            ? fetchyAccent.opacity(0.12)
-            : (hovering ? Color.primary.opacity(0.045) : Color(nsColor: .controlBackgroundColor)))
-        .overlay {
-          RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .strokeBorder(
-              selected ? fetchyAccent : Color.primary.opacity(0.06), lineWidth: 1)
-        }
+            ? FetchyTheme.selectionFill
+            : (hovering ? FetchyTheme.hoverSurface : Color.clear))
     }
-    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    .contentShape(RoundedRectangle(cornerRadius: FetchyTheme.listRowCornerRadius, style: .continuous))
     .onHover { hovering = $0 }
   }
 
@@ -273,14 +254,13 @@ private struct EntryListRow: View {
 }
 
 enum LibraryFilter: String, CaseIterable, Identifiable {
-  case all, video, post, failed
+  case all, video, post
   var id: String { rawValue }
   var title: String {
     switch self {
     case .all: return "全部"
     case .video: return "视频"
     case .post: return "图文"
-    case .failed: return "失败"
     }
   }
 }
@@ -303,7 +283,8 @@ enum LibrarySort: String, CaseIterable, Identifiable {
   }
 }
 
-/// Flat single-page Downloads & Library workspace with drag-and-drop, Quick Look, Inspector, and smart capture.
+/// Apple-native Downloads & Library workspace with subfolder filtering, drag-to-archive,
+/// restrained multi-select floating pill, and full macOS keyboard navigation.
 struct DownloadsHomePane: View {
   @EnvironmentObject var app: AppState
   @ObservedObject var downloads: DownloadsModel
@@ -313,7 +294,6 @@ struct DownloadsHomePane: View {
   @AppStorage("library.sort") private var sortRaw = LibrarySort.newest.rawValue
   @State private var filter: LibraryFilter = .all
   @State private var platformFilter = ""
-  @State private var text = ""
   @State private var entries: [LibraryEntry] = []
   @State private var loaded = false
   @State private var loadError: String?
@@ -327,10 +307,10 @@ struct DownloadsHomePane: View {
   @State private var renaming: LibraryEntry?
   @State private var newTitle = ""
   @State private var deleting: [LibraryEntry] = []
-  @State private var submittingUrl = false
   @State private var preview: ManifestPreview?
   @State private var isDropTargeted = false
   @State private var dismissedDepBanner = false
+  @State private var gridColumnsCount = 3
 
   // Smart Clipboard Pill state
   @State private var lastCheckedPasteboardCount = -1
@@ -338,24 +318,24 @@ struct DownloadsHomePane: View {
   @State private var dismissedClipboardURLs: Set<String> = []
 
   @FocusState private var gridFocused: Bool
-  @FocusState private var omniboxFocused: Bool
   private let commands = LocalCommands()
 
   private var sort: LibrarySort {
     LibrarySort(rawValue: sortRaw) ?? .newest
   }
 
-  /// Detect pasted links (with or without https://) even when wrapped in share copy or across multiple lines.
-  private var detectedLinks: [String] {
-    extractDownloadableURLs(from: text)
+  private var query: String {
+    let raw = app.downloadsSearchText.trimmingCharacters(in: .whitespaces)
+    if !extractDownloadableURLs(from: raw).isEmpty { return "" }
+    return raw
   }
 
-  private var detectedLink: String? { detectedLinks.first }
-
-  private var query: String { detectedLink == nil ? text.trimmingCharacters(in: .whitespaces) : "" }
   private var selected: [LibraryEntry] { entries.filter { selection.contains($0.id) } }
 
   private var inspectedEntry: LibraryEntry? {
+    if let anchor, let hit = entries.first(where: { $0.id == anchor && selection.contains($0.id) }) {
+      return hit
+    }
     if let firstSelected = selected.first { return firstSelected }
     return entries.first
   }
@@ -364,11 +344,17 @@ struct DownloadsHomePane: View {
     switch filter {
     case .video: return "video"
     case .post: return "post"
-    default: return ""
+    case .all: return ""
     }
   }
 
-  private var scope: [String] { [platformFilter, "", kindParam, sort.rawValue] }
+  private var localFolderParam: String {
+    downloads.activeScope.localFolderFilterParam
+  }
+
+  private var scope: [String] {
+    [platformFilter, localFolderParam, kindParam, sort.rawValue]
+  }
 
   private var sortedPlatforms: [(key: String, value: Int)] {
     downloads.stats.platforms.sorted { $0.value > $1.value }
@@ -379,73 +365,122 @@ struct DownloadsHomePane: View {
     return !deps.ytdlp.ok || !deps.ffmpeg.ok || !deps.node.ok
   }
 
+  private var isShowingFailedScope: Bool {
+    downloads.activeScope == .failed
+  }
+
   var body: some View {
     HStack(spacing: 0) {
-      ZStack {
+      ZStack(alignment: .bottom) {
         VStack(spacing: 0) {
           if showMissingDepBanner {
             dependencyBanner
-            Divider()
+            Divider().opacity(0.6)
           }
 
           if let clip = clipboardCandidate {
             clipboardPillBanner(clip)
-            Divider()
+            Divider().opacity(0.6)
           }
 
-          omniboxBar
-          Divider()
+          if !isShowingFailedScope {
+            filterHeaderBar
+            Divider().opacity(0.6)
+          }
 
-          ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-              if !downloads.active.isEmpty {
-                ActiveDownloadsSection(downloads: downloads)
-              }
+          ScrollViewReader { scrollProxy in
+            ScrollView {
+              VStack(alignment: .leading, spacing: 18) {
+                if !downloads.active.isEmpty && !isShowingFailedScope {
+                  ActiveDownloadsSection(downloads: downloads)
+                }
 
-              if filter != .failed && !downloads.failed.isEmpty {
-                InlineFailedDownloadsSection(downloads: downloads) {
-                  filter = .failed
+                if !isShowingFailedScope && !downloads.failed.isEmpty {
+                  InlineFailedDownloadsSection(downloads: downloads) {
+                    downloads.activeScope = .failed
+                  }
+                }
+
+                if isShowingFailedScope {
+                  FailedDownloadsSection(downloads: downloads)
+                } else if !loaded {
+                  ProgressView("正在加载下载列表…")
+                    .frame(maxWidth: .infinity, minHeight: 260)
+                } else if let loadError, entries.isEmpty {
+                  errorRecoveryState(loadError)
+                } else if entries.isEmpty {
+                  emptyState
+                } else if viewMode == "list" {
+                  listView
+                } else {
+                  gridView
+                }
+
+                if loadingMore {
+                  HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载更多…").font(.caption).foregroundStyle(.secondary)
+                  }
+                  .frame(maxWidth: .infinity)
+                  .padding(.vertical, 8)
+                } else if more && !isShowingFailedScope && !entries.isEmpty {
+                  HStack {
+                    Text(
+                      totalCount.map { "已显示 \(entries.count) / 共 \($0) 项" }
+                        ?? "已显示 \(entries.count) 项"
+                    )
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    Spacer()
+                    Button("加载更多") { Task { await loadMore() } }
+                      .buttonStyle(.bordered)
+                      .controlSize(.small)
+                  }
+                  .padding(.top, 4)
                 }
               }
-
-              filterBar
-
-              if filter == .failed {
-                FailedDownloadsSection(downloads: downloads)
-              } else if !loaded {
-                ProgressView("正在加载下载列表…")
-                  .frame(maxWidth: .infinity, minHeight: 240)
-              } else if let loadError, entries.isEmpty {
-                errorRecoveryState(loadError)
-              } else if entries.isEmpty {
-                emptyState
-              } else if viewMode == "list" {
-                listView
-              } else {
-                gridView
-              }
-
-              if loadingMore {
-                HStack(spacing: 8) {
-                  ProgressView().controlSize(.small)
-                  Text("正在加载更多…").font(.caption).foregroundStyle(.secondary)
+              .padding(.horizontal, 20)
+              .padding(.top, 16)
+              .padding(.bottom, selection.count >= 2 ? 78 : 24)
+              .frame(maxWidth: .infinity, alignment: .top)
+            }
+            .background {
+              // Clicking blank canvas in either Grid or List clears selection cleanly.
+              Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                  if !selection.isEmpty { selection.removeAll() }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+            }
+            .onChange(of: anchor) { _, targetId in
+              if let targetId {
+                withAnimation(.easeOut(duration: 0.14)) {
+                  scrollProxy.scrollTo(targetId)
+                }
               }
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .top)
           }
-
-          bottomBar
         }
 
-        // Translucent dashed drop overlay when dragging links or manifest JSON over window
+        // Restrained floating batch capsule — ONLY shown when 2+ items are selected!
+        if selection.count >= 2 && !isShowingFailedScope {
+          floatingBatchCapsule
+            .padding(.bottom, 18)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(40)
+        }
+
         if isDropTargeted {
           dropOverlay
             .transition(.opacity)
             .zIndex(50)
+        }
+      }
+      .background(Color(nsColor: .windowBackgroundColor))
+      .background {
+        GeometryReader { geo in
+          Color.clear
+            .onAppear { updateGridColumns(for: geo.size.width) }
+            .onChange(of: geo.size.width) { _, w in updateGridColumns(for: w) }
         }
       }
       .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted) { providers in
@@ -468,7 +503,7 @@ struct DownloadsHomePane: View {
         .transition(.move(edge: .trailing))
       }
     }
-    .navigationTitle("Fetchy")
+    .animation(.snappy(duration: 0.2), value: selection.count >= 2)
     .task {
       await downloads.checkDependencies(force: false)
       checkClipboardForSmartPill(force: false)
@@ -480,8 +515,13 @@ struct DownloadsHomePane: View {
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       checkClipboardForSmartPill(force: false)
+      Task { await downloads.refreshFolders() }
     }
     .onChange(of: downloads.revision) { _, _ in Task { await reload() } }
+    .onChange(of: downloads.activeScope) { _, _ in
+      selection.removeAll()
+      anchor = nil
+    }
     .onChange(of: downloads.notice) { _, newNotice in
       if !newNotice.isEmpty {
         let code = downloads.noticeCode
@@ -491,17 +531,20 @@ struct DownloadsHomePane: View {
       }
     }
     .onChange(of: filter) { _, _ in selection.removeAll() }
-    .onChange(of: selection) { _, _ in
+    .onChange(of: showInspector) { _, visible in
+      app.downloadsInspectorVisible = visible
+    }
+    .onChange(of: selection) { _, next in
+      app.hasFloatingSelectionBar = (app.pane == .downloads && next.count >= 2 && !isShowingFailedScope)
       if let first = selected.first {
         QuickLookCoordinator.shared.updateIfVisible(urls: first.quickLookTargets)
       }
     }
+    .onChange(of: app.pane) { _, pane in
+      app.hasFloatingSelectionBar = (pane == .downloads && selection.count >= 2 && !isShowingFailedScope)
+    }
     .onChange(of: app.openImportManifestToken) { _, _ in
       selectManifest()
-    }
-    .onChange(of: app.focusSearchToken) { _, _ in
-      guard app.pane == .downloads else { return }
-      omniboxFocused = true
     }
     .onChange(of: app.toggleInspectorToken) { _, _ in
       guard app.pane == .downloads else { return }
@@ -511,6 +554,7 @@ struct DownloadsHomePane: View {
         } else {
           if selection.isEmpty, let first = entries.first {
             selection = [first.id]
+            anchor = first.id
           }
           if inspectedEntry != nil { showInspector = true }
         }
@@ -519,6 +563,10 @@ struct DownloadsHomePane: View {
     .onChange(of: app.quickLookToken) { _, _ in
       guard app.pane == .downloads else { return }
       triggerQuickLook()
+    }
+    .onChange(of: app.keyCommandToken) { _, _ in
+      guard app.pane == .downloads, let cmd = app.lastKeyCommand else { return }
+      handleKeyCommand(cmd)
     }
     .sheet(item: $preview) { item in
       SelectionSheet(item) { selectedKeys in
@@ -548,17 +596,20 @@ struct DownloadsHomePane: View {
         HStack {
           Spacer()
           Button("取消") { renaming = nil }
+            .keyboardShortcut(.cancelAction)
           Button("保存") {
             rename(entry)
             renaming = nil
           }
           .buttonStyle(.borderedProminent)
+          .keyboardShortcut(.defaultAction)
         }
       }
       .padding(20).frame(width: 420)
     }
     .confirmationDialog(
-      deleting.count == 1 ? "将「\(deleting[0].title)」移到废纸篓？" : "将选中的 \(deleting.count) 项移到废纸篓？",
+      deleting.count == 1
+        ? "将「\(deleting[0].title)」移到废纸篓？" : "将选中的 \(deleting.count) 项移到废纸篓？",
       isPresented: Binding(get: { !deleting.isEmpty }, set: { if !$0 { deleting = [] } }),
       titleVisibility: .visible
     ) {
@@ -571,6 +622,186 @@ struct DownloadsHomePane: View {
     } message: {
       Text("已下载的视频和图片原文件也会一并移到废纸篓，可从废纸篓恢复。")
     }
+  }
+
+  private func updateGridColumns(for width: CGFloat) {
+    let available = max(200, width - 40)
+    let spacing: CGFloat = 14
+    let minItem: CGFloat = 196
+    let cols = max(1, Int((available + spacing) / (minItem + spacing)))
+    if cols != gridColumnsCount {
+      gridColumnsCount = cols
+    }
+  }
+
+  // MARK: - Subdued Filter & Folder Scope Header Bar
+
+  private var filterHeaderBar: some View {
+    HStack(spacing: 10) {
+      // Segmented type filter (Apple standard)
+      HStack(spacing: 3) {
+        ForEach(LibraryFilter.allCases) { item in
+          let active = filter == item
+          Button {
+            filter = item
+          } label: {
+            Text(item.title)
+              .font(.caption.weight(active ? .semibold : .regular))
+              .foregroundStyle(active ? fetchyAccent : .secondary)
+              .padding(.horizontal, 10)
+              .padding(.vertical, 4.5)
+              .background(
+                Capsule().fill(active ? FetchyTheme.selectionFill : Color.clear)
+              )
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(2)
+      .background(Capsule().fill(FetchyTheme.subtleSurface))
+
+      if sortedPlatforms.count > 1 {
+        Menu {
+          Button("全部平台") { platformFilter = "" }
+          Divider()
+          ForEach(sortedPlatforms, id: \.key) { item in
+            Button("\(platformName(item.key)) (\(item.value))") {
+              platformFilter = item.key
+            }
+          }
+        } label: {
+          HStack(spacing: 4) {
+            Text(platformFilter.isEmpty ? "全部平台" : platformName(platformFilter))
+            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+          }
+          .font(.caption)
+          .foregroundStyle(platformFilter.isEmpty ? .secondary : fetchyAccent)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 4.5)
+          .background(Capsule().fill(FetchyTheme.subtleSurface))
+        }
+        .buttonStyle(.plain)
+      }
+
+      if case .folder(let rel) = downloads.activeScope {
+        HStack(spacing: 5) {
+          FetchyLineIcon(name: .folderDown, size: 12, strokeWidth: 1.75, color: fetchyAccent)
+          Text("新下载将存入「\(rel)」")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .padding(.leading, 4)
+      }
+
+      Spacer(minLength: 8)
+
+      if let total = totalCount, total > 0 {
+        Text("\(total) 项")
+          .font(.caption)
+          .foregroundStyle(.tertiary)
+          .monospacedDigit()
+      }
+
+      Menu {
+        ForEach(LibrarySort.allCases) { option in
+          Button {
+            sortRaw = option.rawValue
+          } label: {
+            if option == sort {
+              Label(option.title, systemImage: "checkmark")
+            } else {
+              Text(option.title)
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 4) {
+          FetchyLineIcon(name: .arrowUpDown, size: 12, strokeWidth: 1.75, color: .secondary)
+          Text(sort.title)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(FetchyTheme.subtleSurface))
+      }
+      .buttonStyle(.plain)
+      .help("排序方式")
+
+      if case .folder(let rel) = downloads.activeScope {
+        Button {
+          downloads.openSubfolderInFinder(rel)
+        } label: {
+          FetchyLineIcon(name: .externalLink, size: 13, strokeWidth: 1.75, color: .secondary)
+        }
+        .buttonStyle(.plain)
+        .help("在访达中打开此子文件夹")
+      }
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 8)
+  }
+
+  // MARK: - Restrained Multi-Select Floating Batch Capsule (2+ Items Only)
+
+  private var floatingBatchCapsule: some View {
+    HStack(spacing: 10) {
+      Text("已选 \(selection.count) 项")
+        .font(.callout.weight(.semibold))
+        .monospacedDigit()
+        .padding(.leading, 4)
+
+      Divider()
+        .frame(height: 16)
+
+      Menu {
+        moveSubmenuItems(for: selected)
+      } label: {
+        HStack(spacing: 5) {
+          FetchyLineIcon(name: .folder, size: 13, strokeWidth: 1.75, color: .primary)
+          Text("移动到…")
+            .font(.callout.weight(.medium))
+        }
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+
+      Button {
+        deleting = selected
+      } label: {
+        HStack(spacing: 4) {
+          FetchyLineIcon(name: .trash, size: 13, strokeWidth: 1.75, color: .red)
+          Text("移到废纸篓")
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.red)
+        }
+      }
+      .buttonStyle(.plain)
+
+      Divider()
+        .frame(height: 16)
+
+      Button {
+        selection.removeAll()
+        anchor = nil
+      } label: {
+        Image(systemName: "xmark")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .frame(width: 22, height: 22)
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .help("取消选择 (Esc)")
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 9)
+    .background(.regularMaterial, in: Capsule())
+    .overlay {
+      Capsule().strokeBorder(FetchyTheme.hairline, lineWidth: 0.75)
+    }
+    .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
   }
 
   // MARK: - First-Run Dependency Banner & Smart Clipboard Pill
@@ -593,20 +824,15 @@ struct DownloadsHomePane: View {
           .tint(fetchyAccent)
           .frame(maxWidth: 180)
         Spacer()
-        Button("取消") {
-          runtimeManager.cancelInstall()
-        }
-        .controlSize(.small)
+        Button("取消") { runtimeManager.cancelInstall() }
+          .controlSize(.small)
       } else {
         VStack(alignment: .leading, spacing: 1) {
           Text("未检测到运行组件（\(missing)），点击右侧即可一键自动安装。")
             .font(.callout)
             .lineLimit(1)
           if let err = runtimeManager.lastError, !err.isEmpty {
-            Text(err)
-              .font(.caption2)
-              .foregroundStyle(.orange)
-              .lineLimit(1)
+            Text(err).font(.caption2).foregroundStyle(.orange).lineLimit(1)
           }
         }
         Spacer()
@@ -637,13 +863,12 @@ struct DownloadsHomePane: View {
       }
     }
     .padding(.horizontal, 20).padding(.vertical, 8)
-    .background((runtimeManager.isInstalling ? fetchyAccent : Color.orange).opacity(0.1))
+    .background((runtimeManager.isInstalling ? fetchyAccent : Color.orange).opacity(0.09))
   }
 
   private func clipboardPillBanner(_ clip: (url: String, platform: String)) -> some View {
     HStack(spacing: 10) {
-      Image(systemName: "doc.on.clipboard.fill")
-        .foregroundStyle(fetchyAccent)
+      FetchyLineIcon(name: .clipboardPaste, size: 15, strokeWidth: 1.8, color: fetchyAccent)
       Text("剪贴板检测到 \(clip.platform) 链接")
         .font(.callout.weight(.medium))
       Text(clip.url)
@@ -673,20 +898,21 @@ struct DownloadsHomePane: View {
 
   private var dropOverlay: some View {
     ZStack {
-      Color(nsColor: .windowBackgroundColor).opacity(0.84)
+      Color(nsColor: .windowBackgroundColor).opacity(0.86)
       RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .strokeBorder(fetchyAccent, style: StrokeStyle(lineWidth: 2.5, dash: [9, 6]))
+        .strokeBorder(fetchyAccent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
         .background(
           RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(fetchyAccent.opacity(0.07))
+            .fill(fetchyAccent.opacity(0.06))
         )
         .padding(18)
-      VStack(spacing: 10) {
-        Image(systemName: "arrow.down.doc.fill")
-          .font(.system(size: 38))
-          .foregroundStyle(fetchyAccent)
-        Text("松开即可下载链接或导入清单")
-          .font(.title3.weight(.semibold))
+      VStack(spacing: 12) {
+        FetchyLayeredIcon(name: .download, size: 52, color: fetchyAccent, isActive: true)
+        Text(
+          downloads.activeScope.activeSubfolderTarget.map { "松开即可下载到「\($0)」" }
+            ?? "松开即可下载链接或导入清单"
+        )
+        .font(.title3.weight(.semibold))
         Text("支持拖入浏览器地址栏链接、多行文本链接或 .json 收藏清单")
           .font(.callout)
           .foregroundStyle(.secondary)
@@ -694,246 +920,76 @@ struct DownloadsHomePane: View {
     }
   }
 
-  // MARK: - Top Omnibox
-
-  var omniboxBar: some View {
-    HStack(spacing: 10) {
-      HStack(spacing: 8) {
-        Image(systemName: detectedLink != nil ? "link" : "magnifyingglass")
-          .foregroundStyle(detectedLink != nil ? fetchyAccent : .secondary)
-        TextField("粘贴视频或帖子链接以下载，或搜索已下载内容 (⌘F)", text: $text)
-          .textFieldStyle(.plain)
-          .focused($omniboxFocused)
-          .onSubmit {
-            if detectedLink != nil { startLinkDownload() }
-          }
-        if !text.isEmpty {
-          Button {
-            text = ""
-          } label: {
-            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.horizontal, 12).padding(.vertical, 8)
-      .background {
-        RoundedRectangle(cornerRadius: 9, style: .continuous)
-          .fill(Color(nsColor: .controlBackgroundColor))
-          .overlay {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-              .strokeBorder(
-                detectedLink != nil ? fetchyAccent.opacity(0.65) : Color.primary.opacity(0.1),
-                lineWidth: 1)
-          }
-      }
-
-      if !detectedLinks.isEmpty {
-        Button {
-          startLinkDownload()
-        } label: {
-          Label(
-            submittingUrl
-              ? "正在加入…"
-              : (detectedLinks.count > 1 ? "下载 \(detectedLinks.count) 条" : "下载"),
-            systemImage: "arrow.down.circle.fill")
-        }
-        .buttonStyle(.borderedProminent)
-        .disabled(submittingUrl)
-      }
-
-      Button {
-        selectManifest()
-      } label: {
-        Image(systemName: "square.and.arrow.down")
-      }
-      .buttonStyle(.bordered)
-      .help("导入收藏清单 (JSON)… (⌘O)")
-
-      Button {
-        withAnimation(.snappy(duration: 0.2)) {
-          if showInspector {
-            showInspector = false
-          } else {
-            if selection.isEmpty, let first = entries.first { selection = [first.id] }
-            if inspectedEntry != nil { showInspector = true }
-          }
-        }
-      } label: {
-        Image(systemName: "sidebar.right")
-          .foregroundStyle(showInspector ? fetchyAccent : .primary)
-      }
-      .buttonStyle(.bordered)
-      .disabled(entries.isEmpty && !showInspector)
-      .help(showInspector ? "隐藏详情检查器 (⌘I)" : "显示详情检查器 (⌘I)")
-    }
-    .padding(.horizontal, 20).padding(.vertical, 12)
-  }
-
-  // MARK: - Filter, Sort & View Controls
-
-  var filterBar: some View {
-    HStack(spacing: 8) {
-      Text("已下载").font(.headline).padding(.trailing, 4)
-
-      ForEach(LibraryFilter.allCases) { item in
-        filterPill(item)
-      }
-
-      if sortedPlatforms.count > 1 && filter != .failed {
-        Menu {
-          Button("全部平台") { platformFilter = "" }
-          Divider()
-          ForEach(sortedPlatforms, id: \.key) { item in
-            Button("\(platformName(item.key)) (\(item.value))") {
-              platformFilter = item.key
-            }
-          }
-        } label: {
-          HStack(spacing: 4) {
-            Text(platformFilter.isEmpty ? "全部平台" : platformName(platformFilter))
-            Image(systemName: "chevron.down").font(.caption2)
-          }
-          .font(.callout)
-          .padding(.horizontal, 10).padding(.vertical, 5)
-          .background(Capsule().fill(Color.primary.opacity(0.06)))
-        }
-        .buttonStyle(.plain)
-      }
-
-      Spacer()
-
-      if filter != .failed {
-        Menu {
-          ForEach(LibrarySort.allCases) { option in
-            Button {
-              sortRaw = option.rawValue
-            } label: {
-              if option == sort {
-                Label(option.title, systemImage: "checkmark")
-              } else {
-                Text(option.title)
-              }
-            }
-          }
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: "arrow.up.arrow.down").font(.caption2)
-            Text(sort.title)
-          }
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 9).padding(.vertical, 5)
-          .background(Capsule().fill(Color.primary.opacity(0.055)))
-        }
-        .buttonStyle(.plain)
-        .help("排序方式")
-
-        Picker("视图", selection: $viewMode) {
-          Image(systemName: "square.grid.2x2").tag("grid")
-          Image(systemName: "list.bullet").tag("list")
-        }
-        .pickerStyle(.segmented).labelsHidden().frame(width: 68)
-      }
-    }
-  }
-
-  @ViewBuilder private func filterPill(_ item: LibraryFilter) -> some View {
-    let active = filter == item
-    let count = countFor(item)
-    Button {
-      filter = item
-    } label: {
-      HStack(spacing: 5) {
-        Text(item.title)
-        if count > 0 {
-          Text("\(count)")
-            .font(.caption2.weight(.semibold)).monospacedDigit()
-            .foregroundStyle(
-              active ? .white : (item == .failed ? .white : .secondary)
-            )
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(
-              Capsule().fill(
-                active
-                  ? Color.white.opacity(0.25)
-                  : (item == .failed ? Color.red.opacity(0.85) : Color.primary.opacity(0.08))
-              )
-            )
-        }
-      }
-      .font(.callout.weight(active ? .medium : .regular))
-      .foregroundStyle(active ? .white : .primary)
-      .padding(.horizontal, 11).padding(.vertical, 5)
-      .background(
-        Capsule().fill(active ? fetchyAccent : Color.primary.opacity(0.06))
-      )
-    }
-    .buttonStyle(.plain)
-  }
-
-  private func countFor(_ item: LibraryFilter) -> Int {
-    switch item {
-    case .all: return downloads.stats.total
-    case .video: return (downloads.stats.kinds["video"] ?? 0) + (downloads.stats.kinds["audio"] ?? 0)
-    case .post: return (downloads.stats.kinds["post"] ?? 0) + (downloads.stats.kinds["article"] ?? 0)
-    case .failed: return downloads.failed.count
-    }
-  }
-
-  // MARK: - Downloaded Content (Recovery / Empty / Grid / List)
+  // MARK: - Empty, Error, Grid & List Views
 
   private func errorRecoveryState(_ errorText: String) -> some View {
-    ContentUnavailableView {
-      Label("无法连接到本地下载服务", systemImage: "exclamationmark.triangle")
-    } description: {
-      Text(errorText)
-    } actions: {
-      Button("重新检测") {
-        NodeRuntimeResolver.shared.invalidate()
-        loaded = false
-        loadError = nil
-        Task {
-          await downloads.checkDependencies(force: true)
-          await downloads.refresh()
-          await reload()
-        }
-      }
-      .buttonStyle(.borderedProminent)
-
-      Button("打开环境检查") {
-        app.openSettings(tab: .environment)
-      }
-    }
-    .frame(maxWidth: .infinity, minHeight: 280)
-  }
-
-  @ViewBuilder var emptyState: some View {
-    ContentUnavailableView {
-      Label(
-        query.isEmpty ? "还没有已下载的内容" : "没有找到匹配项",
-        systemImage: query.isEmpty ? "arrow.down.doc" : "magnifyingglass")
-    } description: {
-      Text(
-        query.isEmpty
-          ? "在上方粘贴视频或帖子链接、拖入链接到这里，或打开内置浏览器直达各平台收藏夹一键批量下载。"
-          : "试试其他关键词或切换筛选条件。")
-    } actions: {
-      if query.isEmpty {
-        Button("粘贴剪贴板链接") { app.pasteAndDownloadFromClipboard() }
-          .buttonStyle(.borderedProminent)
-        Button("打开浏览器") { app.pane = .browser }
-        if !platformFilter.isEmpty || filter != .all {
-          Button("查看全部") {
-            platformFilter = ""
-            filter = .all
+    VStack(spacing: 14) {
+      FetchyLayeredIcon(name: .triangleAlert, size: 48, color: .orange)
+      Text("无法连接到本地下载服务").font(.headline)
+      Text(errorText).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+      HStack(spacing: 10) {
+        Button("重新检测") {
+          NodeRuntimeResolver.shared.invalidate()
+          loaded = false
+          loadError = nil
+          Task {
+            await downloads.checkDependencies(force: true)
+            await downloads.refresh()
+            await reload()
           }
         }
-      } else {
-        Button("清空搜索") { text = "" }
+        .buttonStyle(.borderedProminent)
+        Button("打开环境设置") { app.openSettings(tab: .environment) }
       }
     }
-    .frame(maxWidth: .infinity, minHeight: 280)
+    .frame(maxWidth: .infinity, minHeight: 300)
+  }
+
+  private var emptyState: some View {
+    VStack(spacing: 14) {
+      FetchyLayeredIcon(
+        name: !query.isEmpty
+          ? .search
+          : (downloads.activeScope.activeSubfolderTarget != nil ? .folder : .download),
+        size: 52,
+        color: fetchyAccent
+      )
+      Text(
+        !query.isEmpty
+          ? "没有找到匹配项"
+          : (downloads.activeScope.activeSubfolderTarget.map { "「\($0)」还是空的" }
+            ?? "还没有已下载的内容")
+      )
+      .font(.headline)
+      Text(
+        !query.isEmpty
+          ? "试试其他关键词或切换筛选条件。"
+          : (downloads.activeScope.activeSubfolderTarget != nil
+            ? "拖拽已有卡片到左侧此文件夹，或直接按 ⌘V 粘贴链接下载到这里。"
+            : "按 ⌘V 粘贴视频或帖子链接、拖入链接，或切换到内置浏览器批量下载。")
+      )
+      .font(.callout)
+      .foregroundStyle(.secondary)
+      .multilineTextAlignment(.center)
+      .frame(maxWidth: 420)
+
+      HStack(spacing: 10) {
+        if query.isEmpty {
+          Button("粘贴链接下载 (⌘V)") { app.pasteAndDownloadFromClipboard() }
+            .buttonStyle(.borderedProminent)
+          Button("打开浏览器") { app.pane = .browser }
+          if !platformFilter.isEmpty || filter != .all {
+            Button("查看全部") {
+              platformFilter = ""
+              filter = .all
+            }
+          }
+        } else {
+          Button("清空搜索") { app.downloadsSearchText = "" }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, minHeight: 300)
   }
 
   var gridView: some View {
@@ -942,15 +998,13 @@ struct DownloadsHomePane: View {
         EntryCard(
           entry: entry,
           selected: selection.contains(entry.id),
-          onReveal: { reveal([entry]) },
-          onQuickLook: {
-            QuickLookCoordinator.shared.toggle(urls: entry.quickLookTargets)
-          }
+          showFolderTag: downloads.activeScope == .all
         )
+        .id(entry.id)
         .onTapGesture {
           if NSApp.currentEvent?.clickCount == 2 { open([entry]) } else { click(entry.id) }
         }
-        .onDrag { dragProvider(for: entry) }
+        .onDrag { FetchyDrag.makeProvider(for: entry, selectedEntries: selected) }
         .contextMenu { menu(for: targets(entry)) }
         .onAppear {
           if entry.id == entries.last?.id, more, !loadingMore {
@@ -960,8 +1014,6 @@ struct DownloadsHomePane: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .top)
-    .contentShape(Rectangle())
-    .onTapGesture { selection.removeAll() }
     .focusable()
     .focusEffectDisabled()
     .focused($gridFocused)
@@ -970,19 +1022,18 @@ struct DownloadsHomePane: View {
   }
 
   var listView: some View {
-    LazyVStack(spacing: 6) {
+    LazyVStack(spacing: 2) {
       ForEach(entries) { entry in
         EntryListRow(
           entry: entry,
           selected: selection.contains(entry.id),
-          onOpen: { open([entry]) },
-          onReveal: { reveal([entry]) },
-          onQuickLook: { QuickLookCoordinator.shared.toggle(urls: entry.quickLookTargets) }
+          showFolderTag: downloads.activeScope == .all
         )
+        .id(entry.id)
         .onTapGesture {
           if NSApp.currentEvent?.clickCount == 2 { open([entry]) } else { click(entry.id) }
         }
-        .onDrag { dragProvider(for: entry) }
+        .onDrag { FetchyDrag.makeProvider(for: entry, selectedEntries: selected) }
         .contextMenu { menu(for: targets(entry)) }
         .onAppear {
           if entry.id == entries.last?.id, more, !loadingMore {
@@ -998,47 +1049,24 @@ struct DownloadsHomePane: View {
     .onDeleteCommand { if !selection.isEmpty { deleting = selected } }
   }
 
-  @ViewBuilder var bottomBar: some View {
-    if !selection.isEmpty {
-      VStack(spacing: 0) {
-        Divider()
-        HStack(spacing: 10) {
-          Text("已选 \(selection.count) 项").font(.callout.weight(.medium)).monospacedDigit()
-          if selection.count < entries.count {
-            Button("全选") { selectAll() }
-          }
-          Spacer()
-          if selection.count == 1, let only = selected.first, !only.quickLookTargets.isEmpty {
-            Button("快速查看") {
-              QuickLookCoordinator.shared.toggle(urls: only.quickLookTargets)
-            }
-          }
-          Button("打开") { open(selected) }
-          Button("在访达中显示") { reveal(selected) }
-          if selection.count == 1, let only = selected.first {
-            Button("重命名…") { startRename(only) }
-          }
-          Button("移到废纸篓…", role: .destructive) { deleting = selected }
-          Button("取消选择") { selection.removeAll() }
+  // MARK: - Context Menu & Move-To Submenu
+
+  @ViewBuilder private func moveSubmenuItems(for items: [LibraryEntry]) -> some View {
+    Button("默认目录") {
+      moveItems(items, to: "", label: "默认目录")
+    }
+    if !downloads.folders.isEmpty {
+      Divider()
+      ForEach(downloads.folders) { folder in
+        let indent = String(repeating: "  ", count: folder.depth)
+        Button("\(indent)\(folder.name)") {
+          moveItems(items, to: folder.path, label: folder.name)
         }
-        .padding(.horizontal, 20).padding(.vertical, 10)
       }
-      .background(.bar)
-    } else if more && filter != .failed {
-      VStack(spacing: 0) {
-        Divider()
-        HStack {
-          Text(
-            totalCount.map { "已显示 \(entries.count) / 共 \($0) 项" } ?? "已显示 \(entries.count) 项"
-          )
-          .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-          Spacer()
-          Button(loadingMore ? "加载中…" : "加载更多") { Task { await loadMore() } }
-            .disabled(loadingMore)
-        }
-        .padding(.horizontal, 20).padding(.vertical, 8)
-      }
-      .background(.bar)
+    }
+    Divider()
+    Button("新建子文件夹并移动…") {
+      app.promptCreateFolder(parent: "", thenMoveKeys: items.map(\.id))
     }
   }
 
@@ -1052,12 +1080,17 @@ struct DownloadsHomePane: View {
         }
         Button(showInspector ? "在检查器中查看" : "显示详情检查器 (⌘I)") {
           selection = [entry.id]
+          anchor = entry.id
           withAnimation(.snappy(duration: 0.2)) { showInspector = true }
         }
         Divider()
       }
-      Button(items.count == 1 ? "打开文件" : "打开 \(items.count) 个文件") { open(items) }
+      Button(items.count == 1 ? "打开文件 (⌘↓)" : "打开 \(items.count) 个文件 (⌘↓)") { open(items) }
       Button("在访达中显示") { reveal(items) }
+      Menu("移动到…") {
+        moveSubmenuItems(for: items)
+      }
+      Divider()
       Button("拷贝文件") { copyFiles(items) }
       Button("分享…") { shareFiles(items) }
       if items.count == 1, let entry = items.first {
@@ -1067,28 +1100,93 @@ struct DownloadsHomePane: View {
           Button("拷贝原帖链接") { copyString(source, label: "已复制原帖链接") }
         }
         Divider()
-        Button("重命名…") { startRename(entry) }
+        Button("重命名… (Return)") { startRename(entry) }
       }
       Divider()
-      Button(items.count == 1 ? "移到废纸篓…" : "将 \(items.count) 项移到废纸篓…", role: .destructive) {
+      Button(
+        items.count == 1 ? "移到废纸篓… (⌘⌫)" : "将 \(items.count) 项移到废纸篓… (⌘⌫)",
+        role: .destructive
+      ) {
         deleting = items
       }
     }
   }
 
-  // MARK: - Actions & Ergonomics
+  // MARK: - Keyboard Navigation & Shortcuts
 
-  private func dragProvider(for entry: LibraryEntry) -> NSItemProvider {
-    if let target = entry.openTarget, FileManager.default.fileExists(atPath: target.path),
-      let provider = NSItemProvider(contentsOf: target)
-    {
-      provider.suggestedName = target.lastPathComponent
-      return provider
+  private func handleKeyCommand(_ cmd: KeyCommandEvent) {
+    guard !isShowingFailedScope else { return }
+    switch cmd {
+    case .escape:
+      if showInspector {
+        withAnimation(.snappy(duration: 0.2)) { showInspector = false }
+      } else if !selection.isEmpty {
+        selection.removeAll()
+        anchor = nil
+      }
+    case .deleteSelection:
+      if !selection.isEmpty { deleting = selected }
+    case .renameSelection:
+      if selected.count == 1, let only = selected.first {
+        startRename(only)
+      }
+    case .openSelection:
+      if !selected.isEmpty { open(selected) }
+    case .navigate(let direction, let extend):
+      navigateSelection(direction, extend: extend)
     }
-    if let source = entry.sourceUrl, let url = URL(string: source) {
-      return NSItemProvider(object: url as NSURL)
+  }
+
+  private func navigateSelection(_ direction: KeyNavDirection, extend: Bool) {
+    guard !entries.isEmpty else { return }
+    let cols = viewMode == "list" ? 1 : max(1, gridColumnsCount)
+    guard let currentId = anchor ?? selected.first?.id,
+      let idx = entries.firstIndex(where: { $0.id == currentId })
+    else {
+      let firstId = entries[0].id
+      selection = [firstId]
+      anchor = firstId
+      return
     }
-    return NSItemProvider(object: entry.title as NSString)
+    let nextIdx: Int
+    switch direction {
+    case .left:
+      nextIdx = max(0, idx - 1)
+    case .right:
+      nextIdx = min(entries.count - 1, idx + 1)
+    case .up:
+      nextIdx = max(0, idx - cols)
+    case .down:
+      nextIdx = min(entries.count - 1, idx + cols)
+    }
+    let nextId = entries[nextIdx].id
+    if extend {
+      selection.insert(nextId)
+    } else {
+      selection = [nextId]
+    }
+    anchor = nextId
+  }
+
+  // MARK: - Actions
+
+  private func moveItems(_ items: [LibraryEntry], to targetFolder: String, label: String) {
+    let keys = items.map(\.id)
+    guard !keys.isEmpty else { return }
+    Task {
+      do {
+        let movedCount = try await downloads.moveWorks(keys: keys, to: targetFolder)
+        if movedCount > 0 {
+          selection.subtract(keys)
+          app.showToast("已将 \(movedCount) 项移至「\(label)」", style: .success)
+          await reload()
+        } else {
+          app.showToast("所选条目已在「\(label)」中", style: .info)
+        }
+      } catch {
+        app.showToast(error.localizedDescription, style: .error)
+      }
+    }
   }
 
   private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -1099,10 +1197,8 @@ struct DownloadsHomePane: View {
 
       for provider in providers {
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-          if let url = await loadFileURL(from: provider) {
-            if url.pathExtension.lowercased() == "json" {
-              manifestFile = url
-            }
+          if let url = await loadFileURL(from: provider), url.pathExtension.lowercased() == "json" {
+            manifestFile = url
           }
         } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
           if let url = await loadWebURL(from: provider) {
@@ -1131,9 +1227,7 @@ struct DownloadsHomePane: View {
   private func loadFileURL(from provider: NSItemProvider) async -> URL? {
     await withCheckedContinuation { continuation in
       provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-        if let data = item as? Data,
-          let url = URL(dataRepresentation: data, relativeTo: nil)
-        {
+        if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
           continuation.resume(returning: url)
         } else if let url = item as? URL {
           continuation.resume(returning: url)
@@ -1207,6 +1301,7 @@ struct DownloadsHomePane: View {
       QuickLookCoordinator.shared.toggle(urls: first.quickLookTargets)
     } else if let first = entries.first {
       selection = [first.id]
+      anchor = first.id
       QuickLookCoordinator.shared.toggle(urls: first.quickLookTargets)
     }
   }
@@ -1256,7 +1351,8 @@ struct DownloadsHomePane: View {
     let pb = NSPasteboard.general
     pb.clearContents()
     pb.writeObjects(urls as [NSURL])
-    app.showToast(urls.count == 1 ? "已拷贝文件到剪贴板" : "已拷贝 \(urls.count) 个文件到剪贴板", style: .success)
+    app.showToast(
+      urls.count == 1 ? "已拷贝文件到剪贴板" : "已拷贝 \(urls.count) 个文件到剪贴板", style: .success)
   }
 
   private func shareFiles(_ items: [LibraryEntry]) {
@@ -1318,30 +1414,10 @@ struct DownloadsHomePane: View {
           }
         }
         await downloads.refresh()
+        await downloads.refreshFolders()
         await reload()
       } catch {
         app.showToast(error.localizedDescription, style: .error)
-      }
-    }
-  }
-
-  private func startLinkDownload() {
-    let urls = detectedLinks
-    guard !urls.isEmpty, !submittingUrl else { return }
-    submittingUrl = true
-    Task {
-      defer { submittingUrl = false }
-      var okCount = 0
-      for url in urls.prefix(20) {
-        if await downloads.startUrlDownload(url) {
-          okCount += 1
-        }
-      }
-      if okCount > 0 {
-        text = ""
-        app.showToast(
-          okCount == 1 ? "已加入下载队列" : "已将 \(okCount) 个链接加入下载队列",
-          style: .success)
       }
     }
   }
@@ -1358,7 +1434,7 @@ struct DownloadsHomePane: View {
     let raw = try await commands.run(
       [
         "search", query, platformFilter, "", "", String(offset), kindParam, String(limit),
-        sort.rawValue,
+        sort.rawValue, localFolderParam,
       ],
       bridge: true)
 

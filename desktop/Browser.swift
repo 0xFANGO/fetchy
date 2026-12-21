@@ -743,12 +743,15 @@ private func uniqueDownloadURL(in directory: URL, suggestedFilename: String) -> 
     downloadingPage = true
     defer { downloadingPage = false }
     let title = webView?.title
-    let ok = await downloads.startUrlDownload(url, title: title, referer: url, pageUrl: url)
+    let subfolder = downloads.activeScope.activeSubfolderTarget
+    let ok = await downloads.startUrlDownload(
+      url, title: title, referer: url, pageUrl: url, subfolder: subfolder)
     if ok {
-      notice = "已加入下载队列，文件将直接保存到下载文件夹。"
+      let destText = subfolder.map { "至「\($0)」" } ?? ""
+      notice = "已加入下载队列\(destText)，文件将直接保存到下载文件夹。"
       showOpenDownloads = true
       showOpenDownloadsFolder = false
-      onToast?("已加入下载队列", .success, nil, nil)
+      onToast?("已加入下载队列\(destText)", .success, nil, nil)
     } else if !downloads.notice.isEmpty {
       notice = downloads.notice
       showOpenDownloads = false
@@ -1489,12 +1492,11 @@ struct BrowserPane: View {
     VStack(spacing: 0) {
       toolbarRow
       progressBar
-      bookmarksBar
       if browser.showFindBar && !browser.showingStartPage {
         findBar
       }
       statusBanner
-      Divider()
+      Divider().opacity(0.6)
       HStack(spacing: 0) {
         if !browser.showingStartPage, let view = browser.webView {
           WebViewHost(view: view)
@@ -1507,7 +1509,6 @@ struct BrowserPane: View {
         }
       }
     }
-    .navigationTitle(windowTitle)
     .onChange(of: browser.address, initial: true) { _, value in
       if !editing && !browser.showingStartPage { typed = value }
     }
@@ -1541,28 +1542,33 @@ struct BrowserPane: View {
 
   private var toolbarRow: some View {
     HStack(spacing: 8) {
-      HStack(spacing: 4) {
-        Button(action: browser.back) { Image(systemName: "chevron.left") }
-          .foregroundStyle(canGoBackNow ? Color.primary : Color.secondary.opacity(0.45))
-          .disabled(!canGoBackNow).help("后退 (⌘[)")
-        Button(action: browser.forward) { Image(systemName: "chevron.right") }
-          .foregroundStyle(
-            (browser.canGoForward && !browser.showingStartPage)
-              ? Color.primary : Color.secondary.opacity(0.45)
-          )
-          .disabled(!browser.canGoForward || browser.showingStartPage).help("前进 (⌘])")
-        Button(action: { browser.isLoading ? browser.stop() : browser.reload() }) {
-          Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
+      HStack(spacing: 2) {
+        Button(action: browser.back) {
+          FetchyLineIcon(
+            name: .chevronLeft, size: 15, strokeWidth: 1.85,
+            color: canGoBackNow ? .primary : .secondary.opacity(0.4))
+            .padding(5)
         }
-        .foregroundStyle(
-          (!browser.showingStartPage && browser.webView != nil)
-            ? Color.primary : Color.secondary.opacity(0.45)
-        )
+        .disabled(!canGoBackNow).help("后退 (⌘[)")
+
+        Button(action: browser.forward) {
+          FetchyLineIcon(
+            name: .chevronRight, size: 15, strokeWidth: 1.85,
+            color: (browser.canGoForward && !browser.showingStartPage)
+              ? .primary : .secondary.opacity(0.4))
+            .padding(5)
+        }
+        .disabled(!browser.canGoForward || browser.showingStartPage).help("前进 (⌘])")
+
+        Button(action: { browser.isLoading ? browser.stop() : browser.reload() }) {
+          FetchyLineIcon(
+            name: browser.isLoading ? .x : .rotateCw, size: 14, strokeWidth: 1.85,
+            color: (!browser.showingStartPage && browser.webView != nil)
+              ? .primary : .secondary.opacity(0.4))
+            .padding(5)
+        }
         .disabled(browser.showingStartPage || browser.webView == nil)
         .help(browser.isLoading ? "停止加载" : "刷新 (⌘R)")
-        Button(action: browser.goHome) { Image(systemName: "house") }
-          .foregroundStyle(browser.showingStartPage ? fetchyAccent : Color.primary)
-          .help("起始页 (⇧⌘H)")
       }
       .buttonStyle(.borderless)
 
@@ -1591,26 +1597,17 @@ struct BrowserPane: View {
           .help("清空地址栏")
         }
       }
-      .padding(.horizontal, 10).padding(.vertical, 5)
+      .padding(.horizontal, 10).padding(.vertical, 5.5)
       .background(
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
           .fill(Color(nsColor: .textBackgroundColor))
       )
       .overlay(
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
           .strokeBorder(
-            editing ? fetchyAccent.opacity(0.75) : Color(nsColor: .separatorColor).opacity(0.65),
-            lineWidth: editing ? 1.5 : 1)
+            editing ? fetchyAccent.opacity(0.75) : FetchyTheme.hairline,
+            lineWidth: editing ? 1.5 : 0.75)
       )
-
-      if browser.pageZoom != 1.0 && !browser.showingStartPage {
-        Button("\(Int((browser.pageZoom * 100).rounded()))%") {
-          browser.resetZoom()
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.mini)
-        .help("重置页面缩放 (⌘0)")
-      }
 
       Button {
         Task { await browser.downloadCurrentPage() }
@@ -1621,7 +1618,10 @@ struct BrowserPane: View {
             Text("加入中…")
           }
         } else {
-          Label("下载此页", systemImage: "arrow.down.circle")
+          HStack(spacing: 5) {
+            FetchyLineIcon(name: .download, size: 13, strokeWidth: 1.85, color: .primary)
+            Text("下载此页")
+          }
         }
       }
       .buttonStyle(.bordered)
@@ -1629,28 +1629,46 @@ struct BrowserPane: View {
       .disabled(browser.currentUrl == nil || browser.downloadingPage)
       .help("直接下载当前页面对应的视频或图文")
 
-      HStack(spacing: 6) {
-        Button(action: browser.copyCurrentLink) {
-          Image(systemName: browser.copiedLink ? "checkmark" : "link")
-            .foregroundStyle(browser.copiedLink ? Color.green : Color.primary)
+      Menu {
+        if let site = browser.site, !browser.showingStartPage {
+          let stateText =
+            browser.signedIn == true ? "已登录" : browser.signedIn == false ? "未登录" : "检查中"
+          Text("\(site.label) · \(stateText)")
+          Divider()
+        }
+        Button(browser.copiedLink ? "已复制链接" : "复制当前链接") {
+          browser.copyCurrentLink()
         }
         .disabled(browser.currentUrl == nil)
-        .help(browser.copiedLink ? "已复制链接" : "复制当前链接")
-
-        Button(action: browser.openInDefaultBrowser) {
-          Image(systemName: "arrow.up.forward.app")
-            .foregroundStyle(browser.currentUrl == nil ? Color.secondary.opacity(0.45) : Color.primary)
+        Button("在默认浏览器中打开") {
+          browser.openInDefaultBrowser()
         }
         .disabled(browser.currentUrl == nil)
-        .help("在默认浏览器中打开")
+        if browser.pageZoom != 1.0 && !browser.showingStartPage {
+          Divider()
+          Button("重置缩放 (\(Int((browser.pageZoom * 100).rounded()))%)") {
+            browser.resetZoom()
+          }
+        }
+        Divider()
+        Button("返回起始页 (⇧⌘H)") {
+          browser.goHome()
+        }
+      } label: {
+        Image(systemName: "ellipsis.circle")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 4)
       }
-      .buttonStyle(.borderless)
-
-      signInBadge
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .help("更多页面操作")
 
       Button(action: browser.toggleSidePanel) {
         HStack(spacing: 4) {
-          Image(systemName: "sidebar.right")
+          FetchyLineIcon(
+            name: .panelRight, size: 14, strokeWidth: 1.8,
+            color: browser.showSidePanel ? fetchyAccent : .primary)
           if detectedBadgeCount > 0 {
             Text("\(detectedBadgeCount)")
               .font(.caption2.weight(.semibold)).monospacedDigit()
@@ -1659,13 +1677,12 @@ struct BrowserPane: View {
               .background(Capsule().fill(fetchyAccent))
           }
         }
-        .foregroundStyle(browser.showSidePanel ? fetchyAccent : .primary)
       }
       .buttonStyle(.bordered)
       .controlSize(.small)
       .help(browser.showSidePanel ? "收起右侧媒体栏 (⌘\\)" : "展开右侧媒体栏 (⌘\\)")
     }
-    .padding(.horizontal, 12).padding(.vertical, 7)
+    .padding(.horizontal, 14).padding(.vertical, 8)
   }
 
   private var addressLeadingSymbol: String {
@@ -1685,51 +1702,6 @@ struct BrowserPane: View {
       .frame(height: 2)
     } else {
       Color.clear.frame(height: 0)
-    }
-  }
-
-  private var bookmarksBar: some View {
-    VStack(spacing: 0) {
-      Divider().opacity(0.6)
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          ForEach(platformShortcuts) { shortcut in
-            let active = !browser.showingStartPage && browser.site?.site == shortcut.site
-            Button {
-              browser.openFavorites(shortcut)
-            } label: {
-              HStack(spacing: 4) {
-                Image(systemName: shortcut.symbol)
-                  .font(.caption2)
-                Text(shortcut.label)
-                  .font(.caption.weight(active ? .semibold : .regular))
-              }
-              .foregroundStyle(active ? fetchyAccent : .primary)
-              .padding(.horizontal, 8).padding(.vertical, 4)
-              .background(
-                Capsule().fill(
-                  active ? fetchyAccent.opacity(0.14) : Color.primary.opacity(0.05))
-              )
-            }
-            .buttonStyle(.plain)
-            .help("打开 \(shortcut.label) · \(shortcut.favoritesLabel)")
-            .contextMenu {
-              Button("打开\(shortcut.favoritesLabel)") {
-                browser.openFavorites(shortcut)
-              }
-              Button("打开\(shortcut.label)主页") {
-                browser.go(shortcut.homeUrl)
-              }
-              Divider()
-              Button("在默认浏览器打开") {
-                if let url = URL(string: shortcut.url) { NSWorkspace.shared.open(url) }
-              }
-            }
-          }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 5)
-      }
-      .background(.bar)
     }
   }
 
@@ -1888,18 +1860,6 @@ struct BrowserPane: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
-  @ViewBuilder var signInBadge: some View {
-    if !browser.showingStartPage, let site = browser.site {
-      let text =
-        browser.signedIn == true ? "已登录" : browser.signedIn == false ? "未登录" : "检查中"
-      Label(
-        site.label + " · " + text,
-        systemImage: browser.signedIn == true ? "checkmark.seal" : "person"
-      )
-      .font(.caption).foregroundStyle(browser.signedIn == true ? Color.green : Color.secondary)
-      .lineLimit(1).help("登录状态按本站在 Fetchy 里的登录信息判断")
-    }
-  }
 }
 
 private struct StartPageCard: View {
@@ -2703,8 +2663,11 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
       return
     }
     do {
-      _ = try await run(
-        ["start"], payload: ["manifest": ["version": 1, "items": [cleanManifestRaw(entry)]]])
+      var payload: [String: Any] = ["manifest": ["version": 1, "items": [cleanManifestRaw(entry)]]]
+      if let sub = browser.downloads?.activeScope.activeSubfolderTarget {
+        payload["subfolder"] = sub
+      }
+      _ = try await run(["start"], payload: payload)
       await browser.downloads?.refresh()
       notice = "已加入下载队列，文件将直接保存到下载文件夹。"
       showOpenDownloads = true
@@ -2728,14 +2691,17 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
           && (entry["attachments"] as? [Any] ?? []).isEmpty))
     let task: [String: Any]
     do {
+      var payload: [String: Any] = [
+        "manifest": ["version": 1, "items": [entry]],
+        "selected": [item.id],
+        "feed": needsFeed,
+      ]
+      if let sub = browser.downloads?.activeScope.activeSubfolderTarget {
+        payload["subfolder"] = sub
+      }
       guard
-        let started = try await run(
-          ["start"],
-          payload: [
-            "manifest": ["version": 1, "items": [entry]],
-            "selected": [item.id],
-            "feed": needsFeed,
-          ]) as? [String: Any], started["id"] is String
+        let started = try await run(["start"], payload: payload) as? [String: Any],
+        started["id"] is String
       else { throw FetchyFailure(text: "本机没有建立下载任务。") }
       task = started
     } catch {
@@ -2784,13 +2750,15 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
     manifestFolder["pages"] = manifestPages
     let task: [String: Any]
     do {
+      var payload: [String: Any] = [
+        "manifest": ["version": 1, "folders": [manifestFolder]], "selected": keys, "feed": true,
+      ]
+      if let sub = browser.downloads?.activeScope.activeSubfolderTarget {
+        payload["subfolder"] = sub
+      }
       guard
-        let started = try await run(
-          ["start"],
-          payload: [
-            "manifest": ["version": 1, "folders": [manifestFolder]], "selected": keys, "feed": true,
-          ])
-          as? [String: Any], started["id"] is String
+        let started = try await run(["start"], payload: payload) as? [String: Any],
+        started["id"] is String
       else { throw FetchyFailure(text: "本机没有建立下载任务。") }
       task = started
     } catch {
@@ -2815,7 +2783,8 @@ private func normalizedPostReadUrl(_ raw: String) -> String {
     let pageUrl = item.pageUrl.isEmpty ? browser.webView?.url?.absoluteString : item.pageUrl
     let title = item.title.isEmpty ? browser.webView?.title : item.title
     let ok = await downloads.startUrlDownload(
-      item.url, title: title, referer: pageUrl, pageUrl: pageUrl)
+      item.url, title: title, referer: pageUrl, pageUrl: pageUrl,
+      subfolder: downloads.activeScope.activeSubfolderTarget)
     if ok {
       notice = "已加入下载队列：\(item.displayTitle)"
       showOpenDownloads = true

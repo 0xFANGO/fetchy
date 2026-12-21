@@ -272,8 +272,8 @@ private let externalBrowsers: [(id: String, label: String)] = [
   }
 }
 
-/// Grouped account cards: "已登录" and "未登录 / 可连接", powered by instant in-process cookie inspection.
-struct AccountsPane: View {
+/// Native grouped-form Accounts settings panel (Settings → 账号).
+struct AccountsSettingsForm: View {
   @EnvironmentObject var app: AppState
   private let commands = LocalCommands()
   @State private var rows: [AccountRow] = []
@@ -285,147 +285,92 @@ struct AccountsPane: View {
   private var availableRows: [AccountRow] { rows.filter { !$0.isLoggedIn } }
 
   var body: some View {
-    VStack(spacing: 0) {
-      // Header bar
-      HStack(spacing: 12) {
-        VStack(alignment: .leading, spacing: 2) {
-          Text("站点登录管理").font(.headline)
-          Text("在这里登录一次，桌面端、浏览器扩展和命令行都会复用同一份登录态。也可从 Chrome / Safari 一键导入。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-        }
-        Spacer()
-        Button {
-          Task { await refresh() }
-        } label: {
-          if loading {
-            HStack(spacing: 5) {
-              ProgressView().controlSize(.small)
-              Text("检查中…")
-            }
-          } else {
-            Label("刷新状态", systemImage: "arrow.clockwise")
+    Form {
+      Section {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("站点登录态共享")
+              .font(.callout.weight(.medium))
+            Text("登录一次，桌面端、浏览器扩展和命令行共用同一份会话，也可从 Chrome / Safari 一键导入。")
+              .font(.caption)
+              .foregroundStyle(.secondary)
           }
-        }
-        .controlSize(.small)
-        .disabled(busy || loading)
-      }
-      .padding(.horizontal, 22).padding(.vertical, 14)
-
-      Divider()
-
-      ScrollViewReader { proxy in
-        ScrollView {
-          VStack(alignment: .leading, spacing: 20) {
-            if loading && rows.isEmpty {
-              HStack(spacing: 10) {
+          Spacer()
+          Button {
+            Task { await refresh() }
+          } label: {
+            if loading {
+              HStack(spacing: 5) {
                 ProgressView().controlSize(.small)
-                Text("正在读取本地登录状态…").font(.callout).foregroundStyle(.secondary)
+                Text("检查中…")
               }
-              .frame(maxWidth: .infinity, minHeight: 220)
             } else {
-              if !signedInRows.isEmpty {
-                accountSection(
-                  title: "已登录",
-                  count: signedInRows.count,
-                  accent: .green,
-                  items: signedInRows)
-              }
-
-              if !availableRows.isEmpty {
-                accountSection(
-                  title: "未登录 / 可连接",
-                  count: availableRows.count,
-                  accent: .secondary,
-                  items: availableRows)
-              }
+              Text("刷新状态")
             }
           }
-          .padding(22)
-        }
-        .onChange(of: app.focusedSite) { _, site in
-          if let site { withAnimation { proxy.scrollTo(site, anchor: .center) } }
-        }
-        .onAppear {
-          if let site = app.focusedSite { proxy.scrollTo(site, anchor: .center) }
+          .disabled(busy || loading)
         }
       }
 
-      Divider()
+      if loading && rows.isEmpty {
+        Section {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("正在读取本地登录状态…").foregroundStyle(.secondary)
+          }
+        }
+      } else {
+        if !signedInRows.isEmpty {
+          Section("已登录 (\(signedInRows.count))") {
+            ForEach(signedInRows) { row in
+              accountRowView(row)
+            }
+          }
+        }
 
-      // Custom site addition footer
-      HStack(spacing: 10) {
-        Image(systemName: "plus.circle")
-          .foregroundStyle(.secondary)
-        TextField("添加其他网站，例如 https://forum.example.org", text: $newSite)
-          .textFieldStyle(.roundedBorder)
-          .onSubmit { Task { await add() } }
-        Button("添加网站") { Task { await add() } }
-          .disabled(busy || newSite.trimmingCharacters(in: .whitespaces).isEmpty)
+        if !availableRows.isEmpty {
+          Section("未登录 / 可连接") {
+            ForEach(availableRows) { row in
+              accountRowView(row)
+            }
+          }
+        }
       }
-      .padding(.horizontal, 22).padding(.vertical, 12)
-      .background(.bar)
+
+      Section("添加其他网站") {
+        HStack(spacing: 8) {
+          TextField("例如 https://forum.example.org", text: $newSite)
+            .textFieldStyle(.roundedBorder)
+            .onSubmit { Task { await add() } }
+          Button("添加网站") { Task { await add() } }
+            .disabled(busy || newSite.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+      }
     }
-    .navigationTitle("账号")
+    .formStyle(.grouped)
     .task { await refresh() }
-    .onChange(of: app.pane) { _, pane in
-      if pane == .accounts { Task { await refresh() } }
-    }
   }
 
-  @ViewBuilder private func accountSection(
-    title: String, count: Int, accent: Color, items: [AccountRow]
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 6) {
-        Text(title).font(.headline)
-        Text("\(count)")
-          .font(.caption2.weight(.semibold)).monospacedDigit()
-          .foregroundStyle(accent == .green ? .green : .secondary)
-          .padding(.horizontal, 6).padding(.vertical, 2)
-          .background(Capsule().fill(accent.opacity(0.14)))
-      }
-
-      LazyVStack(spacing: 8) {
-        ForEach(items) { row in
-          accountCard(row)
-            .id(row.site)
-        }
-      }
-    }
-  }
-
-  private func accountCard(_ row: AccountRow) -> some View {
-    let focused = app.focusedSite == row.site
-    return HStack(spacing: 12) {
-      // Tinted monogram badge
+  private func accountRowView(_ row: AccountRow) -> some View {
+    HStack(spacing: 10) {
       ZStack {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .fill(row.tint.opacity(0.15))
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .fill(row.tint.opacity(0.16))
         Text(row.monogram)
-          .font(.system(size: 14, weight: .bold, design: .rounded))
+          .font(.system(size: 12, weight: .bold, design: .rounded))
           .foregroundStyle(row.tint)
       }
-      .frame(width: 38, height: 38)
-      .overlay(alignment: .bottomTrailing) {
-        if row.isLoggedIn {
-          Circle()
-            .fill(Color.green)
-            .frame(width: 9, height: 9)
-            .overlay(Circle().stroke(Color(nsColor: .controlBackgroundColor), lineWidth: 1.5))
-            .offset(x: 2, y: 2)
-        }
-      }
+      .frame(width: 30, height: 30)
 
-      VStack(alignment: .leading, spacing: 2) {
+      VStack(alignment: .leading, spacing: 1) {
         HStack(spacing: 6) {
-          Text(row.label).font(.callout.weight(.semibold))
+          Text(row.label).font(.callout.weight(.medium))
+          Circle()
+            .fill(row.isLoggedIn ? Color.green : (row.status == "expired" ? Color.orange : Color.secondary.opacity(0.35)))
+            .frame(width: 6, height: 6)
           Text(row.statusText)
-            .font(.caption2.weight(.medium))
+            .font(.caption2)
             .foregroundStyle(row.statusColor)
-            .padding(.horizontal, 6).padding(.vertical, 1)
-            .background(Capsule().fill(row.statusColor.opacity(0.12)))
         }
         Text(row.url)
           .font(.caption)
@@ -435,19 +380,17 @@ struct AccountsPane: View {
 
       Spacer(minLength: 8)
 
-      HStack(spacing: 7) {
+      HStack(spacing: 6) {
         if row.isLoggedIn {
           if let shortcut = shortcutFor(site: row.site) {
             Button("打开\(shortcut.favoritesLabel)") {
               app.openFavorites(shortcut)
             }
-            .buttonStyle(.borderedProminent)
             .controlSize(.small)
           } else {
             Button("打开网站") {
               app.open(row.url, signingIn: true)
             }
-            .buttonStyle(.borderedProminent)
             .controlSize(.small)
           }
         } else {
@@ -458,7 +401,7 @@ struct AccountsPane: View {
           .controlSize(.small)
         }
 
-        Menu("导入登录态") {
+        Menu("导入") {
           ForEach(externalBrowsers, id: \.id) { browser in
             Button("从 \(browser.label) 导入") {
               Task { await importFromBrowser(row, browser: browser.id, label: browser.label) }
@@ -477,16 +420,6 @@ struct AccountsPane: View {
           .disabled(busy)
         }
       }
-    }
-    .padding(.horizontal, 14).padding(.vertical, 10)
-    .background {
-      RoundedRectangle(cornerRadius: 11, style: .continuous)
-        .fill(focused ? fetchyAccent.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
-        .overlay {
-          RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .strokeBorder(
-              focused ? fetchyAccent.opacity(0.6) : Color.primary.opacity(0.07), lineWidth: 1)
-        }
     }
   }
 

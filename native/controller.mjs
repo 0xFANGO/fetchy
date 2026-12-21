@@ -13,6 +13,7 @@ try {
 	const pkg = createRequire(import.meta.url)('../package.json');
 	if (typeof pkg?.version === 'string' && pkg.version) packageVersion = pkg.version;
 } catch {}
+import {inspectOutputDirectoryChange, migrateOutputDirectory} from '../src/library/folders.mjs';
 import {bridgeError, publicError} from './errors.mjs';
 import {
 	dataDirectory,
@@ -287,6 +288,7 @@ export class NativeController extends EventEmitter {
 			this.library ??= new LibraryBridge(this.directory, {
 				engineOptions: this.engineOptions,
 				readOutputDir: () => this.settings.outputDir || this.defaultDirectory,
+				hasActiveDownloads: () => this.activeTasksCount() > 0,
 				getOutputDir: () =>
 					validateDirectory(this.settings.outputDir, {
 						createDefault: true,
@@ -366,6 +368,10 @@ export class NativeController extends EventEmitter {
 				return this.chooseDirectory();
 			case 'saveSettings':
 				return this.saveSettings(params);
+			case 'inspectOutputDir':
+				return this.inspectOutputDir(params);
+			case 'changeOutputDir':
+				return this.changeOutputDir(params);
 			case 'reveal':
 				return this.reveal(params);
 			case 'acknowledge': {
@@ -668,8 +674,47 @@ export class NativeController extends EventEmitter {
 		});
 		this.settings.outputDir = directory;
 		this.pendingDirectory = null;
+		this.library?.markDirty();
 		await this.changed();
+		this.library?.scheduleStatePush({immediate: true});
 		return this.snapshot();
+	}
+	async inspectOutputDir({outputDir}) {
+		const target = await validateDirectory(outputDir, {
+			createDefault: true,
+			defaultDirectory: this.defaultDirectory,
+		});
+		const current = this.settings.outputDir || this.defaultDirectory;
+		return inspectOutputDirectoryChange(current, target, {
+			activeTasksCount: this.activeTasksCount(),
+			root: process.env.FETCHY_LIBRARY_DIR || path.join(this.directory, 'library'),
+		});
+	}
+	async changeOutputDir({outputDir, mode = 'keep', source}) {
+		if (source !== 'desktop') throw bridgeError('invalid_request');
+		if (!['keep', 'migrate'].includes(mode)) throw bridgeError('invalid_request');
+		const target = await validateDirectory(outputDir, {
+			createDefault: true,
+			defaultDirectory: this.defaultDirectory,
+		});
+		const current = this.settings.outputDir || this.defaultDirectory;
+		let migration = {oldDir: current, newDir: target, movedEntries: 0, updatedWorks: 0};
+		if (mode === 'migrate') {
+			migration = await migrateOutputDirectory(current, target, {
+				activeTasksCount: this.activeTasksCount(),
+				root: process.env.FETCHY_LIBRARY_DIR || path.join(this.directory, 'library'),
+			});
+		}
+		this.settings.outputDir = target;
+		this.pendingDirectory = null;
+		this.library?.markDirty();
+		await this.changed();
+		this.library?.scheduleStatePush({immediate: true});
+		return {
+			...this.snapshot(),
+			mode,
+			migration,
+		};
 	}
 	async reveal({taskId}) {
 		if (this.task?.id !== taskId || this.task.status !== 'completed' || !this.task.result?.filepath)

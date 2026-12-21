@@ -4,6 +4,22 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+### Added
+
+- Added real-disk download subfolder management inside `outputDir` with live Finder synchronization (`kqueue`), subfolder creation/rename/delete (keep files in root or move to Trash), single and multi-select drag-and-drop and right-click moving with atomic SQLite path rewriting, and targeted subfolder downloads from Downloads and the built-in browser.
+- Added guided two-path download folder migration in Settings (`keep` existing files in place vs `migrate` existing files and subfolders with nested-directory blocking and active-download safety guards).
+- Added native macOS keyboard navigation across Downloads and Collections (`↑↓←→`, `Shift+Arrow`, `Space` Quick Look, `Esc`, `⌘⌫`, `Return`, `⌘↓`, `⌘I`, `⌘F`, `⌘,`, `⌘V`, `⌘N`, `⇧⌘N`, `⌘O`, `⌘/`).
+- Integrated `kubai-icons-swift` via SwiftPM for tiered Line, Duotone, and Layered desktop icons honoring Reduce Motion.
+
+### Changed
+
+- Redesigned the macOS desktop shell around a unified Apple-native `NavigationSplitView` with three primary destinations (Downloads, Collections, Browser), moving Accounts into a native resizable `NSToolbar` Preferences window (`Form().formStyle(.grouped)`) with a lightweight sidebar footer entry.
+- Upgraded visual styling with adaptive Light/Dark semantic tokens, borderless media cards free of hover button clutter, a restrained multi-select floating batch capsule (shown only for 2+ selected items), on-demand Collections inspector opening, and a redesigned Vermilion Archival Bookmark macOS app icon.
+
+### Fixed
+
+- Fixed bottom toast banner overlap with the floating batch selection capsule and removed duplicate sync buttons and disabled placeholder controls from Collections.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

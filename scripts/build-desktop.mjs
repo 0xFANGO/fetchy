@@ -216,34 +216,61 @@ async function stageBundledRuntime(targetBinDir, explicitRuntimeDir) {
 try {
 	await mkdir(path.dirname(binary), {recursive: true});
 	await mkdir(app, {recursive: true});
-	const swiftSources = (await readdir(path.join(root, 'desktop')))
+	const desktopDir = path.join(root, 'desktop');
+	const swiftSources = (await readdir(desktopDir))
 		.filter((name) => name.endsWith('.swift'))
 		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-		.map((name) => path.join(root, 'desktop', name));
+		.map((name) => path.join(desktopDir, name));
 	if (swiftSources.length === 0) throw new Error('No Swift sources found in desktop/.');
-	await tool('/usr/bin/xcrun', [
-		'swiftc',
-		'-O',
-		'-swift-version',
-		'5',
-		'-target',
-		(process.arch === 'arm64' ? 'arm64' : 'x86_64') + '-apple-macosx14.0',
-		'-framework',
-		'AppKit',
-		'-framework',
-		'WebKit',
-		'-framework',
-		'SwiftUI',
-		'-framework',
-		'AVFoundation',
-		'-framework',
-		'QuickLookUI',
-		'-framework',
-		'UserNotifications',
-		'-o',
-		binary,
-		...swiftSources,
+
+	const scratchPath = path.join(root, '.local/swift-build');
+	await mkdir(scratchPath, {recursive: true});
+	const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+	await tool('/usr/bin/swift', [
+		'build',
+		'-c',
+		'release',
+		'--package-path',
+		desktopDir,
+		'--scratch-path',
+		scratchPath,
+		'--arch',
+		arch,
+		'--product',
+		'Fetchy',
 	]);
+	const binDirResult = await runProcess(
+		'/usr/bin/swift',
+		[
+			'build',
+			'-c',
+			'release',
+			'--package-path',
+			desktopDir,
+			'--scratch-path',
+			scratchPath,
+			'--arch',
+			arch,
+			'--show-bin-path',
+		],
+		{timeoutMs: 60000},
+	);
+	if (binDirResult.code !== 0) {
+		throw new Error(binDirResult.stderr || 'swift build --show-bin-path failed');
+	}
+	const builtBinDir = binDirResult.stdout.trim();
+	const builtBinary = path.join(builtBinDir, 'Fetchy');
+	await cp(builtBinary, binary);
+	await chmod(binary, 0o755);
+
+	// Copy SwiftPM resource bundles (e.g. KubaiIcons_KubaiIcons.bundle) into Contents/Resources.
+	const builtEntries = await readdir(builtBinDir, {withFileTypes: true});
+	for (const entry of builtEntries) {
+		if (!entry.name.endsWith('.bundle')) continue;
+		await cp(path.join(builtBinDir, entry.name), path.join(resources, entry.name), {
+			recursive: true,
+		});
+	}
 	for (const directory of ['bin', 'src', 'native'])
 		await cp(path.join(root, directory), path.join(app, directory), {recursive: true});
 	await mkdir(path.join(app, 'extension'));

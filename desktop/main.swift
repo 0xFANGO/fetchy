@@ -74,7 +74,7 @@ func otherWindowInstance() -> NSRunningApplication? {
         return UserDefaults(suiteName: "app.fetchy.desktop." + key)
       } ?? .standard
     let host = NSHostingController(
-      rootView: MainView().environmentObject(state).defaultAppStorage(defaults))
+      rootView: MainView(app: state).environmentObject(state).defaultAppStorage(defaults))
     // The panes' titles, search field and toolbar buttons go into the window's own toolbar.
     host.sceneBridgingOptions = [.toolbars, .title]
     host.sizingOptions = [.minSize]
@@ -85,6 +85,7 @@ func otherWindowInstance() -> NSRunningApplication? {
     )
     panel.contentViewController = host
     panel.toolbarStyle = .unified
+    panel.titleVisibility = .visible
     panel.title = "Fetchy"
     panel.isReleasedWhenClosed = false
     panel.delegate = self
@@ -145,9 +146,23 @@ func otherWindowInstance() -> NSRunningApplication? {
       else { return event }
 
       let isEditingText = (win.firstResponder is NSTextView) || (win.firstResponder is NSTextField)
+      let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+      // Allow Esc even while search field is focused so user can escape cleanly.
+      if event.keyCode == 53 && flags.isEmpty {
+        if isEditingText {
+          win.makeFirstResponder(nil)
+          return nil
+        }
+        if QuickLookCoordinator.shared.dismissIfVisible() {
+          return nil
+        }
+        self.state.emitKeyCommand(.escape)
+        return nil
+      }
+
       guard !isEditingText else { return event }
 
-      let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
       // Space -> Native Quick Look preview
       if event.keyCode == 49 && flags.isEmpty {
         self.state.quickLookToken += 1
@@ -159,6 +174,44 @@ func otherWindowInstance() -> NSRunningApplication? {
       {
         self.state.pasteAndDownloadFromClipboard()
         return nil
+      }
+      // ⌘↓ -> Open selected item(s)
+      if event.keyCode == 125 && flags == .command {
+        self.state.emitKeyCommand(.openSelection)
+        return nil
+      }
+      // ⌘⌫ -> Move selected item(s) to Trash
+      if event.keyCode == 51 && flags == .command {
+        self.state.emitKeyCommand(.deleteSelection)
+        return nil
+      }
+      // Return / Enter -> Rename selected item (Downloads pane)
+      if (event.keyCode == 36 || event.keyCode == 76) && flags.isEmpty {
+        if self.state.pane == .downloads {
+          self.state.emitKeyCommand(.renameSelection)
+          return nil
+        }
+      }
+      // Arrow keys (with optional Shift for range extension)
+      let navFlags = flags.subtracting(.numericPad).subtracting(.function)
+      if navFlags.isEmpty || navFlags == .shift {
+        let extend = navFlags.contains(.shift)
+        switch event.keyCode {
+        case 126:
+          self.state.emitKeyCommand(.navigate(.up, extend: extend))
+          return nil
+        case 125:
+          self.state.emitKeyCommand(.navigate(.down, extend: extend))
+          return nil
+        case 123:
+          self.state.emitKeyCommand(.navigate(.left, extend: extend))
+          return nil
+        case 124:
+          self.state.emitKeyCommand(.navigate(.right, extend: extend))
+          return nil
+        default:
+          break
+        }
       }
       return event
     }
@@ -260,6 +313,28 @@ func otherWindowInstance() -> NSRunningApplication? {
     state.openSettings(tab: .general)
   }
 
+  @objc func openAccountsSettings(_ sender: Any?) {
+    state.openSettings(tab: .accounts)
+  }
+
+  @objc func openNewDownload(_ sender: Any?) {
+    state.pane = .downloads
+    bringMainWindowToFront()
+    state.showNewDownloadSheet = true
+  }
+
+  @objc func createNewSubfolder(_ sender: Any?) {
+    state.pane = .downloads
+    bringMainWindowToFront()
+    let parent = state.downloads.activeScope.activeSubfolderTarget ?? ""
+    state.promptCreateFolder(parent: parent)
+  }
+
+  @objc func showShortcutsReference(_ sender: Any?) {
+    bringMainWindowToFront()
+    state.showShortcutsSheet = true
+  }
+
   @objc func openDownloadsFolder(_ sender: Any?) {
     state.downloads.openDownloadsFolder()
   }
@@ -277,8 +352,6 @@ func otherWindowInstance() -> NSRunningApplication? {
       state.focusSearchToken += 1
     case .browser:
       state.findInPageToken += 1
-    case .accounts:
-      break
     }
   }
 
@@ -294,11 +367,6 @@ func otherWindowInstance() -> NSRunningApplication? {
 
   @objc func showBrowserPane(_ sender: Any?) {
     state.pane = .browser
-    bringMainWindowToFront()
-  }
-
-  @objc func showAccountsPane(_ sender: Any?) {
-    state.pane = .accounts
     bringMainWindowToFront()
   }
 
@@ -572,6 +640,9 @@ func otherWindowInstance() -> NSRunningApplication? {
   let settingsItem = appMenu.addItem(
     withTitle: "设置…", action: #selector(Application.openSettings(_:)), keyEquivalent: ",")
   settingsItem.target = delegate
+  let accountsSettingsItem = appMenu.addItem(
+    withTitle: "站点账号…", action: #selector(Application.openAccountsSettings(_:)), keyEquivalent: "")
+  accountsSettingsItem.target = delegate
   appMenu.addItem(.separator())
   appMenu.addItem(
     withTitle: "隐藏 Fetchy", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -591,6 +662,15 @@ func otherWindowInstance() -> NSRunningApplication? {
   // File Menu
   let fileItem = NSMenuItem()
   let fileMenu = NSMenu(title: "文件")
+  let newDownloadItem = fileMenu.addItem(
+    withTitle: "新建下载…", action: #selector(Application.openNewDownload(_:)), keyEquivalent: "n")
+  newDownloadItem.target = delegate
+  let newFolderItem = fileMenu.addItem(
+    withTitle: "新建下载子文件夹…", action: #selector(Application.createNewSubfolder(_:)),
+    keyEquivalent: "n")
+  newFolderItem.keyEquivalentModifierMask = [.command, .shift]
+  newFolderItem.target = delegate
+  fileMenu.addItem(.separator())
   let importItem = fileMenu.addItem(
     withTitle: "导入清单…", action: #selector(Application.importManifest(_:)), keyEquivalent: "o")
   importItem.target = delegate
@@ -636,9 +716,6 @@ func otherWindowInstance() -> NSRunningApplication? {
   let browserTab = viewMenu.addItem(
     withTitle: "浏览器", action: #selector(Application.showBrowserPane(_:)), keyEquivalent: "3")
   browserTab.target = delegate
-  let accountsTab = viewMenu.addItem(
-    withTitle: "账号", action: #selector(Application.showAccountsPane(_:)), keyEquivalent: "4")
-  accountsTab.target = delegate
   viewMenu.addItem(.separator())
   let quickLookItem = viewMenu.addItem(
     withTitle: "快速查看 (Space)", action: #selector(Application.triggerQuickLook(_:)),
@@ -702,6 +779,16 @@ func otherWindowInstance() -> NSRunningApplication? {
     withTitle: "全部置于顶层", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
   windowItem.submenu = windowMenu
   bar.addItem(windowItem)
+
+  // Help Menu
+  let helpItem = NSMenuItem()
+  let helpMenu = NSMenu(title: "帮助")
+  let shortcutsItem = helpMenu.addItem(
+    withTitle: "快捷键参考…", action: #selector(Application.showShortcutsReference(_:)),
+    keyEquivalent: "/")
+  shortcutsItem.target = delegate
+  helpItem.submenu = helpMenu
+  bar.addItem(helpItem)
 
   return bar
 }

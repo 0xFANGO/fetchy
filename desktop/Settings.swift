@@ -1,4 +1,5 @@
 import AppKit
+import KubaiIcons
 import SwiftUI
 
 enum SearchEngine: String, CaseIterable, Identifiable {
@@ -133,8 +134,7 @@ struct DependencyStatus: Equatable {
     [node, ytdlp, ffmpeg].filter { !$0.ok }.map(\.name)
   }
 
-  static func parse(_ raw: [String: Any]?, localSnapshot: LocalRuntimeSnapshot?) -> DependencyStatus
-  {
+  static func parse(_ raw: [String: Any]?, localSnapshot: LocalRuntimeSnapshot?) -> DependencyStatus {
     func parseEntry(
       _ keys: [String], id: String, name: String, subtitle: String, required: Bool,
       fallback: DiscoveredToolInfo?
@@ -167,7 +167,7 @@ struct DependencyStatus: Equatable {
     }
 
     let nodeItem = parseEntry(
-      ["node"], id: "node", name: "Node.js 26 LTS（兼容 22.13+）", subtitle: "核心下载引擎与本地守护进程运行时",
+      ["node"], id: "node", name: "Node.js 26 LTS（兼容 22.13+）", subtitle: "核心下载引擎与本地守护进程",
       required: true, fallback: localSnapshot?.node)
     let ytdlpItem = parseEntry(
       ["ytdlp", "ytDlp", "yt-dlp"], id: "ytdlp", name: "yt-dlp",
@@ -186,25 +186,29 @@ struct DependencyStatus: Equatable {
 
 enum SettingsTab: String, CaseIterable, Identifiable {
   case general
+  case accounts
   case environment
-  case shortcuts
 
   var id: String { rawValue }
 
   var title: String {
     switch self {
     case .general: return "通用"
-    case .environment: return "环境检查"
-    case .shortcuts: return "快捷键"
+    case .accounts: return "账号"
+    case .environment: return "环境与扩展"
     }
   }
 
   var symbol: String {
     switch self {
     case .general: return "gearshape"
-    case .environment: return "stethoscope"
-    case .shortcuts: return "keyboard"
+    case .accounts: return "person.crop.circle"
+    case .environment: return "wrench.and.screwdriver"
     }
+  }
+
+  var toolbarIdentifier: NSToolbarItem.Identifier {
+    NSToolbarItem.Identifier("fetchy.settings.\(rawValue)")
   }
 }
 
@@ -212,20 +216,21 @@ enum SettingsTab: String, CaseIterable, Identifiable {
   @Published var tab: SettingsTab = .general
 }
 
-@MainActor final class SettingsWindowController: NSObject, NSWindowDelegate {
+/// Standard macOS Preferences window using real NSToolbar (.preference style) + resizable grouped Form.
+@MainActor final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate {
   static let shared = SettingsWindowController()
 
   private var window: NSWindow?
+  private weak var appState: AppState?
   private let nav = SettingsNavigationModel()
 
   func open(app: AppState, tab: SettingsTab = .general) {
-    nav.tab = tab
+    appState = app
+    selectTab(tab)
+
     if let window {
       window.makeKeyAndOrderFront(nil)
       NSApp.activate(ignoringOtherApps: true)
-      if tab == .environment {
-        Task { await app.downloads.checkDependencies(force: true) }
-      }
       return
     }
 
@@ -235,22 +240,77 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     let host = NSHostingController(rootView: root)
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 600, height: 540),
-      styleMask: [.titled, .closable, .miniaturizable],
+      contentRect: NSRect(x: 0, y: 0, width: 660, height: 580),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable],
       backing: .buffered,
       defer: false
     )
-    win.title = "Fetchy 设置"
+    win.minSize = NSSize(width: 560, height: 480)
+    win.title = tab.title
     win.contentViewController = host
     win.isReleasedWhenClosed = false
     win.delegate = self
+
+    let toolbar = NSToolbar(identifier: "FetchySettingsToolbar")
+    toolbar.delegate = self
+    toolbar.allowsUserCustomization = false
+    toolbar.displayMode = .iconAndLabel
+    toolbar.selectedItemIdentifier = tab.toolbarIdentifier
+    win.toolbar = toolbar
+    win.toolbarStyle = .preference
+
     win.center()
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
     window = win
+  }
 
-    if tab == .environment {
-      Task { await app.downloads.checkDependencies(force: true) }
+  private func selectTab(_ tab: SettingsTab) {
+    nav.tab = tab
+    window?.title = tab.title
+    window?.toolbar?.selectedItemIdentifier = tab.toolbarIdentifier
+    if tab == .environment, let app = appState {
+      Task {
+        await app.downloads.checkDependencies(force: true)
+        await RuntimeManager.shared.refreshIntegrationStatus()
+      }
+    }
+  }
+
+  @objc private func toolbarTabClicked(_ sender: NSToolbarItem) {
+    if let tab = SettingsTab.allCases.first(where: { $0.toolbarIdentifier == sender.itemIdentifier }) {
+      selectTab(tab)
+    }
+  }
+
+  // MARK: - NSToolbarDelegate
+
+  nonisolated func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+    SettingsTab.allCases.map(\.toolbarIdentifier)
+  }
+
+  nonisolated func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+    SettingsTab.allCases.map(\.toolbarIdentifier)
+  }
+
+  nonisolated func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+    SettingsTab.allCases.map(\.toolbarIdentifier)
+  }
+
+  nonisolated func toolbar(
+    _ toolbar: NSToolbar,
+    itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+    willBeInsertedIntoToolbar flag: Bool
+  ) -> NSToolbarItem? {
+    MainActor.assumeIsolated {
+      guard let tab = SettingsTab.allCases.first(where: { $0.toolbarIdentifier == itemIdentifier })
+      else { return nil }
+      let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+      item.label = tab.title
+      item.image = NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.title)
+      item.target = self
+      item.action = #selector(toolbarTabClicked(_:))
+      return item
     }
   }
 }
@@ -264,62 +324,43 @@ struct SettingsView: View {
   @State private var copiedPathCmd = false
   @State private var savingDir = false
   @State private var dirStatusMessage = ""
+  @State private var pendingDirChange: (target: URL, inspection: OutputDirInspection)?
+  @State private var showShortcuts = false
 
   private let pathExportCommand = #"export PATH="$HOME/.local/bin:$PATH""#
 
   var body: some View {
-    VStack(spacing: 0) {
-      // Native tab strip
-      HStack(spacing: 6) {
-        ForEach(SettingsTab.allCases) { tab in
-          let active = nav.tab == tab
-          Button {
-            nav.tab = tab
-            if tab == .environment {
-              Task {
-                if downloads.dependencies == nil {
-                  await downloads.checkDependencies(force: true)
-                }
-                await runtimeManager.refreshIntegrationStatus()
-              }
-            }
-          } label: {
-            VStack(spacing: 4) {
-              Image(systemName: tab.symbol)
-                .font(.system(size: 16, weight: active ? .semibold : .regular))
-              Text(tab.title)
-                .font(.caption.weight(active ? .semibold : .regular))
-            }
-            .foregroundStyle(active ? fetchyAccent : .secondary)
-            .frame(width: 84, height: 46)
-            .background {
-              RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(active ? fetchyAccent.opacity(0.12) : Color.clear)
-            }
-          }
-          .buttonStyle(.plain)
-        }
+    Group {
+      switch nav.tab {
+      case .general:
+        generalTab
+      case .accounts:
+        AccountsSettingsForm()
+      case .environment:
+        environmentTab
       }
-      .padding(.vertical, 10)
-      .frame(maxWidth: .infinity)
-      .background(.bar)
-
-      Divider()
-
-      Group {
-        switch nav.tab {
-        case .general:
-          generalTab
-        case .environment:
-          environmentTab
-        case .shortcuts:
-          shortcutsTab
-        }
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
-    .frame(width: 600, height: 540)
+    .frame(minWidth: 560, minHeight: 480)
     .tint(fetchyAccent)
+    .sheet(
+      isPresented: Binding(
+        get: { pendingDirChange != nil },
+        set: { if !$0 { pendingDirChange = nil } })
+    ) {
+      if let pending = pendingDirChange {
+        OutputDirChangeSheet(
+          inspection: pending.inspection,
+          busy: savingDir,
+          onCancel: { pendingDirChange = nil },
+          onChooseMode: { mode in
+            applyOutputDirChange(pending.target, mode: mode)
+          }
+        )
+      }
+    }
+    .sheet(isPresented: $showShortcuts) {
+      KeyboardShortcutsSheet()
+    }
     .task {
       await downloads.loadOutputDirFromSettings()
       if downloads.dependencies == nil {
@@ -329,29 +370,19 @@ struct SettingsView: View {
     }
   }
 
-  // MARK: - General Tab
+  // MARK: - General Tab (Native macOS Grouped Form)
 
   private var generalTab: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        // Download directory
-        VStack(alignment: .leading, spacing: 8) {
-          Text("下载位置").font(.headline)
-          HStack(spacing: 10) {
-            Image(systemName: "folder.fill")
-              .foregroundStyle(fetchyAccent)
-              .font(.title3)
-            VStack(alignment: .leading, spacing: 2) {
-              Text(abbreviateHomePath(downloads.effectiveDownloadsDir.path))
-                .font(.callout.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-              Text("下载的视频、图片与 Markdown 笔记都会直接保存在此目录中。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
-            Button(savingDir ? "保存中…" : "更改目录…") {
+    Form {
+      Section {
+        LabeledContent("保存目录") {
+          HStack(spacing: 8) {
+            Text(abbreviateHomePath(downloads.effectiveDownloadsDir.path))
+              .font(.callout)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+            Button(savingDir ? "处理中…" : "更改…") {
               chooseOutputDirectory()
             }
             .disabled(savingDir)
@@ -359,123 +390,47 @@ struct SettingsView: View {
               downloads.openDownloadsFolder()
             }
           }
-          .padding(12)
-          .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .fill(Color(nsColor: .controlBackgroundColor))
-              .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-              )
-          )
+        }
+        if !dirStatusMessage.isEmpty {
+          Text(dirStatusMessage)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      } header: {
+        Text("下载位置")
+      } footer: {
+        Text("下载的视频、图片与 Markdown 笔记都会直接保存在此目录及子文件夹中。")
+      }
 
-          if !dirStatusMessage.isEmpty {
-            Text(dirStatusMessage)
-              .font(.caption)
-              .foregroundStyle(.secondary)
+      Section("内置浏览器与同步") {
+        Picker("默认搜索引擎", selection: $prefs.searchEngine) {
+          ForEach(SearchEngine.allCases) { engine in
+            Text(engine.title).tag(engine)
           }
         }
 
-        // Browser Search Engine
-        VStack(alignment: .leading, spacing: 8) {
-          Text("内置浏览器").font(.headline)
-          HStack {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("默认搜索引擎").font(.callout.weight(.medium))
-              Text("在浏览器地址栏输入关键词时使用的搜索引擎。")
-                .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Picker("", selection: $prefs.searchEngine) {
-              ForEach(SearchEngine.allCases) { engine in
-                Text(engine.title).tag(engine)
-              }
-            }
-            .labelsHidden()
-            .frame(width: 170)
-          }
-          .padding(12)
-          .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .fill(Color(nsColor: .controlBackgroundColor))
-              .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-              )
-          )
-        }
-
-        // Collections low-frequency incremental sync
-        VStack(alignment: .leading, spacing: 8) {
-          Text("收藏夹增量同步").font(.headline)
-          HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("低频定时同步").font(.callout.weight(.medium))
-              Text("带随机抖动，仅在亮屏且应用运行时按平台串行检查最新收藏。")
-                .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Picker("", selection: $prefs.collectionsAutoSync) {
-              Text("关闭 · 仅手动与启动顺手").tag("off")
-              Text("每天 1 次").tag("daily1")
-              Text("每天 2 次").tag("daily2")
-            }
-            .labelsHidden()
-            .frame(width: 196)
-          }
-          .padding(12)
-          .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .fill(Color(nsColor: .controlBackgroundColor))
-              .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-              )
-          )
-        }
-
-        // System integration toggles
-        VStack(alignment: .leading, spacing: 8) {
-          Text("桌面体验").font(.headline)
-          VStack(spacing: 0) {
-            prefToggleRow(
-              title: "智能剪贴板识别",
-              subtitle: "切回 Fetchy 窗口时，自动检测剪贴板里的支持平台链接并提示一键下载。",
-              isOn: $prefs.clipboardAutoDetect)
-            Divider().padding(.leading, 12)
-            prefToggleRow(
-              title: "后台完成通知",
-              subtitle: "当 Fetchy 在后台运行时，下载完成或失败通过系统通知横幅提醒。",
-              isOn: $prefs.notificationsEnabled)
-            Divider().padding(.leading, 12)
-            prefToggleRow(
-              title: "菜单栏常驻图标",
-              subtitle: "在 macOS 顶部菜单栏显示快捷图标，随时粘贴下载或查看进度。",
-              isOn: $prefs.menuBarEnabled)
-          }
-          .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .fill(Color(nsColor: .controlBackgroundColor))
-              .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-              )
-          )
+        Picker("收藏夹低频定时同步", selection: $prefs.collectionsAutoSync) {
+          Text("关闭 · 仅手动与启动顺手").tag("off")
+          Text("每天 1 次").tag("daily1")
+          Text("每天 2 次").tag("daily2")
         }
       }
-      .padding(20)
-    }
-  }
 
-  private func prefToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
-    Toggle(isOn: isOn) {
-      VStack(alignment: .leading, spacing: 2) {
-        Text(title).font(.callout.weight(.medium))
-        Text(subtitle).font(.caption).foregroundStyle(.secondary)
+      Section("桌面体验") {
+        Toggle("智能剪贴板识别", isOn: $prefs.clipboardAutoDetect)
+        Toggle("后台完成通知", isOn: $prefs.notificationsEnabled)
+        Toggle("菜单栏常驻图标", isOn: $prefs.menuBarEnabled)
+      }
+
+      Section("帮助") {
+        LabeledContent("快捷键") {
+          Button("查看全部快捷键 (⌘/)") {
+            showShortcuts = true
+          }
+        }
       }
     }
-    .toggleStyle(.switch)
-    .padding(12)
+    .formStyle(.grouped)
   }
 
   private func chooseOutputDirectory() {
@@ -493,334 +448,244 @@ struct SettingsView: View {
     Task {
       defer { savingDir = false }
       do {
-        try await downloads.saveOutputDir(selected)
-        dirStatusMessage = "已更新下载目录：\(abbreviateHomePath(selected.path))"
-        app.showToast("已更新下载目录", style: .success)
+        let inspection = try await downloads.inspectOutputDir(selected)
+        if inspection.sameDir {
+          dirStatusMessage = "当前已使用此下载目录。"
+          return
+        }
+        if inspection.isEmpty {
+          _ = try await downloads.changeOutputDir(selected, mode: "keep")
+          dirStatusMessage = "已更新下载目录：\(abbreviateHomePath(selected.path))"
+          app.showToast("已更新下载目录", style: .success)
+        } else {
+          pendingDirChange = (selected, inspection)
+        }
       } catch {
         dirStatusMessage = error.localizedDescription
+        app.showToast(error.localizedDescription, style: .error)
       }
     }
   }
 
-  // MARK: - Environment Health Tab
+  private func applyOutputDirChange(_ target: URL, mode: String) {
+    savingDir = true
+    dirStatusMessage = ""
+    Task {
+      defer {
+        savingDir = false
+        pendingDirChange = nil
+      }
+      do {
+        let migratedWorks = try await downloads.changeOutputDir(target, mode: mode)
+        if mode == "migrate" {
+          dirStatusMessage =
+            "已迁移至 \(abbreviateHomePath(target.path))（更新 \(migratedWorks) 条索引）"
+          app.showToast("已迁移下载目录并同步更新索引", style: .success)
+        } else {
+          dirStatusMessage =
+            "已切换新下载目录至 \(abbreviateHomePath(target.path))（旧文件保留原位）"
+          app.showToast("已更新下载目录，旧文件保留原位不断链", style: .success)
+        }
+      } catch {
+        dirStatusMessage = error.localizedDescription
+        app.showToast(error.localizedDescription, style: .error)
+      }
+    }
+  }
+
+  // MARK: - Environment & Extensions Tab (Native macOS Grouped Form)
 
   private var environmentTab: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 14) {
-        HStack {
-          VStack(alignment: .leading, spacing: 3) {
-            Text("本机下载依赖").font(.headline)
-            Text("Fetchy 通过 Node.js、yt-dlp 与 FFmpeg 完成解析、高速下载与音视频合流。")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-          }
-          Spacer()
-          Button {
-            Task {
-              runtimeManager.invalidateCache()
-              await downloads.checkDependencies(force: true)
-              await runtimeManager.refreshIntegrationStatus()
-            }
-          } label: {
-            if downloads.checkingDependencies {
-              HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("检测中…")
-              }
-            } else {
-              Label("重新检测", systemImage: "arrow.clockwise")
-            }
-          }
-          .disabled(downloads.checkingDependencies || runtimeManager.isInstalling)
-        }
-
+    Form {
+      Section {
         if let status = downloads.dependencies {
-          VStack(spacing: 8) {
-            ForEach(status.allItems) { item in
-              HStack(spacing: 12) {
-                Image(
-                  systemName: item.ok
-                    ? "checkmark.circle.fill"
-                    : (item.required ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                )
-                .font(.title3)
-                .foregroundStyle(item.ok ? Color.green : (item.required ? Color.orange : Color.secondary))
-
-                VStack(alignment: .leading, spacing: 2) {
-                  HStack(spacing: 6) {
-                    Text(item.name).font(.callout.weight(.semibold))
-                    if let ver = item.version {
-                      Text(ver)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    }
-                  }
+          ForEach(status.allItems) { item in
+            LabeledContent {
+              HStack(spacing: 8) {
+                if let ver = item.version {
+                  Text(ver)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                }
+                Text(item.ok ? "正常" : (item.required ? "未找到" : "可选"))
+                  .font(.caption.weight(.medium))
+                  .foregroundStyle(
+                    item.ok ? Color.green : (item.required ? Color.orange : Color.secondary))
+              }
+            } label: {
+              HStack(spacing: 8) {
+                Circle()
+                  .fill(item.ok ? Color.green : (item.required ? Color.orange : Color.secondary.opacity(0.4)))
+                  .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(item.name)
                   Text(item.path ?? item.subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 }
-
-                Spacer()
-
-                Text(item.ok ? "正常" : (item.required ? "未找到" : "可选"))
-                  .font(.caption.weight(.medium))
-                  .foregroundStyle(item.ok ? Color.green : (item.required ? Color.orange : Color.secondary))
               }
-              .padding(.horizontal, 12).padding(.vertical, 10)
-              .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .fill(Color(nsColor: .controlBackgroundColor))
-                  .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                      .strokeBorder(
-                        item.ok
-                          ? Color.primary.opacity(0.06)
-                          : (item.required ? Color.orange.opacity(0.35) : Color.primary.opacity(0.06)),
-                        lineWidth: 1)
-                  )
-              )
             }
           }
         } else {
-          HStack(spacing: 10) {
+          HStack(spacing: 8) {
             ProgressView().controlSize(.small)
-            Text("正在检测本机环境…").font(.callout).foregroundStyle(.secondary)
+            Text("正在检测本机组件…").foregroundStyle(.secondary)
           }
-          .frame(maxWidth: .infinity, minHeight: 140)
         }
 
-        // 1-Click Self-Bootstrapping Runtime Installer Card (zero Node/Terminal required)
-        VStack(alignment: .leading, spacing: 10) {
-          HStack {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("一键自动配置运行组件").font(.callout.weight(.semibold))
-              Text("自动下载经 SHA-256 校验的 Apple Silicon 原生组件，无需打开终端或安装 Homebrew。")
+        HStack {
+          if runtimeManager.isInstalling {
+            VStack(alignment: .leading, spacing: 4) {
+              Text(runtimeManager.statusText.isEmpty ? "正在配置运行组件…" : runtimeManager.statusText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if runtimeManager.isInstalling {
-              Button("取消") {
-                runtimeManager.cancelInstall()
-              }
-              .controlSize(.small)
-            } else if let status = downloads.dependencies, status.allReady {
-              Button("重新安装内置运行时") {
-                triggerRuntimeInstall(forceAll: true)
-              }
-              .controlSize(.small)
-            } else {
-              Button("一键安装缺失组件") {
-                triggerRuntimeInstall(forceAll: false)
-              }
-              .buttonStyle(.borderedProminent)
-              .controlSize(.small)
-            }
-          }
-
-          if runtimeManager.isInstalling {
-            VStack(alignment: .leading, spacing: 6) {
               ProgressView(value: runtimeManager.overallProgress)
                 .progressViewStyle(.linear)
-                .tint(fetchyAccent)
-              HStack {
-                Text(runtimeManager.statusText)
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-                  .lineLimit(1)
-                Spacer()
-                Text("\(Int((runtimeManager.overallProgress * 100).rounded()))%")
-                  .font(.caption.monospacedDigit())
-                  .foregroundStyle(.secondary)
+            }
+            Button("取消") { runtimeManager.cancelInstall() }
+          } else {
+            if let err = runtimeManager.lastError, !err.isEmpty {
+              Text(err).font(.caption).foregroundStyle(.orange).lineLimit(2)
+            } else if downloads.dependencies?.allReady == true {
+              Text("所有下载与音视频合流组件均已就绪").font(.caption).foregroundStyle(.secondary)
+            } else {
+              Text("自动下载经 SHA-256 校验的 Apple Silicon 原生组件").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(downloads.checkingDependencies ? "检测中…" : "重新检测") {
+              Task {
+                runtimeManager.invalidateCache()
+                await downloads.checkDependencies(force: true)
+                await runtimeManager.refreshIntegrationStatus()
               }
             }
-          } else if let err = runtimeManager.lastError, !err.isEmpty {
-            HStack(spacing: 8) {
-              Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .font(.caption)
-              Text(err)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-              Spacer()
-              Button("重试") {
-                triggerRuntimeInstall(forceAll: false)
-              }
-              .buttonStyle(.borderedProminent)
-              .controlSize(.mini)
+            .disabled(downloads.checkingDependencies || runtimeManager.isInstalling)
+
+            if downloads.dependencies?.allReady == true {
+              Button("重新安装运行时") { triggerRuntimeInstall(forceAll: true) }
+            } else {
+              Button("一键安装缺失组件") { triggerRuntimeInstall(forceAll: false) }
+                .buttonStyle(.borderedProminent)
             }
-          } else if downloads.dependencies?.allReady == true {
-            Label("所有下载与音视频合流组件均已就绪", systemImage: "checkmark.seal.fill")
-              .font(.caption)
-              .foregroundStyle(.green)
           }
         }
-        .padding(12)
-        .background(
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(Color.primary.opacity(0.035))
-            .overlay(
-              RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-            )
-        )
+      } header: {
+        Text("下载运行组件")
+      }
 
-        // 1-Click CLI & Browser Extension Integration Card
-        VStack(alignment: .leading, spacing: 10) {
-          Text("命令行与浏览器扩展").font(.headline)
-
-          VStack(spacing: 0) {
-            // Row 1: Install fetchy CLI symlink
-            VStack(alignment: .leading, spacing: 8) {
-              HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                  HStack(spacing: 6) {
-                    Text("fetchy 命令行工具").font(.callout.weight(.semibold))
-                    statusCapsule(
-                      ok: runtimeManager.cliStatus.installed,
-                      okText: "已安装",
-                      pendingText: "未安装")
-                  }
-                  Text(
-                    runtimeManager.cliStatus.installed
-                      ? "~/.local/bin/fetchy 已链接至当前应用"
-                      : "创建 ~/.local/bin/fetchy 软链接，与桌面端共享资料库与登录态。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(
-                  runtimeManager.cliStatus.pointsToCurrentBundle
-                    ? "重新安装命令行工具" : "安装 fetchy 命令行工具"
-                ) {
-                  Task { await runtimeManager.installCLISymlink() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(runtimeManager.busyIntegration)
-              }
-
-              if runtimeManager.cliStatus.installed && !runtimeManager.cliStatus.inLoginPath {
-                VStack(alignment: .leading, spacing: 5) {
-                  Text("当前登录终端 PATH 尚未包含 ~/.local/bin，可将下面一行加入 ~/.zshrc：")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                  HStack(spacing: 8) {
-                    Text(pathExportCommand)
-                      .font(.system(.caption2, design: .monospaced))
-                      .textSelection(.enabled)
-                      .padding(.horizontal, 8).padding(.vertical, 5)
-                      .frame(maxWidth: .infinity, alignment: .leading)
-                      .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                          .fill(Color(nsColor: .textBackgroundColor))
-                      )
-                    Button(copiedPathCmd ? "已复制" : "复制") {
-                      NSPasteboard.general.clearContents()
-                      NSPasteboard.general.setString(pathExportCommand, forType: .string)
-                      copiedPathCmd = true
-                      DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                        copiedPathCmd = false
-                      }
-                    }
-                    .controlSize(.mini)
-                  }
-                }
-              }
+      Section {
+        LabeledContent {
+          HStack(spacing: 8) {
+            statusText(
+              ok: runtimeManager.cliStatus.installed, okText: "已安装", pendingText: "未安装")
+            Button(
+              runtimeManager.cliStatus.pointsToCurrentBundle ? "重新安装" : "安装命令行工具"
+            ) {
+              Task { await runtimeManager.installCLISymlink() }
             }
-            .padding(12)
-
-            Divider().padding(.leading, 12)
-
-            // Row 2: 1-Click Chrome / Ego Lite Native Host Registration
-            VStack(alignment: .leading, spacing: 8) {
-              HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                  HStack(spacing: 6) {
-                    Text("Chrome / Ego Lite 浏览器扩展").font(.callout.weight(.semibold))
-                    statusCapsule(
-                      ok: runtimeManager.extensionStatus.chromeConnected,
-                      okText: "Chrome 已连接",
-                      pendingText: "Chrome 未连接")
-                    statusCapsule(
-                      ok: runtimeManager.extensionStatus.egoConnected,
-                      okText: "Ego Lite 已连接",
-                      pendingText: "Ego Lite 未连接")
-                  }
-                  Text("一键注册本地通信服务，在外部浏览器侧边栏直接调用本机高速下载引擎。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                Spacer()
-              }
-
-              HStack(spacing: 8) {
-                Button("连接 Chrome 扩展") {
-                  Task { await runtimeManager.connectBrowserExtension(browser: "chrome") }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(
-                  runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
-
-                Button("连接 Ego Lite 扩展") {
-                  Task { await runtimeManager.connectBrowserExtension(browser: "ego") }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(
-                  runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
-
-                if !runtimeManager.extensionStatus.chromeConnected
-                  || !runtimeManager.extensionStatus.egoConnected
-                {
-                  Button("一键全部连接") {
-                    Task { await runtimeManager.connectBrowserExtension(browser: "all") }
-                  }
-                  .buttonStyle(.borderedProminent)
-                  .controlSize(.small)
-                  .disabled(
-                    runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
-                }
-              }
-            }
-            .padding(12)
+            .disabled(runtimeManager.busyIntegration)
           }
-          .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .fill(Color(nsColor: .controlBackgroundColor))
-              .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-              )
-          )
+        } label: {
+          VStack(alignment: .leading, spacing: 1) {
+            Text("fetchy 命令行工具")
+            Text(
+              runtimeManager.cliStatus.installed
+                ? "~/.local/bin/fetchy 已链接至当前应用"
+                : "创建 ~/.local/bin/fetchy 软链接，与桌面端共享资料库与登录态"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          }
+        }
 
-          if !runtimeManager.integrationFeedback.isEmpty {
-            Text(runtimeManager.integrationFeedback)
+        if runtimeManager.cliStatus.installed && !runtimeManager.cliStatus.inLoginPath {
+          VStack(alignment: .leading, spacing: 6) {
+            Text("当前登录终端 PATH 尚未包含 ~/.local/bin，可将下面一行加入 ~/.zshrc：")
               .font(.caption)
               .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+              Text(pathExportCommand)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+              Spacer()
+              Button(copiedPathCmd ? "已复制" : "复制") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(pathExportCommand, forType: .string)
+                copiedPathCmd = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                  copiedPathCmd = false
+                }
+              }
+              .controlSize(.small)
+            }
           }
         }
+      } header: {
+        Text("命令行工具")
       }
-      .padding(20)
+
+      Section {
+        LabeledContent("Chrome 扩展") {
+          HStack(spacing: 8) {
+            statusText(
+              ok: runtimeManager.extensionStatus.chromeConnected,
+              okText: "已连接",
+              pendingText: "未连接")
+            Button("连接 Chrome") {
+              Task { await runtimeManager.connectBrowserExtension(browser: "chrome") }
+            }
+            .disabled(runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
+          }
+        }
+
+        LabeledContent("Ego Lite 扩展") {
+          HStack(spacing: 8) {
+            statusText(
+              ok: runtimeManager.extensionStatus.egoConnected,
+              okText: "已连接",
+              pendingText: "未连接")
+            Button("连接 Ego Lite") {
+              Task { await runtimeManager.connectBrowserExtension(browser: "ego") }
+            }
+            .disabled(runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
+          }
+        }
+
+        if !runtimeManager.extensionStatus.chromeConnected
+          || !runtimeManager.extensionStatus.egoConnected
+        {
+          HStack {
+            Text("一键注册本地通信服务，在外部浏览器侧边栏直接调用本机引擎。")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            Spacer()
+            Button("一键全部连接") {
+              Task { await runtimeManager.connectBrowserExtension(browser: "all") }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(runtimeManager.busyIntegration || downloads.dependencies?.node.ok == false)
+          }
+        }
+
+        if !runtimeManager.integrationFeedback.isEmpty {
+          Text(runtimeManager.integrationFeedback)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      } header: {
+        Text("浏览器扩展")
+      }
     }
+    .formStyle(.grouped)
   }
 
-  @ViewBuilder private func statusCapsule(ok: Bool, okText: String, pendingText: String)
-    -> some View
-  {
+  @ViewBuilder
+  private func statusText(ok: Bool, okText: String, pendingText: String) -> some View {
     Text(ok ? okText : pendingText)
-      .font(.caption2.weight(.medium))
+      .font(.caption.weight(.medium))
       .foregroundStyle(ok ? Color.green : Color.secondary)
-      .padding(.horizontal, 6).padding(.vertical, 1)
-      .background(
-        Capsule().fill(ok ? Color.green.opacity(0.12) : Color.primary.opacity(0.06))
-      )
   }
 
   private func triggerRuntimeInstall(forceAll: Bool) {
@@ -833,59 +698,110 @@ struct SettingsView: View {
       app.showToast("运行组件已安装就绪", style: .success)
     }
   }
+}
 
-  // MARK: - Shortcuts Tab
+// MARK: - Two-Path Output Directory Change Confirmation Sheet
 
-  private var shortcutsTab: some View {
-    let items: [(key: String, desc: String)] = [
-      ("⌘1 / ⌘2 / ⌘3 / ⌘4", "切换 下载 / 收藏夹 / 浏览器 / 账号"),
-      ("⌘V", "在下载页直接粘贴剪贴板链接并加入下载"),
-      ("Space", "快速查看选中的下载或收藏条目"),
-      ("⌘I", "显示 / 隐藏右侧详情检查器"),
-      ("⌘F", "搜索下载或收藏内容 / 浏览器页内查找"),
-      ("⌘,", "打开 Fetchy 设置"),
-      ("⌘O", "导入收藏清单 (JSON)"),
-      ("⌘L", "聚焦浏览器地址栏"),
-      ("⌘R", "重新加载当前网页"),
-      ("⌘\\", "展开 / 收起浏览器右侧媒体嗅探栏"),
-      ("⌘[ / ⌘]", "浏览器后退 / 前进"),
-      ("⌘+ / ⌘- / ⌘0", "放大 / 缩小 / 重置网页缩放"),
-      ("⇧⌘H", "回到浏览器起始页"),
-      ("Delete", "将选中的下载条目移到废纸篓"),
-    ]
+private struct OutputDirChangeSheet: View {
+  let inspection: OutputDirInspection
+  let busy: Bool
+  let onCancel: () -> Void
+  let onChooseMode: (String) -> Void
 
-    return ScrollView {
-      VStack(spacing: 0) {
-        ForEach(Array(items.enumerated()), id: \.offset) { index, row in
-          HStack {
-            Text(row.desc)
-              .font(.callout)
-            Spacer()
-            Text(row.key)
-              .font(.system(.caption, design: .monospaced).weight(.semibold))
+  private var migrateDisabledReason: String? {
+    if inspection.hasActiveDownloads {
+      return "当前有进行中的下载任务，无法整库迁移。"
+    }
+    if inspection.isNested {
+      return "新旧目录存在嵌套包含关系，无法整库迁移。"
+    }
+    return nil
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      HStack(spacing: 12) {
+        FetchyDuotoneIcon(name: .folderOpen, size: 28, color: fetchyAccent)
+        VStack(alignment: .leading, spacing: 3) {
+          Text("更改默认下载目录").font(.headline)
+          Text(
+            "原目录包含 \(inspection.fileCount) 个文件、\(inspection.subfolderCount) 个子文件夹（索引 \(inspection.indexedWorkCount) 项）。请选择如何处理现有内容："
+          )
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        HStack {
+          Text("原目录").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
+          Text(abbreviateHomePath(inspection.currentDir))
+            .font(.caption.monospaced())
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        HStack {
+          Text("新目录").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
+          Text(abbreviateHomePath(inspection.targetDir))
+            .font(.caption.monospaced())
+            .foregroundStyle(fetchyAccent)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+      }
+      .padding(10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .fill(FetchyTheme.subtleSurface)
+      )
+
+      VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("仅对新下载生效（推荐）").font(.callout.weight(.semibold))
+          Text("旧文件保留在原目录不动，仍可在「全部下载」中搜索、快速查看和在访达中定位；侧栏子文件夹树切换为展示新目录。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Divider()
+
+        VStack(alignment: .leading, spacing: 4) {
+          Text("迁移现有文件与子文件夹到新目录").font(.callout.weight(.semibold))
+          if let reason = migrateDisabledReason {
+            Text(reason)
+              .font(.caption)
+              .foregroundStyle(.orange)
+          } else {
+            Text("同卷原子移动、跨卷校验复制，并在数据库事务内同步更新所有作品路径。")
+              .font(.caption)
               .foregroundStyle(.secondary)
-              .padding(.horizontal, 8).padding(.vertical, 3)
-              .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                  .fill(Color.primary.opacity(0.07))
-              )
-          }
-          .padding(.horizontal, 14).padding(.vertical, 9)
-          if index + 1 < items.count {
-            Divider().padding(.leading, 14)
+              .fixedSize(horizontal: false, vertical: true)
           }
         }
       }
-      .background(
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .fill(Color(nsColor: .controlBackgroundColor))
-          .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-          )
-      )
-      .padding(20)
+
+      HStack {
+        Button("取消", action: onCancel)
+          .keyboardShortcut(.cancelAction)
+          .disabled(busy)
+        Spacer()
+        Button("迁移全部文件并切换") {
+          onChooseMode("migrate")
+        }
+        .disabled(busy || migrateDisabledReason != nil)
+        Button("仅对新下载生效") {
+          onChooseMode("keep")
+        }
+        .buttonStyle(.borderedProminent)
+        .keyboardShortcut(.defaultAction)
+        .disabled(busy)
+      }
     }
+    .padding(22)
+    .frame(width: 500)
   }
 }
 

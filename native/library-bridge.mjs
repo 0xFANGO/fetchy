@@ -4,19 +4,28 @@ import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {
 	cancelQueuedLibraryItem,
+	createDownloadFolder,
+	deleteDownloadFolder,
 	dismissFailedLibraryItems,
 	getLibraryTask,
 	isEmptyPartialShell,
 	libraryRoot,
+	listDownloadFolders,
 	listLibraryTasks,
 	listRecoverableNativeTasks,
 	markLibraryTaskInterrupted,
 	markLibraryTaskQueued,
+	matchesLocalFolderFilter,
+	moveLibraryWorksToFolder,
+	normalizeRelativeFolder,
 	prepareLibraryTask,
 	removeLibraryWorks,
+	renameDownloadFolder,
 	renameLibraryWork,
+	resolveDownloadTargetDir,
 	runLibraryTask,
 	searchLibrary,
+	workLocalFolder,
 } from '../src/library/index.mjs';
 import {
 	clearSyncCircuitBreaker,
@@ -395,7 +404,15 @@ const STATE_PUSH_INTERVAL_MS = 200;
 export class LibraryBridge {
 	constructor(
 		directory,
-		{session, getOutputDir, readOutputDir, engineOptions, onState, onCollectionsState} = {},
+		{
+			session,
+			getOutputDir,
+			readOutputDir,
+			hasActiveDownloads,
+			engineOptions,
+			onState,
+			onCollectionsState,
+		} = {},
 	) {
 		this.directory = directory;
 		this.engineOptions = engineOptions ?? {};
@@ -405,6 +422,10 @@ export class LibraryBridge {
 		};
 		this.getOutputDir = getOutputDir ?? null;
 		this.readOutputDir = readOutputDir ?? null;
+		this.hasActiveDownloads =
+			typeof hasActiveDownloads === 'function'
+				? hasActiveDownloads
+				: () => this.active.size + this.preparing + this.urlDownloads.size > 0;
 		this.onState = typeof onState === 'function' ? onState : null;
 		this.onCollectionsState = typeof onCollectionsState === 'function' ? onCollectionsState : null;
 		this.active = new Map();
@@ -940,7 +961,12 @@ export class LibraryBridge {
 		this.urlDownloads.set(id, state);
 		this.urlFailures.delete(key);
 		this.scheduleStatePush({immediate: true});
-		const outputDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
+		const baseOutputDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
+		const targetSubfolder = normalizeRelativeFolder(params?.subfolder ?? '');
+		const outputDir = targetSubfolder
+			? await resolveDownloadTargetDir(baseOutputDir, targetSubfolder)
+			: baseOutputDir;
+		state.folder = targetSubfolder;
 		const run = async () => {
 			try {
 				const {getOne} = await import('../bin/get.mjs');
@@ -1165,12 +1191,31 @@ export class LibraryBridge {
 			case 'librarySearch': {
 				const rawFilters =
 					params.filters && typeof params.filters === 'object' ? params.filters : {};
-				const {limit: filterLimit, sort: filterSort, kind, ...dbFilters} = rawFilters;
+				const {
+					limit: filterLimit,
+					sort: filterSort,
+					kind,
+					localFolder: filterLocalFolder,
+					...dbFilters
+				} = rawFilters;
+				const localFolder =
+					typeof params.localFolder === 'string'
+						? params.localFolder
+						: typeof filterLocalFolder === 'string'
+							? filterLocalFolder
+							: '';
+				const baseOutputDir = await this.readConfiguredOutputDir();
+				const baseOutputReal = await import('node:fs/promises').then(({realpath}) =>
+					realpath(baseOutputDir).catch(() => path.resolve(baseOutputDir)),
+				);
 				const results = (await searchLibrary(dbFilters, this.options)).filter(
 					(w) => !isEmptyPartialShell(w),
 				);
 				const root = libraryRoot(this.options);
 				const matched = results.filter((work) => {
+					if (localFolder && !matchesLocalFolderFilter(work, localFolder, baseOutputReal)) {
+						return false;
+					}
 					const k = desktopKind(work);
 					if (!kind) return true;
 					if (kind === 'video') return k === 'video' || k === 'audio';
@@ -1243,6 +1288,7 @@ export class LibraryBridge {
 							filepath,
 							primaryFile: primaryFileFor(root, work),
 							savedDir: work.savedDir ?? null,
+							localFolder: workLocalFolder(work, baseOutputReal),
 							status,
 							sourceUrl,
 							kind: desktopKind({kind: workKind, platform, bodyFormat, attachments}),
@@ -1275,6 +1321,75 @@ export class LibraryBridge {
 					platforms: {...dbSummary.platforms},
 					folders: {...dbSummary.folders},
 				};
+			}
+			case 'libraryFolders': {
+				const outputDir = await this.readConfiguredOutputDir();
+				return listDownloadFolders(outputDir, this.options);
+			}
+			case 'libraryFolderCreate': {
+				const outputDir = (await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+				const res = await createDownloadFolder(
+					outputDir,
+					{
+						parent: typeof params.parent === 'string' ? params.parent : '',
+						name: params.name,
+					},
+					this.options,
+				);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return res;
+			}
+			case 'libraryFolderRename': {
+				if (this.hasActiveDownloads()) {
+					throw new EngineError('busy', '当前有进行中的下载任务，请等待完成后再重命名子文件夹。');
+				}
+				const outputDir = (await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+				const res = await renameDownloadFolder(
+					outputDir,
+					{folderPath: params.path, newName: params.newName},
+					this.options,
+				);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return res;
+			}
+			case 'libraryFolderDelete': {
+				if (this.hasActiveDownloads()) {
+					throw new EngineError('busy', '当前有进行中的下载任务，请等待完成后再删除子文件夹。');
+				}
+				const outputDir = (await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+				const res = await deleteDownloadFolder(
+					outputDir,
+					{
+						folderPath: params.path,
+						mode: params.mode === 'trash' ? 'trash' : 'move_to_root',
+					},
+					this.options,
+				);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return res;
+			}
+			case 'libraryMoveWorks': {
+				const keys = Array.isArray(params.keys) ? params.keys : [];
+				const activeKeys = new Set([
+					...[...this.liveItems.values()].map((i) => i.key),
+					...[...this.urlDownloads.values()].map((i) => i.key),
+				]);
+				if (keys.some((k) => activeKeys.has(k))) {
+					throw new EngineError('busy', '选中的条目正在下载中，请等待完成后再移动。');
+				}
+				const outputDir = (await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+				const res = await moveLibraryWorksToFolder(
+					outputDir,
+					keys,
+					typeof params.targetFolder === 'string' ? params.targetFolder : '',
+					this.options,
+				);
+				this.markDirty();
+				this.scheduleStatePush({immediate: true});
+				return res;
 			}
 			case 'libraryRemove': {
 				const res = await removeLibraryWorks(params.keys, this.options);
@@ -1368,10 +1483,12 @@ export class LibraryBridge {
 							/* prepareLibraryTask reports invalid entries */
 						}
 					}
+					const targetSubfolder = normalizeRelativeFolder(params.subfolder ?? '');
 					const task = await prepareLibraryTask(manifest, {
 						...this.options,
 						selected,
 						nativeQueue: true,
+						subfolder: targetSubfolder || undefined,
 						deferAttachment: transfers.deferAttachment,
 					});
 					this.recentStarts.set(fp, {taskId: task.id, createdAt: Date.now()});
@@ -1579,6 +1696,7 @@ export class LibraryBridge {
 					url: item.sourceUrl,
 					title: item.title || undefined,
 					kind: item.kind === 'audio' ? 'audio' : 'video',
+					subfolder: typeof params.subfolder === 'string' ? params.subfolder : undefined,
 				});
 			}
 			default:
