@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {runCollectionsCommand} from '../bin/collections.mjs';
+import {COLLECTIONS_HELP, runCollectionsCommand} from '../bin/collections.mjs';
 import {NativeController} from '../native/controller.mjs';
 import {startServer} from '../native/server.mjs';
 import {
@@ -36,7 +36,6 @@ import {
 	syncYoutubePlaylistCollections,
 	updateCollectionItemNotes,
 } from '../src/library/collections.mjs';
-import {COLLECTIONS_HELP, runCollectionsCommand} from '../bin/collections.mjs';
 import {connectNative, requestNative} from '../native/client.mjs';
 import {MessageDecoder} from '../native/protocol.mjs';
 import {importLibrary} from '../src/library/index.mjs';
