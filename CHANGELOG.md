@@ -4,6 +4,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
 ### Added
 
 - Added real-disk download subfolders inside your download folder: create, rename, and delete subfolders (move files back to the root or send to Trash), organize items by dragging onto sidebar folders or via the right-click **Move to…** menu, and download directly into the active subfolder from Downloads or the built-in browser.
@@ -160,7 +162,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 - CLI and Node API for single-video downloads from YouTube, Bilibili,
   Xiaohongshu and Douyin, with MP4 validation.
 
-[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.7.0...main
+[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.8.0...main
+[0.8.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.8.0
 [0.7.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.7.0
 [0.6.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.6.0
 [0.5.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.5.0
