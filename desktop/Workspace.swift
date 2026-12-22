@@ -2743,7 +2743,10 @@ private struct SidebarPrimaryRow: View {
       .padding(.vertical, 6.5)
       .background(
         RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .fill(selected ? FetchyTheme.selectionFill : (hovering ? FetchyTheme.hoverSurface : .clear))
+          .fill(
+            selected
+              ? FetchyTheme.secondarySelectionFill
+              : (hovering ? FetchyTheme.hoverSurface : .clear))
       )
       .contentShape(Rectangle())
     }

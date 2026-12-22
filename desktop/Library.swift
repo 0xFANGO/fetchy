@@ -196,8 +196,8 @@ private struct EntryListRow: View {
 
         HStack(spacing: 6) {
           Text(platformName(entry.platform))
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(fetchyAccent)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
 
           Text("· \(kindDetail)")
             .font(.caption)
@@ -674,14 +674,20 @@ struct DownloadsHomePane: View {
           } label: {
             Text(item.title)
               .font(.caption.weight(active ? .semibold : .regular))
-              .foregroundStyle(active ? fetchyAccent : .secondary)
+              .foregroundStyle(active ? Color.primary : .secondary)
               .padding(.horizontal, 10)
               .padding(.vertical, 4.5)
               .background(
-                Capsule().fill(active ? FetchyTheme.selectionFill : Color.clear)
+                Capsule().fill(active ? FetchyTheme.elevatedSurface : Color.clear)
               )
+              .overlay {
+                if active {
+                  Capsule().strokeBorder(FetchyTheme.hairline, lineWidth: 0.5)
+                }
+              }
           }
           .buttonStyle(.plain)
+          .focusEffectDisabled()
         }
       }
       .padding(2)
