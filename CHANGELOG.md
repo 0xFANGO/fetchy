@@ -4,6 +4,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-22
+
 ### Changed
 
 - Restored the Sunny Glass Deck macOS application icon and brand assets.
@@ -167,7 +169,8 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 - CLI and Node API for single-video downloads from YouTube, Bilibili,
   Xiaohongshu and Douyin, with MP4 validation.
 
-[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.8.0...main
+[Unreleased]: https://github.com/0xFANGO/fetchy/compare/v0.8.1...main
+[0.8.1]: https://github.com/0xFANGO/fetchy/releases/tag/v0.8.1
 [0.8.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.8.0
 [0.7.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.7.0
 [0.6.0]: https://github.com/0xFANGO/fetchy/releases/tag/v0.6.0
