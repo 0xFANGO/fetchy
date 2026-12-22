@@ -5,16 +5,11 @@ import UniformTypeIdentifiers
 
 // MARK: - Adaptive Semantic Brand & Surface System
 
-/// Dynamic Fetchy vermilion accent: rich terracotta (#C94227) in Light Mode,
-/// luminous coral-vermilion (#F06449) in Dark Mode for crisp WCAG legibility.
-let fetchyAccentNSColor = NSColor(name: NSColor.Name("FetchyAccent")) { appearance in
-  let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-  return isDark
-    ? NSColor(srgbRed: 0.941, green: 0.392, blue: 0.286, alpha: 1.0)
-    : NSColor(srgbRed: 0.788, green: 0.259, blue: 0.153, alpha: 1.0)
-}
+/// Follows the native macOS system accent color (clean Apple Blue by default,
+/// adapting automatically to the user's System Settings appearance & accent).
+let fetchyAccentNSColor: NSColor = .controlAccentColor
 
-let fetchyAccent = Color(nsColor: fetchyAccentNSColor)
+let fetchyAccent = Color.accentColor
 
 enum FetchyTheme {
   static let cardCornerRadius: CGFloat = 10

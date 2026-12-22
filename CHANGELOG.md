@@ -4,6 +4,11 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+### Changed
+
+- Restored the Sunny Glass Deck macOS application icon and brand assets.
+- Switched the desktop accent color from terracotta red to the native macOS system accent color (`Color.accentColor`) and subdued repeated platform labels, filter pills, and sidebar highlights to neutral macOS surfaces.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

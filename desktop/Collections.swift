@@ -2774,11 +2774,11 @@ private struct CollectionGridCard: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 6) {
         Text("\(platformName(item.platform)) · \(item.kindLabel)")
-          .font(.system(size: 10, weight: .semibold))
-          .foregroundStyle(fetchyAccent)
+          .font(.system(size: 10, weight: .medium))
+          .foregroundStyle(.secondary)
           .padding(.horizontal, 7)
           .padding(.vertical, 2.5)
-          .background(Capsule().fill(fetchyAccent.opacity(0.11)))
+          .background(Capsule().fill(FetchyTheme.subtleSurface))
 
         Spacer()
 
@@ -2888,11 +2888,11 @@ private struct CollectionListRow: View {
 
         HStack(spacing: 6) {
           Text(platformName(item.platform))
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(fetchyAccent)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
-            .background(Capsule().fill(fetchyAccent.opacity(0.12)))
+            .background(Capsule().fill(FetchyTheme.subtleSurface))
 
           if !item.displayAuthor.isEmpty {
             Text(item.displayAuthor)

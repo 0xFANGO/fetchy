@@ -228,11 +228,23 @@ func withAppKitText(_ ctx: CGContext, _ body: () -> Void) {
 	NSGraphicsContext.restoreGraphicsState()
 }
 
-// MARK: - Icon Renderer ("Vermilion Archival Bookmark" — Apple-Minimalist Lacquer & Ivory)
+// MARK: - Icon Renderer ("Sunny Glass Deck")
 
 enum IconFraming {
 	case macOS
 	case browserExtension
+}
+
+func sparklePath(center: CGPoint, radius r: CGFloat) -> CGPath {
+	let p = CGMutablePath()
+	let k = r * 0.24
+	p.move(to: CGPoint(x: center.x, y: center.y - r))
+	p.addQuadCurve(to: CGPoint(x: center.x + r, y: center.y), control: CGPoint(x: center.x + k, y: center.y - k))
+	p.addQuadCurve(to: CGPoint(x: center.x, y: center.y + r), control: CGPoint(x: center.x + k, y: center.y + k))
+	p.addQuadCurve(to: CGPoint(x: center.x - r, y: center.y), control: CGPoint(x: center.x - k, y: center.y + k))
+	p.addQuadCurve(to: CGPoint(x: center.x, y: center.y - r), control: CGPoint(x: center.x - k, y: center.y - k))
+	p.closeSubpath()
+	return p
 }
 
 func drawFetchyIcon(
@@ -271,193 +283,277 @@ func drawFetchyIcon(
 	ctx.scaleBy(x: globalScale, y: globalScale)
 	let squircle = continuousSquirclePath(in: squircleRect, cornerRadius: squircleRadius)
 
-	// 1. Dual-layer Apple HIG Dock elevation shadows beneath the vermilion squircle.
+	// 1. Dual-layer Dock elevation shadows beneath the porcelain squircle.
 	if framing == .macOS {
 		ctx.saveGState()
-		ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 34, color: rgba(110, 22, 12, 0.28))
+		ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 32, color: rgba(34, 24, 20, 0.22))
 		ctx.addPath(squircle)
-		ctx.setFillColor(cgColor(tokens.palette.vermilion.body))
+		ctx.setFillColor(rgba(255, 253, 249, 1.0))
 		ctx.fillPath()
 		ctx.restoreGState()
 
 		ctx.saveGState()
-		ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 8, color: rgba(40, 12, 8, 0.16))
+		ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 8, color: rgba(34, 24, 20, 0.12))
 		ctx.addPath(squircle)
-		ctx.setFillColor(cgColor(tokens.palette.vermilion.body))
+		ctx.setFillColor(rgba(255, 253, 249, 1.0))
 		ctx.fillPath()
 		ctx.restoreGState()
 	}
 
-	// 2. Clipped luminous vermilion studio lacquer tile.
+	// 2. Clipped luminous porcelain tile + soft pastel ambient reflection.
 	ctx.saveGState()
 	ctx.addPath(squircle)
 	ctx.clip()
 
-	let lacquerGrad = linearGradient([
-		(0.0, cgColor(tokens.palette.vermilion.specular)),
-		(0.48, cgColor(tokens.palette.vermilion.body)),
-		(1.0, cgColor(tokens.palette.vermilion.fold)),
+	let baseGrad = linearGradient([
+		(0.0, rgba(255, 255, 255, 1.0)),
+		(0.56, rgba(252, 247, 241, 1.0)),
+		(1.0, rgba(243, 234, 225, 1.0)),
 	])
 	ctx.drawLinearGradient(
-		lacquerGrad,
+		baseGrad,
 		start: CGPoint(x: master * 0.5, y: squircleRect.minY),
 		end: CGPoint(x: master * 0.5, y: squircleRect.maxY),
 		options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
 	)
 
 	if !isSmall {
-		// Overhead soft studio key light (r0 = 0, zero banding/artifacts)
-		let topKeyLight = linearGradient([
-			(0.0, rgba(255, 222, 196, 0.34)),
-			(0.55, rgba(255, 168, 130, 0.08)),
-			(1.0, rgba(255, 168, 130, 0.0)),
+		// Soft colored ambient light bleed onto porcelain surface (always r0 = 0!)
+		let coralWash = linearGradient([(0.0, rgba(255, 108, 84, 0.16)), (1.0, rgba(255, 108, 84, 0.0))])
+		ctx.drawRadialGradient(coralWash, startCenter: CGPoint(x: 512, y: 580), startRadius: 0, endCenter: CGPoint(x: 512, y: 580), endRadius: 380, options: [.drawsAfterEndLocation])
+
+		let skyWash = linearGradient([(0.0, rgba(74, 174, 255, 0.14)), (1.0, rgba(74, 174, 255, 0.0))])
+		ctx.drawRadialGradient(skyWash, startCenter: CGPoint(x: 330, y: 410), startRadius: 0, endCenter: CGPoint(x: 330, y: 410), endRadius: 300, options: [.drawsAfterEndLocation])
+
+		let goldWash = linearGradient([(0.0, rgba(255, 198, 66, 0.16)), (1.0, rgba(255, 198, 66, 0.0))])
+		ctx.drawRadialGradient(goldWash, startCenter: CGPoint(x: 696, y: 420), startRadius: 0, endCenter: CGPoint(x: 696, y: 420), endRadius: 300, options: [.drawsAfterEndLocation])
+	}
+
+	// Transform around icon center for browser extension scaling.
+	ctx.saveGState()
+	ctx.translateBy(x: master * 0.5, y: master * 0.5)
+	ctx.scaleBy(x: contentScale, y: contentScale)
+	ctx.translateBy(x: -master * 0.5, y: -master * 0.5)
+
+	// Helper to draw a sculpted luminous glass card in top-left coords.
+	func drawGlassCard(
+		center: CGPoint,
+		width w: CGFloat,
+		height h: CGFloat,
+		angleDeg: CGFloat,
+		radius: CGFloat,
+		stops: [(CGFloat, CGColor)],
+		shadowColor: CGColor,
+		shadowBlur: CGFloat,
+		shadowOffsetY: CGFloat,
+		drawInside: ((CGContext, CGRect) -> Void)? = nil
+	) {
+		ctx.saveGState()
+		ctx.translateBy(x: center.x, y: center.y)
+		ctx.rotate(by: angleDeg * .pi / 180.0)
+		let r = CGRect(x: -w * 0.5, y: -h * 0.5, width: w, height: h)
+		let p = continuousSquirclePath(in: r, cornerRadius: radius)
+
+		// Colored diffused drop shadow
+		ctx.saveGState()
+		ctx.setShadow(offset: CGSize(width: 0, height: shadowOffsetY), blur: shadowBlur, color: shadowColor)
+		ctx.addPath(p)
+		ctx.setFillColor(stops[min(1, stops.count - 1)].1)
+		ctx.fillPath()
+		ctx.restoreGState()
+
+		// Clipped card body
+		ctx.saveGState()
+		ctx.addPath(p)
+		ctx.clip()
+		let g = linearGradient(stops)
+		ctx.drawLinearGradient(
+			g,
+			start: CGPoint(x: -w * 0.30, y: -h * 0.50),
+			end: CGPoint(x: w * 0.30, y: h * 0.50),
+			options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+		)
+
+		// Luminous top-left studio glass reflection (r0 = 0, zero artifacts)
+		let sheen = linearGradient([
+			(0.0, rgba(255, 255, 255, 0.38)),
+			(0.55, rgba(255, 255, 255, 0.10)),
+			(1.0, rgba(255, 255, 255, 0.0)),
 		])
 		ctx.drawRadialGradient(
-			topKeyLight,
-			startCenter: CGPoint(x: master * 0.5, y: squircleRect.minY + 40),
+			sheen,
+			startCenter: CGPoint(x: -w * 0.24, y: -h * 0.34),
 			startRadius: 0,
-			endCenter: CGPoint(x: master * 0.5, y: squircleRect.minY + 120),
-			endRadius: 560,
+			endCenter: CGPoint(x: -w * 0.24, y: -h * 0.34),
+			endRadius: w * 0.85,
 			options: [.drawsAfterEndLocation]
 		)
 
-		// Deep subtle lower edge vignette for sculptural roundness
-		let bottomDepth = linearGradient([
-			(0.0, rgba(96, 14, 10, 0.0)),
-			(1.0, rgba(96, 14, 10, 0.22)),
-		])
-		ctx.drawLinearGradient(
-			bottomDepth,
-			start: CGPoint(x: master * 0.5, y: squircleRect.maxY - 220),
-			end: CGPoint(x: master * 0.5, y: squircleRect.maxY),
-			options: []
-		)
-	}
+		drawInside?(ctx, r)
+		ctx.restoreGState()
 
-	// Transform around icon center for optical scaling & extension framing.
-	ctx.saveGState()
-	ctx.translateBy(x: master * 0.5, y: master * 0.5)
-	let opticalBoost: CGFloat = isSmall ? 1.07 : 1.0
-	ctx.scaleBy(x: contentScale * opticalBoost, y: contentScale * opticalBoost)
-	ctx.translateBy(x: -master * 0.5, y: -master * 0.5)
-
-	// 3. Single Hero Mark: Sculpted Frosted-Ivory Archival Bookmark Ribbon
-	let rib = spec.ribbon
-	let ribRect = CGRect(x: rib.x, y: rib.y, width: rib.width, height: rib.height)
-	let ribPath = ribbonPath(
-		rect: ribRect,
-		notchDepth: CGFloat(rib.notchDepth),
-		topRadius: CGFloat(rib.topCornerRadius),
-		notchRadius: CGFloat(rib.notchCornerRadius)
-	)
-
-	// Warm crimson elevation shadow beneath ivory bookmark
-	ctx.saveGState()
-	ctx.setShadow(
-		offset: CGSize(width: 0, height: isSmall ? -10 : -20),
-		blur: isSmall ? 18 : 38,
-		color: rgba(112, 18, 12, 0.44)
-	)
-	ctx.addPath(ribPath)
-	ctx.setFillColor(cgColor(tokens.palette.ivory.top))
-	ctx.fillPath()
-	ctx.restoreGState()
-
-	// Contact shadow for razor-sharp edge separation
-	if !isSmall {
+		// Crisp inner glass rim highlight
 		ctx.saveGState()
-		ctx.setShadow(
-			offset: CGSize(width: 0, height: -4),
-			blur: 8,
-			color: rgba(96, 16, 10, 0.24)
-		)
-		ctx.addPath(ribPath)
-		ctx.setFillColor(cgColor(tokens.palette.ivory.top))
-		ctx.fillPath()
+		ctx.addPath(p)
+		ctx.setStrokeColor(rgba(255, 255, 255, isSmall ? 0.42 : 0.56))
+		ctx.setLineWidth(isSmall ? 6.0 : 3.5)
+		ctx.strokePath()
+		ctx.restoreGState()
+
 		ctx.restoreGState()
 	}
 
-	// Clipped ivory porcelain gradient fill
-	ctx.saveGState()
-	ctx.addPath(ribPath)
-	ctx.clip()
-	let ivoryGrad = linearGradient([
-		(0.0, cgColor(tokens.palette.ivory.top)),
-		(0.65, rgba(253, 248, 243, 1.0)),
-		(1.0, cgColor(tokens.palette.ivory.bottom)),
-	])
-	ctx.drawLinearGradient(
-		ivoryGrad,
-		start: CGPoint(x: master * 0.5, y: ribRect.minY),
-		end: CGPoint(x: master * 0.5, y: ribRect.maxY),
-		options: []
-	)
-	ctx.restoreGState()
+	// 3. Back-left Sky-Cyan Glass Card (Photos & Media)
+	drawGlassCard(
+		center: CGPoint(x: isSmall ? 372 : 374, y: isSmall ? 482 : 476),
+		width: isSmall ? 336 : 320,
+		height: isSmall ? 392 : 376,
+		angleDeg: -14.5,
+		radius: 66,
+		stops: [
+			(0.0, rgba(122, 208, 255, 0.96)),
+			(0.52, rgba(60, 152, 255, 0.98)),
+			(1.0, rgba(40, 110, 242, 1.0)),
+		],
+		shadowColor: rgba(42, 114, 242, 0.30),
+		shadowBlur: isSmall ? 18 : 34,
+		shadowOffsetY: isSmall ? -8 : -16
+	) { c, r in
+		if !isSmall {
+			// Crisp glossy gallery sun dot top-left
+			c.setFillColor(rgba(255, 255, 255, 0.34))
+			c.fillEllipse(in: CGRect(x: r.minX + 46, y: r.minY + 52, width: 46, height: 46))
+		}
+	}
 
-	// Subtle top-edge white rim highlight on the sculpted bookmark
-	ctx.saveGState()
-	ctx.addPath(ribPath)
-	ctx.setStrokeColor(rgba(255, 255, 255, isSmall ? 0.55 : 0.85))
-	ctx.setLineWidth(isSmall ? 5.0 : 3.0)
-	ctx.strokePath()
-	ctx.restoreGState()
+	// 4. Back-right Mango-Gold Glass Card (Posts, Articles & Collections)
+	drawGlassCard(
+		center: CGPoint(x: isSmall ? 654 : 652, y: isSmall ? 488 : 482),
+		width: isSmall ? 336 : 320,
+		height: isSmall ? 392 : 376,
+		angleDeg: 14.5,
+		radius: 66,
+		stops: [
+			(0.0, rgba(255, 226, 106, 0.98)),
+			(0.52, rgba(255, 174, 52, 0.99)),
+			(1.0, rgba(255, 132, 36, 1.0)),
+		],
+		shadowColor: rgba(242, 132, 24, 0.30),
+		shadowBlur: isSmall ? 18 : 34,
+		shadowOffsetY: isSmall ? -8 : -16
+	) { c, r in
+		if !isSmall {
+			// Subtle crisp editorial post lines top-right
+			c.setFillColor(rgba(255, 255, 255, 0.40))
+			let l1 = continuousSquirclePath(in: CGRect(x: r.maxX - 132, y: r.minY + 62, width: 84, height: 18), cornerRadius: 9)
+			let l2 = continuousSquirclePath(in: CGRect(x: r.maxX - 108, y: r.minY + 94, width: 60, height: 16), cornerRadius: 8)
+			c.addPath(l1)
+			c.fillPath()
+			c.addPath(l2)
+			c.fillPath()
+		}
+	}
 
-	// 4. Precision-Carved Vermilion Play Prism inside the Bookmark
-	let play = spec.play
-	let playScale: CGFloat = isSmall ? CGFloat(play.smallScale) : 1.0
-	let playPath = playPrismPath(
-		centerX: master * 0.5 + CGFloat(play.opticalOffsetX) * playScale,
-		centerY: CGFloat(play.centerY),
-		width: CGFloat(play.width) * playScale,
-		height: CGFloat(play.height) * playScale,
-		cornerRadius: CGFloat(play.cornerRadius) * playScale
-	)
+	// 5. Front Hero Coral-to-Berry Glass Card (Video Play + Joyful Save Smile-Tray)
+	let heroW: CGFloat = isSmall ? 452 : 422
+	let heroH: CGFloat = isSmall ? 464 : 440
+	drawGlassCard(
+		center: CGPoint(x: 512, y: isSmall ? 548 : 548),
+		width: heroW,
+		height: heroH,
+		angleDeg: 2.2,
+		radius: isSmall ? 96 : 88,
+		stops: [
+			(0.0, rgba(255, 134, 92, 1.0)),
+			(0.48, rgba(255, 82, 72, 1.0)),
+			(1.0, rgba(232, 44, 92, 1.0)),
+		],
+		shadowColor: rgba(232, 54, 72, 0.42),
+		shadowBlur: isSmall ? 24 : 44,
+		shadowOffsetY: isSmall ? -12 : -22
+	) { c, r in
+		// Warm amber bounce light at bottom of coral card (r0 = 0!)
+		let warmBounce = linearGradient([
+			(0.0, rgba(255, 214, 142, 0.34)),
+			(1.0, rgba(255, 214, 142, 0.0)),
+		])
+		c.drawRadialGradient(
+			warmBounce,
+			startCenter: CGPoint(x: 24, y: r.height * 0.36),
+			startRadius: 0,
+			endCenter: CGPoint(x: 24, y: r.height * 0.36),
+			endRadius: 230,
+			options: [.drawsAfterEndLocation]
+		)
 
-	// Subtle engraved inner glow / crisp vermilion gradient fill
-	ctx.saveGState()
-	ctx.addPath(playPath)
-	ctx.clip()
-	let playGrad = linearGradient([
-		(0.0, cgColor(tokens.palette.vermilion.specular)),
-		(0.55, cgColor(tokens.palette.vermilion.body)),
-		(1.0, cgColor(tokens.palette.vermilion.fold)),
-	])
-	ctx.drawLinearGradient(
-		playGrad,
-		start: CGPoint(x: master * 0.5, y: CGFloat(play.centerY) - CGFloat(play.height) * 0.55),
-		end: CGPoint(x: master * 0.5, y: CGFloat(play.centerY) + CGFloat(play.height) * 0.55),
-		options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-	)
-	ctx.restoreGState()
+		// Optically centered carved white Play Prism
+		let playScale: CGFloat = isSmall ? 1.16 : 1.0
+		let playPath = playPrismPath(
+			centerX: 12 * playScale,
+			centerY: -26,
+			width: 174 * playScale,
+			height: 194 * playScale,
+			cornerRadius: 28 * playScale
+		)
+		c.saveGState()
+		c.setShadow(offset: CGSize(width: 0, height: isSmall ? -6 : -10), blur: isSmall ? 12 : 20, color: rgba(164, 22, 44, 0.36))
+		c.addPath(playPath)
+		c.setFillColor(rgba(255, 255, 255, 1.0))
+		c.fillPath()
+		c.restoreGState()
 
-	// Subtle recessed inner top shadow on the carved play glyph (large sizes only)
+		c.saveGState()
+		c.addPath(playPath)
+		c.clip()
+		let ivoryGrad = linearGradient([
+			(0.0, rgba(255, 255, 255, 1.0)),
+			(1.0, rgba(255, 244, 240, 1.0)),
+		])
+		c.drawLinearGradient(ivoryGrad, start: CGPoint(x: 0, y: -125), end: CGPoint(x: 0, y: 75), options: [])
+		c.restoreGState()
+
+		// Playful gently-curved "Save Tray / Smile" arc beneath the play prism!
+		let smile = CGMutablePath()
+		let arcW: CGFloat = isSmall ? 96 : 94
+		let arcY: CGFloat = isSmall ? 126 : 122
+		let arcDip: CGFloat = isSmall ? 162 : 156
+		smile.move(to: CGPoint(x: -arcW, y: arcY))
+		smile.addQuadCurve(to: CGPoint(x: arcW, y: arcY), control: CGPoint(x: 0, y: arcDip))
+		c.saveGState()
+		c.addPath(smile)
+		c.setLineCap(.round)
+		c.setLineWidth(isSmall ? 30 : 25)
+		c.setStrokeColor(rgba(255, 255, 255, 0.94))
+		c.setShadow(offset: CGSize(width: 0, height: -5), blur: 12, color: rgba(160, 20, 44, 0.28))
+		c.strokePath()
+		c.restoreGState()
+	}
+
+	// 6. Floating glossy 4-point sparkle top-right (adds crisp joyful energy)
 	if !isSmall {
+		let sp = sparklePath(center: CGPoint(x: 752, y: 256), radius: 34)
 		ctx.saveGState()
-		ctx.addPath(playPath)
-		ctx.clip()
-		ctx.setStrokeColor(rgba(120, 20, 14, 0.22))
-		ctx.setLineWidth(4.0)
-		ctx.addPath(playPath)
-		ctx.strokePath()
+		ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 12, color: rgba(255, 158, 48, 0.42))
+		ctx.addPath(sp)
+		ctx.setFillColor(rgba(255, 255, 255, 0.98))
+		ctx.fillPath()
 		ctx.restoreGState()
 	}
 
 	ctx.restoreGState() // end contentScale transform
 
-	// Crisp specular top-rim highlight inside the vermilion squircle
-	ctx.saveGState()
+	// Crisp white inner rim of porcelain tile
 	ctx.addPath(squircle)
-	ctx.setStrokeColor(rgba(255, 255, 255, isSmall ? 0.24 : 0.28))
+	ctx.setStrokeColor(rgba(255, 255, 255, 0.92))
 	ctx.setLineWidth(isSmall ? 6.0 : 4.0)
 	ctx.strokePath()
-	ctx.restoreGState()
 
 	ctx.restoreGState() // end squircle clip
 
-	// Ultra-subtle hairline perimeter so the tile edge stays crisp against any Dock wallpaper
+	// Subtle 1.5px hairline outline so the bright porcelain tile separates cleanly on light backgrounds
 	ctx.addPath(squircle)
-	ctx.setStrokeColor(rgba(96, 16, 12, 0.16))
-	ctx.setLineWidth(isSmall ? 3.0 : 1.5)
+	ctx.setStrokeColor(rgba(36, 26, 22, 0.09))
+	ctx.setLineWidth(isSmall ? 4.0 : 2.0)
 	ctx.strokePath()
 
 	ctx.restoreGState()
