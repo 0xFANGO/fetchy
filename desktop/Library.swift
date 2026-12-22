@@ -498,7 +498,7 @@ struct DownloadsHomePane: View {
     }
   }
 
-  var body: some View {
+  private var baseLayout: some View {
     HStack(spacing: 0) {
       mainCanvasView
 
@@ -519,71 +519,83 @@ struct DownloadsHomePane: View {
       }
     }
     .animation(.snappy(duration: 0.2), value: selection.count >= 2)
-    .task {
-      await downloads.checkDependencies(force: false)
-      checkClipboardForSmartPill(force: false)
-    }
-    .task(id: ([query] + scope).joined(separator: "\u{1f}")) {
-      if !query.isEmpty { try? await Task.sleep(nanoseconds: 180_000_000) }
-      guard !Task.isCancelled else { return }
-      await reload()
-    }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      checkClipboardForSmartPill(force: false)
-      Task { await downloads.refreshFolders() }
-    }
-    .onChange(of: downloads.revision) { _, _ in Task { await reload() } }
-    .onChange(of: downloads.activeScope) { _, _ in
-      selection.removeAll()
-      anchor = nil
-    }
-    .onChange(of: downloads.notice) { _, newNotice in
-      if !newNotice.isEmpty {
-        let code = downloads.noticeCode
-        downloads.notice = ""
-        downloads.noticeCode = nil
-        app.showFailureToast(newNotice, code: code)
+  }
+
+  private var lifecycleBoundLayout: some View {
+    baseLayout
+      .task {
+        await downloads.checkDependencies(force: false)
+        checkClipboardForSmartPill(force: false)
       }
-    }
-    .onChange(of: filter) { _, _ in selection.removeAll() }
-    .onChange(of: showInspector) { _, visible in
-      app.downloadsInspectorVisible = visible
-    }
-    .onChange(of: selection) { _, next in
-      app.hasFloatingSelectionBar = (app.pane == .downloads && next.count >= 2 && !isShowingFailedScope)
-      if let first = selected.first {
-        QuickLookCoordinator.shared.updateIfVisible(urls: first.quickLookTargets)
+      .task(id: ([query] + scope).joined(separator: "\u{1f}")) {
+        if !query.isEmpty { try? await Task.sleep(nanoseconds: 180_000_000) }
+        guard !Task.isCancelled else { return }
+        await reload()
       }
-    }
-    .onChange(of: app.pane) { _, pane in
-      app.hasFloatingSelectionBar = (pane == .downloads && selection.count >= 2 && !isShowingFailedScope)
-    }
-    .onChange(of: app.openImportManifestToken) { _, _ in
-      selectManifest()
-    }
-    .onChange(of: app.toggleInspectorToken) { _, _ in
-      guard app.pane == .downloads else { return }
-      withAnimation(.snappy(duration: 0.2)) {
-        if showInspector {
-          showInspector = false
-        } else {
-          if selection.isEmpty, let first = entries.first {
-            selection = [first.id]
-            anchor = first.id
-          }
-          if inspectedEntry != nil { showInspector = true }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        checkClipboardForSmartPill(force: false)
+        Task { await downloads.refreshFolders() }
+      }
+      .onChange(of: downloads.revision) { _, _ in Task { await reload() } }
+      .onChange(of: downloads.activeScope) { _, _ in
+        selection.removeAll()
+        anchor = nil
+      }
+      .onChange(of: downloads.notice) { _, newNotice in
+        if !newNotice.isEmpty {
+          let code = downloads.noticeCode
+          downloads.notice = ""
+          downloads.noticeCode = nil
+          app.showFailureToast(newNotice, code: code)
         }
       }
-    }
-    .onChange(of: app.quickLookToken) { _, _ in
-      guard app.pane == .downloads else { return }
-      triggerQuickLook()
-    }
-    .onChange(of: app.keyCommandToken) { _, _ in
-      guard app.pane == .downloads, let cmd = app.lastKeyCommand else { return }
-      handleKeyCommand(cmd)
-    }
-    .sheet(item: $preview) { item in
+  }
+
+  private var commandBoundLayout: some View {
+    lifecycleBoundLayout
+      .onChange(of: filter) { _, _ in selection.removeAll() }
+      .onChange(of: showInspector) { _, visible in
+        app.downloadsInspectorVisible = visible
+      }
+      .onChange(of: selection) { _, next in
+        app.hasFloatingSelectionBar = (app.pane == .downloads && next.count >= 2 && !isShowingFailedScope)
+        if let first = selected.first {
+          QuickLookCoordinator.shared.updateIfVisible(urls: first.quickLookTargets)
+        }
+      }
+      .onChange(of: app.pane) { _, pane in
+        app.hasFloatingSelectionBar = (pane == .downloads && selection.count >= 2 && !isShowingFailedScope)
+      }
+      .onChange(of: app.openImportManifestToken) { _, _ in
+        selectManifest()
+      }
+      .onChange(of: app.toggleInspectorToken) { _, _ in
+        guard app.pane == .downloads else { return }
+        withAnimation(.snappy(duration: 0.2)) {
+          if showInspector {
+            showInspector = false
+          } else {
+            if selection.isEmpty, let first = entries.first {
+              selection = [first.id]
+              anchor = first.id
+            }
+            if inspectedEntry != nil { showInspector = true }
+          }
+        }
+      }
+      .onChange(of: app.quickLookToken) { _, _ in
+        guard app.pane == .downloads else { return }
+        triggerQuickLook()
+      }
+      .onChange(of: app.keyCommandToken) { _, _ in
+        guard app.pane == .downloads, let cmd = app.lastKeyCommand else { return }
+        handleKeyCommand(cmd)
+      }
+  }
+
+  var body: some View {
+    commandBoundLayout
+      .sheet(item: $preview) { item in
       SelectionSheet(item) { selectedKeys in
         Task {
           do {

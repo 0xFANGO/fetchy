@@ -2572,16 +2572,13 @@ struct MainView: View {
 
   @ToolbarContentBuilder
   private var unifiedToolbarContent: some ToolbarContent {
-    if app.pane == .downloads {
-      ToolbarItemGroup(placement: .primaryAction) {
+    ToolbarItemGroup(placement: .primaryAction) {
+      switch app.pane {
+      case .downloads:
         downloadsToolbarItems
-      }
-    } else if app.pane == .collections {
-      ToolbarItemGroup(placement: .primaryAction) {
+      case .collections:
         collectionsToolbarItems
-      }
-    } else if app.pane == .browser {
-      ToolbarItemGroup(placement: .primaryAction) {
+      case .browser:
         browserToolbarItems
       }
     }
