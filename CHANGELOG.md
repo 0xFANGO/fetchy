@@ -4,6 +4,21 @@ Notable changes for users, following [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+### Added
+
+- Added real-disk download subfolders inside your download folder: create, rename, and delete subfolders (move files back to the root or send to Trash), organize items by dragging onto sidebar folders or via the right-click **Move to…** menu, and download directly into the active subfolder from Downloads or the built-in browser.
+- Added a two-option download folder change flow in Settings to either apply the new folder to future downloads only or migrate existing files and subfolders together (with nested-folder and active-download safety checks).
+- Added keyboard navigation and shortcuts across Downloads and Collections (`↑↓←→`, `Shift+Arrow`, `Space` Quick Look, `Esc`, `⌘⌫`, `Return`, `⌘↓`, `⌘I`, `⌘F`, `⌘,`, `⌘V`, `⌘N`, `⇧⌘N`, `⌘O`, `⌘/`).
+
+### Changed
+
+- Redesigned the macOS app around a unified collapsible sidebar (`NavigationSplitView`) with Downloads, Collections, and Browser, moving Accounts into a resizable native Settings window (`⌘,`) with a quick status entry in the sidebar footer.
+- Updated visual styling with adaptive Light/Dark surfaces, borderless media cards without hover button clutter, a multi-select floating action bar shown only when two or more items are selected, on-demand Collections inspector opening, KubaiIcons icon sets, and a redesigned macOS app icon.
+
+### Fixed
+
+- Fixed bottom toast banners overlapping the floating selection bar and removed duplicate sync buttons and disabled placeholder controls from Collections.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

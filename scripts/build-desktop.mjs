@@ -46,8 +46,16 @@ const bundle = path.join(staging, 'Fetchy.app'),
 const resources = path.join(contents, 'Resources'),
 	app = path.join(resources, 'app');
 async function tool(name, args) {
-	const result = await runProcess(name, args, {timeoutMs: 240000});
-	if (result.code !== 0) throw new Error(result.stderr || name + ' failed');
+	const result = await runProcess(name, args, {timeoutMs: 600000});
+	if (result.code !== 0) {
+		const combined = [result.stderr, result.stdout].filter(Boolean).join('\n').trim();
+		const errorLines = combined
+			.split('\n')
+			.filter((line) => /\berror:|fatal error|\*\* BUILD FAILED \*\*/i.test(line))
+			.slice(0, 40)
+			.join('\n');
+		throw new Error(errorLines || combined.slice(-8000) || name + ' failed');
+	}
 }
 
 const PINNED_ARM64_RUNTIME = [
@@ -216,34 +224,61 @@ async function stageBundledRuntime(targetBinDir, explicitRuntimeDir) {
 try {
 	await mkdir(path.dirname(binary), {recursive: true});
 	await mkdir(app, {recursive: true});
-	const swiftSources = (await readdir(path.join(root, 'desktop')))
+	const desktopDir = path.join(root, 'desktop');
+	const swiftSources = (await readdir(desktopDir))
 		.filter((name) => name.endsWith('.swift'))
 		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-		.map((name) => path.join(root, 'desktop', name));
+		.map((name) => path.join(desktopDir, name));
 	if (swiftSources.length === 0) throw new Error('No Swift sources found in desktop/.');
-	await tool('/usr/bin/xcrun', [
-		'swiftc',
-		'-O',
-		'-swift-version',
-		'5',
-		'-target',
-		(process.arch === 'arm64' ? 'arm64' : 'x86_64') + '-apple-macosx14.0',
-		'-framework',
-		'AppKit',
-		'-framework',
-		'WebKit',
-		'-framework',
-		'SwiftUI',
-		'-framework',
-		'AVFoundation',
-		'-framework',
-		'QuickLookUI',
-		'-framework',
-		'UserNotifications',
-		'-o',
-		binary,
-		...swiftSources,
-	]);
+
+	const scratchPath = path.join(root, '.local/swift-build');
+	const derivedDataPath = path.join(scratchPath, 'xcode');
+	const spmCachePath = path.join(scratchPath, 'spm');
+	await mkdir(scratchPath, {recursive: true});
+	const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+	const normalizedRoot = path.resolve(root);
+	const prevCwd = process.cwd();
+	try {
+		// Use xcodebuild so SwiftPM generates the macOS App Bundle.main.resourceURL accessor
+		// consistently across Xcode 16.x (CI) and Xcode 26/27+ (local), avoiding CLI-only fatalError.
+		process.chdir(desktopDir);
+		await tool('/usr/bin/xcodebuild', [
+			'-quiet',
+			'-scheme',
+			'FetchyDesktop',
+			'-configuration',
+			'Release',
+			'-destination',
+			`platform=macOS,arch=${arch}`,
+			'-derivedDataPath',
+			derivedDataPath,
+			'-clonedSourcePackagesDirPath',
+			spmCachePath,
+			`OTHER_SWIFT_FLAGS=$(inherited) -debug-prefix-map ${normalizedRoot}=/src -file-prefix-map ${normalizedRoot}=/src`,
+			'build',
+		]);
+	} finally {
+		process.chdir(prevCwd);
+	}
+	const builtBinDir = path.join(derivedDataPath, 'Build/Products/Release');
+	const builtBinary = path.join(builtBinDir, 'Fetchy');
+	await cp(builtBinary, binary);
+	await chmod(binary, 0o755);
+	await tool('/usr/bin/strip', ['-x', binary]);
+
+	// Copy only the allowlisted SwiftPM resource bundle into Contents/Resources.
+	const requiredBundles = ['KubaiIcons_KubaiIcons.bundle'];
+	for (const bundleName of requiredBundles) {
+		const srcBundle = path.join(builtBinDir, bundleName);
+		await stat(srcBundle);
+		await cp(srcBundle, path.join(resources, bundleName), {recursive: true});
+	}
+
+	// Include KubaiIcons MIT license notice in Contents/Resources/ThirdPartyNotices.
+	const noticesDir = path.join(resources, 'ThirdPartyNotices');
+	await mkdir(noticesDir, {recursive: true});
+	const kubaiLicense = path.join(spmCachePath, 'checkouts/kubai-icons-swift/LICENSE');
+	await cp(kubaiLicense, path.join(noticesDir, 'KubaiIcons-LICENSE.txt'));
 	for (const directory of ['bin', 'src', 'native'])
 		await cp(path.join(root, directory), path.join(app, directory), {recursive: true});
 	await mkdir(path.join(app, 'extension'));
@@ -488,6 +523,19 @@ try {
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>fetchy</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>app.fetchy.desktop.work-keys</string>
+			<key>UTTypeDescription</key>
+			<string>Fetchy Library Selection</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
 			</array>
 		</dict>
 	</array>

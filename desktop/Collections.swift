@@ -1543,8 +1543,10 @@ final class CollectionsModel: ObservableObject {
   @Published var loadingItems = false
   @Published var loadingMore = false
 
-  // Right inspector state (collapsed by default!)
+  // Selection & on-demand right inspector state (inspector collapsed by default!)
   @Published var selectedItemKey: String? = nil
+  @Published private(set) var loadedDetailKey: String? = nil
+  @Published var inspectorOpen = false
   @Published var selectedDetail: CollectionItem? = nil
   @Published var loadingDetail = false
   @Published var noteDraft = ""
@@ -1817,7 +1819,7 @@ final class CollectionsModel: ObservableObject {
       if !keepSelection, let currentKey = self.selectedItemKey,
         !self.items.contains(where: { $0.key == currentKey })
       {
-        self.closeInspector()
+        self.clearSelection()
       } else if let currentKey = self.selectedItemKey,
         let updated = self.items.first(where: { $0.key == currentKey }),
         updated.archived
@@ -1840,22 +1842,53 @@ final class CollectionsModel: ObservableObject {
 
   // MARK: Selection, Inspector & Live Notes/Tags Saving
 
-  func selectItem(_ item: CollectionItem) {
+  func selectItem(_ item: CollectionItem, openInspector: Bool = false) {
+    if openInspector {
+      inspectorOpen = true
+    }
     if selectedItemKey == item.key {
+      if inspectorOpen && loadedDetailKey != item.key && !loadingDetail {
+        Task { await loadDetail(for: item.key, preserveEdits: false) }
+      }
       return
     }
     flushPendingNoteSave()
     selectedItemKey = item.key
+    loadedDetailKey = nil
     selectedDetail = item
     noteDraft = item.userNotes
     tagsDraft = item.userTags
     noteSaveState = .idle
-    Task { await loadDetail(for: item.key, preserveEdits: false) }
+    if inspectorOpen {
+      Task { await loadDetail(for: item.key, preserveEdits: false) }
+    }
+  }
+
+  func openInspector(for item: CollectionItem? = nil) {
+    if let item {
+      selectItem(item, openInspector: true)
+      return
+    }
+    if let current = activeSelectedItem {
+      inspectorOpen = true
+      if loadedDetailKey != current.key && !loadingDetail {
+        Task { await loadDetail(for: current.key, preserveEdits: false) }
+      }
+    } else if let first = items.first {
+      selectItem(first, openInspector: true)
+    }
   }
 
   func closeInspector() {
     flushPendingNoteSave()
+    inspectorOpen = false
+  }
+
+  func clearSelection() {
+    flushPendingNoteSave()
+    inspectorOpen = false
     selectedItemKey = nil
+    loadedDetailKey = nil
     selectedDetail = nil
     noteDraft = ""
     tagsDraft = []
@@ -1863,10 +1896,10 @@ final class CollectionsModel: ObservableObject {
   }
 
   func toggleInspectorFromShortcut() {
-    if selectedItemKey != nil {
+    if inspectorOpen {
       closeInspector()
-    } else if let first = items.first {
-      selectItem(first)
+    } else {
+      openInspector()
     }
   }
 
@@ -1880,17 +1913,19 @@ final class CollectionsModel: ObservableObject {
       selectedItemKey == key
     else { return }
     selectedDetail = detail
-    if !preserveEdits {
+    // Never keep truncated list-preview drafts; only preserve edits once full detail has been loaded.
+    if !preserveEdits || loadedDetailKey != key {
       noteDraft = detail.userNotes
       tagsDraft = detail.userTags
     }
+    loadedDetailKey = key
     if detail.archived {
       queuingDownloadKeys.remove(key)
     }
   }
 
   func onNoteDraftChanged() {
-    guard let key = selectedItemKey else { return }
+    guard let key = selectedItemKey, loadedDetailKey == key else { return }
     let notesSnapshot = noteDraft
     let tagsSnapshot = tagsDraft
     noteSaveState = .saving
@@ -1908,7 +1943,7 @@ final class CollectionsModel: ObservableObject {
       .split(separator: ",")
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
-    guard !parts.isEmpty, let key = selectedItemKey else { return }
+    guard !parts.isEmpty, let key = selectedItemKey, loadedDetailKey == key else { return }
     var changed = false
     for tag in parts where !tagsDraft.contains(tag) {
       tagsDraft.append(tag)
@@ -1923,7 +1958,7 @@ final class CollectionsModel: ObservableObject {
   }
 
   func removeTag(_ tag: String) {
-    guard let key = selectedItemKey else { return }
+    guard let key = selectedItemKey, loadedDetailKey == key else { return }
     tagsDraft.removeAll { $0 == tag }
     noteSaveTask?.cancel()
     let notesSnapshot = noteDraft
@@ -1933,7 +1968,7 @@ final class CollectionsModel: ObservableObject {
   }
 
   private func flushPendingNoteSave() {
-    guard noteSaveState == .saving, let key = selectedItemKey else { return }
+    guard noteSaveState == .saving, let key = selectedItemKey, loadedDetailKey == key else { return }
     noteSaveTask?.cancel()
     let notesSnapshot = noteDraft
     let tagsSnapshot = tagsDraft
@@ -2270,31 +2305,30 @@ final class CollectionsModel: ObservableObject {
   }
 }
 
-// MARK: - Three-Column Native Collections Workspace
+// MARK: - Native Collections Workspace (Sidebar Unified in Main NavigationSplitView)
 
 struct CollectionsView: View {
   @EnvironmentObject var app: AppState
   @ObservedObject var model: CollectionsModel
 
-  @State private var expandedPlatforms: Set<String> = ["xiaohongshu", "bilibili", "x"]
-  @FocusState private var searchFocused: Bool
+  @State private var gridColumnsCount = 3
 
   var body: some View {
     HStack(spacing: 0) {
-      // Left Column (~220pt sidebar)
-      sidebarColumn
-        .frame(width: 220)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
-
-      Divider()
-
-      // Center Column (Inspiration Stream)
+      // Main Inspiration Stream (left navigation lives in unified NavigationSplitView sidebar)
       centerColumn
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+        .background {
+          GeometryReader { geo in
+            Color.clear
+              .onAppear { updateGridColumns(for: geo.size.width) }
+              .onChange(of: geo.size.width) { _, w in updateGridColumns(for: w) }
+          }
+        }
 
-      // Right Column (On-Demand Detail Inspector — collapsed by default!)
-      if let item = model.activeSelectedItem {
+      // Right Column (On-Demand Detail Inspector — opened explicitly via ⌘I, double-click, toolbar or context menu!)
+      if model.inspectorOpen, let item = model.activeSelectedItem {
         Divider()
         CollectionInspectorView(
           item: item,
@@ -2309,7 +2343,7 @@ struct CollectionsView: View {
         .transition(.move(edge: .trailing).combined(with: .opacity))
       }
     }
-    .animation(.snappy(duration: 0.2), value: model.selectedItemKey != nil)
+    .animation(.snappy(duration: 0.2), value: model.inspectorOpen)
     .onChange(of: app.pane) { _, next in
       if next == .collections {
         Task { await model.loadDirectory() }
@@ -2317,10 +2351,6 @@ struct CollectionsView: View {
     }
     .onChange(of: app.downloads.revision) { _, _ in
       model.reconcileDownloads(active: app.downloads.active, failed: app.downloads.failed)
-    }
-    .onChange(of: app.focusSearchToken) { _, _ in
-      guard app.pane == .collections else { return }
-      searchFocused = true
     }
     .onChange(of: app.quickLookToken) { _, _ in
       guard app.pane == .collections else { return }
@@ -2332,173 +2362,54 @@ struct CollectionsView: View {
         model.toggleInspectorFromShortcut()
       }
     }
+    .onChange(of: app.keyCommandToken) { _, _ in
+      guard app.pane == .collections, let cmd = app.lastKeyCommand else { return }
+      handleKeyCommand(cmd)
+    }
     .sheet(item: $model.quickPreviewItem) { item in
       CollectionQuickPreviewSheet(item: item, model: model)
     }
   }
 
-  // MARK: Left Column Sidebar
-
-  private var sidebarColumn: some View {
-    VStack(spacing: 0) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          // Pinned views
-          VStack(spacing: 2) {
-            sidebarRow(
-              title: "全部收藏",
-              symbol: "tray.full",
-              count: model.totalItems,
-              selected: model.selection == .all
-            ) {
-              model.selectScope(.all)
-            }
-
-            sidebarRow(
-              title: "最近新增",
-              symbol: "clock",
-              count: model.recentCount,
-              selected: model.selection == .recent
-            ) {
-              model.selectScope(.recent)
-            }
-          }
-
-          // Platform groups
-          VStack(alignment: .leading, spacing: 6) {
-            HStack {
-              Text("平台收藏")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-              Spacer()
-            }
-            .padding(.horizontal, 8)
-
-            VStack(spacing: 3) {
-              ForEach(model.orderedPlatforms) { group in
-                platformSidebarSection(group)
-              }
-            }
-          }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 12)
-      }
-
-      Divider()
-
-      // Subtle footer sync bar
-      HStack(spacing: 8) {
-        Button {
-          Task { await model.syncAll(force: true) }
-        } label: {
-          HStack(spacing: 6) {
-            if model.isSyncing {
-              ProgressView().controlSize(.mini)
-              Text(
-                model.syncingPlatform.map { "同步 \(platformName($0))…" } ?? "同步中…"
-              )
-              .lineLimit(1)
-            } else {
-              Image(systemName: "arrow.triangle.2.circlepath")
-              Text("全部同步")
-            }
-          }
-          .font(.caption.weight(.medium))
-          .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(model.isSyncing)
-      }
-      .padding(.horizontal, 10)
-      .padding(.vertical, 9)
+  private func updateGridColumns(for width: CGFloat) {
+    let available = max(220, width - 40)
+    let cols = max(1, Int((available + 14) / (220 + 14)))
+    if cols != gridColumnsCount {
+      gridColumnsCount = cols
     }
   }
 
-  @ViewBuilder
-  private func sidebarRow(
-    title: String, symbol: String, count: Int, selected: Bool, action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      HStack(spacing: 8) {
-        Image(systemName: symbol)
-          .font(.callout)
-          .foregroundStyle(selected ? fetchyAccent : .secondary)
-          .frame(width: 18)
-        Text(title)
-          .font(.callout.weight(selected ? .semibold : .regular))
-          .lineLimit(1)
-        Spacer(minLength: 4)
-        if count > 0 {
-          Text("\(count)")
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(selected ? fetchyAccent : .secondary)
-        }
+  private func handleKeyCommand(_ cmd: KeyCommandEvent) {
+    switch cmd {
+    case .escape:
+      if model.inspectorOpen {
+        withAnimation(.snappy(duration: 0.2)) { model.closeInspector() }
+      } else if model.selectedItemKey != nil {
+        model.clearSelection()
       }
-      .padding(.horizontal, 8)
-      .padding(.vertical, 6)
-      .background(
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .fill(selected ? fetchyAccent.opacity(0.12) : Color.clear)
-      )
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-  }
-
-  @ViewBuilder
-  private func platformSidebarSection(_ group: CollectionPlatformGroup) -> some View {
-    let isExpanded = expandedPlatforms.contains(group.platform)
-    let isSelected = model.selection == .platform(group.platform)
-    let isSyncingThis = model.syncingPlatform == group.platform
-
-    VStack(spacing: 2) {
-      PlatformSidebarRow(
-        group: group,
-        isExpanded: isExpanded,
-        isSelected: isSelected,
-        isSyncingThis: isSyncingThis,
-        syncDisabled: model.isSyncing,
-        onToggleExpand: {
-          if isExpanded {
-            expandedPlatforms.remove(group.platform)
-          } else {
-            expandedPlatforms.insert(group.platform)
-          }
-        },
-        onSelect: {
-          model.selectScope(.platform(group.platform))
-        },
-        onSync: {
-          Task { await model.syncPlatform(group.platform, force: true) }
-        },
-        onOpenBrowser: {
-          model.openVerification(for: group.platform)
-        },
-        onResetAndSync: {
-          Task { await model.resetAndSync(platform: group.platform) }
-        })
-
-      if isExpanded && !group.folders.isEmpty {
-        VStack(spacing: 1) {
-          ForEach(group.folders) { folder in
-            let folderSelected =
-              model.selection == .folder(platform: group.platform, folderKey: folder.key)
-            FolderSidebarRow(
-              folder: folder,
-              selected: folderSelected,
-              syncDisabled: model.isSyncing,
-              onSelect: {
-                model.selectScope(.folder(platform: group.platform, folderKey: folder.key))
-              },
-              onBackfill: {
-                Task { await model.backfillFolder(platform: group.platform, folder: folder) }
-              })
-          }
-        }
-        .padding(.leading, 18)
+    case .openSelection:
+      if let item = model.activeSelectedItem {
+        model.openInBrowser(item)
       }
+    case .navigate(let direction, _):
+      guard !model.items.isEmpty else { return }
+      let cols = model.viewMode == .list ? 1 : max(1, gridColumnsCount)
+      guard let key = model.selectedItemKey,
+        let idx = model.items.firstIndex(where: { $0.key == key })
+      else {
+        model.selectItem(model.items[0], openInspector: false)
+        return
+      }
+      let nextIdx: Int
+      switch direction {
+      case .left: nextIdx = max(0, idx - 1)
+      case .right: nextIdx = min(model.items.count - 1, idx + 1)
+      case .up: nextIdx = max(0, idx - cols)
+      case .down: nextIdx = min(model.items.count - 1, idx + cols)
+      }
+      model.selectItem(model.items[nextIdx], openInspector: model.inspectorOpen)
+    case .deleteSelection, .renameSelection:
+      break
     }
   }
 
@@ -2509,12 +2420,12 @@ struct CollectionsView: View {
       // Non-intrusive slim risk/auth banner (never modal!)
       if let alertGroup = model.bannerPlatform {
         slimRiskBanner(alertGroup)
-        Divider()
+        Divider().opacity(0.6)
       }
 
-      // Single-row top toolbar
-      topToolbar
-      Divider()
+      // Streamlined filter bar aligned with Downloads (search, sync & view mode live in unified toolbar)
+      filterHeaderBar
+      Divider().opacity(0.6)
 
       // Main stream body
       if !model.hasLoaded && model.items.isEmpty {
@@ -2523,32 +2434,50 @@ struct CollectionsView: View {
       } else if model.items.isEmpty {
         emptyStreamState
       } else {
-        ScrollView {
-          VStack(alignment: .leading, spacing: 14) {
-            if model.viewMode == .grid {
-              gridStream
-            } else {
-              listStream
-            }
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+              if model.viewMode == .grid {
+                gridStream
+              } else {
+                listStream
+              }
 
-            if model.loadingMore {
-              HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("正在加载更多…").font(.caption).foregroundStyle(.secondary)
+              if model.loadingMore {
+                HStack(spacing: 8) {
+                  ProgressView().controlSize(.small)
+                  Text("正在加载更多…").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+              } else if model.canLoadMore {
+                Button("加载更多") {
+                  Task { await model.reloadItems(reset: false, keepSelection: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
               }
-              .frame(maxWidth: .infinity)
-              .padding(.vertical, 8)
-            } else if model.canLoadMore {
-              Button("加载更多") {
-                Task { await model.reloadItems(reset: false, keepSelection: true) }
+            }
+            .padding(20)
+          }
+          .background {
+            Color.clear
+              .contentShape(Rectangle())
+              .onTapGesture {
+                if model.selectedItemKey != nil && !model.inspectorOpen {
+                  model.clearSelection()
+                }
               }
-              .buttonStyle(.bordered)
-              .controlSize(.small)
-              .frame(maxWidth: .infinity)
-              .padding(.vertical, 6)
+          }
+          .onChange(of: model.selectedItemKey) { _, key in
+            if let key {
+              withAnimation(.easeOut(duration: 0.14)) {
+                proxy.scrollTo(key)
+              }
             }
           }
-          .padding(18)
         }
       }
     }
@@ -2583,68 +2512,9 @@ struct CollectionsView: View {
     .background(Color.orange.opacity(0.11))
   }
 
-  private var activeBackfillTarget: (platform: String, folder: CollectionFolder)? {
-    switch model.selection {
-    case .folder(let platform, let folderKey):
-      if let group = model.platforms.first(where: { $0.platform == platform }),
-        let folder = group.folders.first(where: { $0.key == folderKey }),
-        folder.canBackfill
-      {
-        return (platform, folder)
-      }
-      return nil
-    case .platform(let platform):
-      if let group = model.platforms.first(where: { $0.platform == platform }),
-        let folder = group.folders.first(where: { $0.canBackfill })
-      {
-        return (platform, folder)
-      }
-      return nil
-    case .all, .recent:
-      return nil
-    }
-  }
-
-  private var topToolbar: some View {
+  private var filterHeaderBar: some View {
     HStack(spacing: 10) {
-      // Search field
-      HStack(spacing: 6) {
-        Image(systemName: "magnifyingglass")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        TextField("搜索标题、正文、作者或笔记…", text: $model.searchText)
-          .textFieldStyle(.plain)
-          .font(.callout)
-          .focused($searchFocused)
-          .onChange(of: model.searchText) { _, _ in
-            model.onSearchTextChanged()
-          }
-        if !model.searchText.isEmpty {
-          Button {
-            model.searchText = ""
-            model.onSearchTextChanged()
-          } label: {
-            Image(systemName: "xmark.circle.fill")
-              .font(.caption)
-              .foregroundStyle(.tertiary)
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.horizontal, 9)
-      .padding(.vertical, 5)
-      .frame(minWidth: 180, maxWidth: 280)
-      .background(
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .fill(Color(nsColor: .controlBackgroundColor))
-          .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-              .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-          )
-      )
-
-      // Content type capsule pills
-      HStack(spacing: 4) {
+      HStack(spacing: 3) {
         ForEach(CollectionKindFilter.allCases) { kind in
           let active = model.kindFilter == kind
           Button {
@@ -2653,116 +2523,29 @@ struct CollectionsView: View {
             Text(kind.title)
               .font(.caption.weight(active ? .semibold : .regular))
               .foregroundStyle(active ? fetchyAccent : .secondary)
-              .padding(.horizontal, 9)
-              .padding(.vertical, 4)
+              .padding(.horizontal, 10)
+              .padding(.vertical, 4.5)
               .background(
-                Capsule().fill(active ? fetchyAccent.opacity(0.13) : Color.primary.opacity(0.05))
+                Capsule().fill(active ? FetchyTheme.selectionFill : Color.clear)
               )
           }
           .buttonStyle(.plain)
         }
       }
+      .padding(2)
+      .background(Capsule().fill(FetchyTheme.subtleSurface))
 
       Spacer(minLength: 6)
 
-      // View mode segmented control (Grid / List + disabled Whiteboard placeholder)
-      HStack(spacing: 2) {
-        viewModeButton(title: "网格", symbol: "square.grid.2x2", active: model.viewMode == .grid) {
-          model.viewMode = .grid
-        }
-        viewModeButton(title: "列表", symbol: "list.bullet", active: model.viewMode == .list) {
-          model.viewMode = .list
-        }
-        Button {} label: {
-          HStack(spacing: 3) {
-            Image(systemName: "rectangle.on.rectangle.angled")
-              .font(.caption2)
-            Text("白板")
-              .font(.caption2)
-          }
+      if model.totalMatchingItems > 0 {
+        Text("\(model.totalMatchingItems) 条")
+          .font(.caption)
           .foregroundStyle(.tertiary)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 4)
-        }
-        .buttonStyle(.plain)
-        .disabled(true)
-        .help("灵感白板（下一阶段）")
-      }
-      .padding(2)
-      .background(
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .fill(Color.primary.opacity(0.055))
-      )
-
-      // Load more historical pages button when the active folder has a saved backfill cursor
-      if let backfillTarget = activeBackfillTarget {
-        Button {
-          Task {
-            await model.backfillFolder(platform: backfillTarget.platform, folder: backfillTarget.folder)
-          }
-        } label: {
-          HStack(spacing: 4) {
-            if model.isSyncing && model.syncingPlatform == backfillTarget.platform {
-              ProgressView().controlSize(.mini)
-            } else {
-              Image(systemName: "clock.arrow.circlepath")
-                .font(.caption)
-            }
-            Text("加载更多历史")
-              .font(.caption.weight(.medium))
-          }
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(model.isSyncing)
-        .help("继续补录「\(backfillTarget.folder.name)」的历史收藏")
-      }
-
-      // Sync All button
-      Button {
-        Task { await model.syncAll(force: true) }
-      } label: {
-        HStack(spacing: 5) {
-          if model.isSyncing {
-            ProgressView().controlSize(.mini)
-          } else {
-            Image(systemName: "arrow.triangle.2.circlepath")
-              .font(.caption)
-          }
-          Text("全部同步")
-            .font(.caption.weight(.medium))
-        }
-      }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-      .disabled(model.isSyncing)
-    }
-    .padding(.horizontal, 16)
-    .padding(.vertical, 10)
-  }
-
-  private func viewModeButton(
-    title: String, symbol: String, active: Bool, action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      HStack(spacing: 3) {
-        Image(systemName: symbol)
-          .font(.caption2.weight(active ? .semibold : .regular))
-        Text(title)
-          .font(.caption2.weight(active ? .semibold : .regular))
-      }
-      .foregroundStyle(active ? fetchyAccent : .secondary)
-      .padding(.horizontal, 7)
-      .padding(.vertical, 4)
-      .background {
-        if active {
-          RoundedRectangle(cornerRadius: 5, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor))
-            .shadow(color: .black.opacity(0.06), radius: 1, y: 0.5)
-        }
+          .monospacedDigit()
       }
     }
-    .buttonStyle(.plain)
+    .padding(.horizontal, 20)
+    .padding(.vertical, 8)
   }
 
   // MARK: Grid & List Streams
@@ -2777,9 +2560,14 @@ struct CollectionsView: View {
           item: item,
           selected: model.selectedItemKey == item.key
         )
+        .id(item.key)
         .onTapGesture {
-          withAnimation(.snappy(duration: 0.2)) {
-            model.selectItem(item)
+          if NSApp.currentEvent?.clickCount == 2 {
+            withAnimation(.snappy(duration: 0.2)) {
+              model.selectItem(item, openInspector: true)
+            }
+          } else {
+            model.selectItem(item, openInspector: model.inspectorOpen)
           }
         }
         .onAppear {
@@ -2793,15 +2581,20 @@ struct CollectionsView: View {
   }
 
   private var listStream: some View {
-    LazyVStack(spacing: 7) {
+    LazyVStack(spacing: 4) {
       ForEach(model.items) { item in
         CollectionListRow(
           item: item,
           selected: model.selectedItemKey == item.key
         )
+        .id(item.key)
         .onTapGesture {
-          withAnimation(.snappy(duration: 0.2)) {
-            model.selectItem(item)
+          if NSApp.currentEvent?.clickCount == 2 {
+            withAnimation(.snappy(duration: 0.2)) {
+              model.selectItem(item, openInspector: true)
+            }
+          } else {
+            model.selectItem(item, openInspector: model.inspectorOpen)
           }
         }
         .onAppear {
@@ -2816,11 +2609,16 @@ struct CollectionsView: View {
 
   @ViewBuilder
   private func itemContextMenu(_ item: CollectionItem) -> some View {
+    Button("查看详情与笔记 (⌘I)") {
+      withAnimation(.snappy(duration: 0.2)) {
+        model.selectItem(item, openInspector: true)
+      }
+    }
     Button("快速查看 (Space)") {
-      model.selectItem(item)
+      model.selectItem(item, openInspector: false)
       model.triggerQuickLook(for: item)
     }
-    Button("在浏览器打开原帖") {
+    Button("在浏览器打开原帖 (⌘↓)") {
       model.openInBrowser(item)
     }
     Divider()
@@ -2836,13 +2634,12 @@ struct CollectionsView: View {
   }
 
   private var emptyStreamState: some View {
-    VStack(spacing: 12) {
-      Image(
-        systemName: model.searchText.isEmpty && model.kindFilter == .all
-          ? "bookmark.square" : "magnifyingglass"
+    VStack(spacing: 14) {
+      FetchyLayeredIcon(
+        name: model.searchText.isEmpty && model.kindFilter == .all ? .bookmark : .search,
+        size: 52,
+        color: fetchyAccent
       )
-      .font(.system(size: 32, weight: .light))
-      .foregroundStyle(.tertiary)
 
       if !model.searchText.isEmpty || model.kindFilter != .all {
         Text("没有匹配的收藏")
@@ -2855,6 +2652,11 @@ struct CollectionsView: View {
       } else {
         Text("暂无已同步的收藏")
           .font(.headline)
+        Text("点击右上角「同步」拉取已登录平台的收藏夹索引，或先在浏览器登录平台。")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+          .frame(maxWidth: 380)
         HStack(spacing: 10) {
           Button("立即同步") {
             if let focused = model.selection.selectedPlatform {
@@ -2878,151 +2680,6 @@ struct CollectionsView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-  }
-}
-
-// MARK: - Sidebar Subviews
-
-private struct PlatformSidebarRow: View {
-  let group: CollectionPlatformGroup
-  let isExpanded: Bool
-  let isSelected: Bool
-  let isSyncingThis: Bool
-  let syncDisabled: Bool
-  let onToggleExpand: () -> Void
-  let onSelect: () -> Void
-  let onSync: () -> Void
-  let onOpenBrowser: () -> Void
-  let onResetAndSync: () -> Void
-
-  @State private var hovering = false
-
-  private var statusDotColor: Color {
-    if group.needsAttention { return .orange }
-    if group.status == "ok" || group.totalItems > 0 { return .green }
-    return .secondary.opacity(0.35)
-  }
-
-  var body: some View {
-    HStack(spacing: 6) {
-      if !group.folders.isEmpty {
-        Button(action: onToggleExpand) {
-          Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .frame(width: 14, height: 14)
-        }
-        .buttonStyle(.plain)
-      } else {
-        Color.clear.frame(width: 14, height: 14)
-      }
-
-      if isSyncingThis {
-        ProgressView()
-          .controlSize(.mini)
-          .scaleEffect(0.65)
-          .frame(width: 9, height: 9)
-      } else {
-        Circle()
-          .fill(statusDotColor)
-          .frame(width: 7, height: 7)
-          .frame(width: 9, height: 9)
-      }
-
-      Text(group.label)
-        .font(.callout.weight(isSelected ? .semibold : .medium))
-        .lineLimit(1)
-
-      Spacer(minLength: 4)
-
-      if hovering && !isSyncingThis {
-        Button(action: onSync) {
-          Image(systemName: "arrow.clockwise")
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-        .disabled(syncDisabled)
-        .help("同步 \(group.label)")
-      } else if group.totalItems > 0 {
-        Text("\(group.totalItems)")
-          .font(.caption2.monospacedDigit())
-          .foregroundStyle(isSelected ? fetchyAccent : .secondary)
-      }
-    }
-    .padding(.horizontal, 6)
-    .padding(.vertical, 6)
-    .background(
-      RoundedRectangle(cornerRadius: 7, style: .continuous)
-        .fill(
-          isSelected
-            ? fetchyAccent.opacity(0.12)
-            : (hovering ? Color.primary.opacity(0.045) : Color.clear))
-    )
-    .contentShape(Rectangle())
-    .onHover { hovering = $0 }
-    .onTapGesture(perform: onSelect)
-    .contextMenu {
-      Button("同步 \(group.label)", action: onSync)
-        .disabled(syncDisabled)
-      Button("在浏览器打开收藏页", action: onOpenBrowser)
-      if group.needsAttention {
-        Divider()
-        Button("重置状态并重新同步", action: onResetAndSync)
-          .disabled(syncDisabled)
-      }
-    }
-  }
-}
-
-private struct FolderSidebarRow: View {
-  let folder: CollectionFolder
-  let selected: Bool
-  let syncDisabled: Bool
-  let onSelect: () -> Void
-  let onBackfill: () -> Void
-
-  @State private var hovering = false
-
-  var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: "folder")
-        .font(.caption)
-        .foregroundStyle(selected ? fetchyAccent : .secondary)
-      Text(folder.name)
-        .font(.caption.weight(selected ? .semibold : .regular))
-        .lineLimit(1)
-      Spacer(minLength: 4)
-      if hovering && folder.canBackfill {
-        Button("补录历史", action: onBackfill)
-          .font(.caption2)
-          .buttonStyle(.bordered)
-          .controlSize(.mini)
-          .disabled(syncDisabled)
-      } else {
-        Text("\(folder.itemCount)")
-          .font(.caption2.monospacedDigit())
-          .foregroundStyle(selected ? fetchyAccent : Color.secondary.opacity(0.75))
-      }
-    }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 5)
-    .background(
-      RoundedRectangle(cornerRadius: 6, style: .continuous)
-        .fill(
-          selected
-            ? fetchyAccent.opacity(0.11)
-            : (hovering ? Color.primary.opacity(0.04) : Color.clear))
-    )
-    .contentShape(Rectangle())
-    .onHover { hovering = $0 }
-    .onTapGesture(perform: onSelect)
-    .contextMenu {
-      if folder.canBackfill {
-        Button("补录历史", action: onBackfill)
-          .disabled(syncDisabled)
-      }
-    }
   }
 }
 
@@ -3107,8 +2764,8 @@ private struct CollectionGridCard: View {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
         .fill(
           selected
-            ? fetchyAccent.opacity(0.10)
-            : (hovering ? Color.primary.opacity(0.045) : Color.clear))
+            ? FetchyTheme.selectionFill
+            : (hovering ? FetchyTheme.hoverSurface : Color.clear))
     )
   }
 
@@ -3168,15 +2825,13 @@ private struct CollectionGridCard: View {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
         .fill(
           selected
-            ? fetchyAccent.opacity(0.09)
-            : Color(nsColor: .controlBackgroundColor))
+            ? FetchyTheme.selectionFill
+            : (hovering ? FetchyTheme.hoverSurface : FetchyTheme.elevatedSurface))
         .overlay(
           RoundedRectangle(cornerRadius: 12, style: .continuous)
             .strokeBorder(
-              selected
-                ? fetchyAccent
-                : (hovering ? Color.primary.opacity(0.16) : Color.primary.opacity(0.08)),
-              lineWidth: selected ? 1.8 : 1)
+              selected ? fetchyAccent : FetchyTheme.hairline,
+              lineWidth: selected ? 1.8 : 0.75)
         )
     )
   }
@@ -3277,19 +2932,17 @@ private struct CollectionListRow: View {
     .padding(.horizontal, 10)
     .padding(.vertical, 8)
     .background(
-      RoundedRectangle(cornerRadius: 9, style: .continuous)
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
         .fill(
           selected
-            ? fetchyAccent.opacity(0.11)
-            : (hovering ? Color.primary.opacity(0.045) : Color(nsColor: .controlBackgroundColor)))
+            ? FetchyTheme.selectionFill
+            : (hovering ? FetchyTheme.hoverSurface : Color.clear))
         .overlay(
-          RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .strokeBorder(
-              selected ? fetchyAccent : Color.primary.opacity(0.06),
-              lineWidth: selected ? 1.5 : 1)
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(selected ? fetchyAccent.opacity(0.55) : Color.clear, lineWidth: 1)
         )
     )
-    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     .onHover { hovering = $0 }
   }
 }
@@ -3427,33 +3080,40 @@ private struct CollectionInspectorView: View {
 
           Divider()
 
-          // Minimalist Notes Editor (live debounced save to SQLite)
+          // Minimalist Notes Editor (live debounced save to SQLite; disabled until full detail loads)
+          let detailReady = model.loadedDetailKey == item.key
           VStack(alignment: .leading, spacing: 6) {
             HStack {
               Text("我的笔记")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
               Spacer()
-              switch model.noteSaveState {
-              case .saving:
-                Text("保存中…")
+              if !detailReady {
+                Text("载入完整笔记…")
                   .font(.caption2)
                   .foregroundStyle(.tertiary)
-              case .saved:
-                Text("已保存")
-                  .font(.caption2)
-                  .foregroundStyle(.green)
-              case .failed:
-                Text("保存失败")
-                  .font(.caption2)
-                  .foregroundStyle(.orange)
-              case .idle:
-                EmptyView()
+              } else {
+                switch model.noteSaveState {
+                case .saving:
+                  Text("保存中…")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                case .saved:
+                  Text("已保存")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+                case .failed:
+                  Text("保存失败")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                case .idle:
+                  EmptyView()
+                }
               }
             }
 
             ZStack(alignment: .topLeading) {
-              if model.noteDraft.isEmpty {
+              if model.noteDraft.isEmpty && detailReady {
                 Text("写下灵感、摘录或备忘…")
                   .font(.callout)
                   .foregroundStyle(.tertiary)
@@ -3467,6 +3127,8 @@ private struct CollectionInspectorView: View {
                 .padding(.horizontal, 4)
                 .padding(.vertical, 4)
                 .frame(minHeight: 86, maxHeight: 160)
+                .disabled(!detailReady)
+                .opacity(detailReady ? 1 : 0.6)
                 .onChange(of: model.noteDraft) { _, _ in
                   model.onNoteDraftChanged()
                 }
@@ -3501,6 +3163,7 @@ private struct CollectionInspectorView: View {
                         .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(!detailReady)
                   }
                   .foregroundStyle(fetchyAccent)
                   .padding(.horizontal, 8)
@@ -3515,6 +3178,7 @@ private struct CollectionInspectorView: View {
               .font(.caption)
               .padding(.horizontal, 8)
               .padding(.vertical, 6)
+              .disabled(!detailReady)
               .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                   .fill(Color(nsColor: .controlBackgroundColor))

@@ -120,6 +120,39 @@ try {
 				throw Object.assign(new Error('请提供有效的保存目录路径。'), {code: 'directory_invalid'});
 			result = await rpc('saveSettings', {outputDir: args[0], source: 'desktop'});
 			break;
+		case 'inspect-output-dir':
+			if (!args[0])
+				throw Object.assign(new Error('请提供有效的保存目录路径。'), {code: 'directory_invalid'});
+			result = await rpc('inspectOutputDir', {outputDir: args[0]});
+			break;
+		case 'change-output-dir': {
+			const body = await readOptionalJsonStdin(64 * 1024);
+			const dir = args[0] || body.outputDir;
+			const mode = args[1] || body.mode || 'keep';
+			if (!dir)
+				throw Object.assign(new Error('请提供有效的保存目录路径。'), {code: 'directory_invalid'});
+			result = await rpc(
+				'changeOutputDir',
+				{outputDir: dir, mode, source: 'desktop'},
+				{timeoutMs: 5 * 60_000},
+			);
+			break;
+		}
+		case 'folders':
+			result = await rpc('libraryFolders', {});
+			break;
+		case 'folder-create':
+			result = await rpc('libraryFolderCreate', JSON.parse(await readStdin(64 * 1024)));
+			break;
+		case 'folder-rename':
+			result = await rpc('libraryFolderRename', JSON.parse(await readStdin(64 * 1024)));
+			break;
+		case 'folder-delete':
+			result = await rpc('libraryFolderDelete', JSON.parse(await readStdin(64 * 1024)));
+			break;
+		case 'move-works':
+			result = await rpc('libraryMoveWorks', JSON.parse(await readStdin(1024 * 1024)));
+			break;
 		case 'downloads':
 			result = await rpc('libraryDownloads', {});
 			break;
@@ -143,10 +176,17 @@ try {
 			result = await rpc('libraryTasks', {offset: Number(args[0]) || 0});
 			break;
 		case 'search': {
-			const [query, platform, folder, topic, offset, kind, limit, sort] = args;
+			const [query, platform, folder, topic, offset, kind, limit, sort, localFolder] = args;
 			const parsedLimit = Number(limit);
 			result = await rpc('librarySearch', {
-				filters: {query, platform, folder, topic, kind},
+				filters: {
+					query,
+					platform,
+					folder,
+					topic,
+					kind,
+					...(localFolder ? {localFolder} : {}),
+				},
 				offset: Number(offset) || 0,
 				...(Number.isFinite(parsedLimit) && parsedLimit > 0 ? {limit: parsedLimit} : {}),
 				...(sort ? {sort} : {}),
@@ -211,7 +251,7 @@ try {
 			break;
 		}
 		case 'start': {
-			// {manifest, selected, feed} from the app's side column.
+			// {manifest, selected, feed, subfolder} from the app's side column.
 			const payload = JSON.parse(await readStdin(48 * 1024 ** 2));
 			const {submitArchive} = await import('../extension/archive-rpc.mjs');
 			result = await submitArchive(
@@ -219,7 +259,12 @@ try {
 				payload.selected,
 				null,
 				(method, params) => rpc(method, params, {timeoutMs: 15 * 60_000}),
-				{feed: payload.feed === true},
+				{
+					feed: payload.feed === true,
+					...(typeof payload.subfolder === 'string' && payload.subfolder
+						? {subfolder: payload.subfolder}
+						: {}),
+				},
 			);
 			break;
 		}

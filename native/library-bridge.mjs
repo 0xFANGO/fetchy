@@ -4,19 +4,29 @@ import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {
 	cancelQueuedLibraryItem,
+	createDownloadFolder,
+	deleteDownloadFolder,
 	dismissFailedLibraryItems,
 	getLibraryTask,
 	isEmptyPartialShell,
 	libraryRoot,
+	listDownloadFolders,
 	listLibraryTasks,
 	listRecoverableNativeTasks,
 	markLibraryTaskInterrupted,
 	markLibraryTaskQueued,
+	matchesLocalFolderFilter,
+	moveLibraryWorksToFolder,
+	normalizeRelativeFolder,
 	prepareLibraryTask,
+	recoverPendingMigration,
 	removeLibraryWorks,
+	renameDownloadFolder,
 	renameLibraryWork,
+	resolveDownloadTargetDir,
 	runLibraryTask,
 	searchLibrary,
+	workLocalFolder,
 } from '../src/library/index.mjs';
 import {
 	clearSyncCircuitBreaker,
@@ -395,7 +405,15 @@ const STATE_PUSH_INTERVAL_MS = 200;
 export class LibraryBridge {
 	constructor(
 		directory,
-		{session, getOutputDir, readOutputDir, engineOptions, onState, onCollectionsState} = {},
+		{
+			session,
+			getOutputDir,
+			readOutputDir,
+			hasActiveDownloads,
+			engineOptions,
+			onState,
+			onCollectionsState,
+		} = {},
 	) {
 		this.directory = directory;
 		this.engineOptions = engineOptions ?? {};
@@ -405,6 +423,10 @@ export class LibraryBridge {
 		};
 		this.getOutputDir = getOutputDir ?? null;
 		this.readOutputDir = readOutputDir ?? null;
+		this.hasActiveDownloads =
+			typeof hasActiveDownloads === 'function'
+				? hasActiveDownloads
+				: () => this.active.size + this.preparing + this.urlDownloads.size > 0;
 		this.onState = typeof onState === 'function' ? onState : null;
 		this.onCollectionsState = typeof onCollectionsState === 'function' ? onCollectionsState : null;
 		this.active = new Map();
@@ -438,7 +460,29 @@ export class LibraryBridge {
 		this.lastStatePushAt = 0;
 		this.pushingState = false;
 		this.statePushQueued = false;
+		this.mutationInFlight = 0;
+		this.mutationTail = Promise.resolve();
 		this.closed = false;
+	}
+	async withMutationLock(fn) {
+		const prev = this.mutationTail;
+		let release;
+		this.mutationTail = new Promise((r) => {
+			release = r;
+		});
+		await prev;
+		this.mutationInFlight++;
+		try {
+			return await fn();
+		} finally {
+			this.mutationInFlight--;
+			release();
+		}
+	}
+	assertNotMutating() {
+		if (this.mutationInFlight > 0) {
+			throw new EngineError('busy', '当前正在调整或迁移下载目录，请稍后再试。');
+		}
 	}
 	markDirty() {
 		this.writeGeneration++;
@@ -915,6 +959,20 @@ export class LibraryBridge {
 				: typeof params.pageUrl === 'string' && /^https?:\/\//i.test(params.pageUrl)
 					? params.pageUrl
 					: undefined;
+		this.assertNotMutating();
+		this.preparing++;
+		let baseOutputDir;
+		let targetSubfolder;
+		let outputDir;
+		try {
+			baseOutputDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
+			targetSubfolder = normalizeRelativeFolder(params?.subfolder ?? '');
+			outputDir = targetSubfolder
+				? await resolveDownloadTargetDir(baseOutputDir, targetSubfolder, this.options)
+				: baseOutputDir;
+		} finally {
+			this.preparing--;
+		}
 		const controller = new AbortController();
 		const state = {
 			id,
@@ -923,7 +981,7 @@ export class LibraryBridge {
 			title: cleanTitle,
 			platform,
 			kind: params.kind === 'audio' ? 'audio' : 'video',
-			folder: '',
+			folder: targetSubfolder,
 			sourceUrl: href,
 			referer: referer ?? null,
 			status: 'running',
@@ -940,7 +998,6 @@ export class LibraryBridge {
 		this.urlDownloads.set(id, state);
 		this.urlFailures.delete(key);
 		this.scheduleStatePush({immediate: true});
-		const outputDir = (await this.resolveOutputDir()) || defaultOutputDirectory();
 		const run = async () => {
 			try {
 				const {getOne} = await import('../bin/get.mjs');
@@ -996,6 +1053,7 @@ export class LibraryBridge {
 						title: state.title,
 						author: '',
 						platform,
+						folder: targetSubfolder,
 						status: 'failed',
 						reason,
 						sourceUrl: href,
@@ -1056,6 +1114,7 @@ export class LibraryBridge {
 		if (!this.recovery) {
 			this.recovery = clearAbandonedAttachments(this.directory)
 				.then(() => clearAbandonedDownloads(libraryRoot(this.options)))
+				.then(() => recoverPendingMigration(this.options).catch(() => {}))
 				.then(() => listRecoverableNativeTasks(this.options))
 				.then((tasks) => {
 					for (const task of tasks)
@@ -1165,12 +1224,38 @@ export class LibraryBridge {
 			case 'librarySearch': {
 				const rawFilters =
 					params.filters && typeof params.filters === 'object' ? params.filters : {};
-				const {limit: filterLimit, sort: filterSort, kind, ...dbFilters} = rawFilters;
+				const {
+					limit: filterLimit,
+					sort: filterSort,
+					kind,
+					localFolder: filterLocalFolder,
+					...dbFilters
+				} = rawFilters;
+				const localFolder =
+					typeof params.localFolder === 'string'
+						? params.localFolder
+						: typeof filterLocalFolder === 'string'
+							? filterLocalFolder
+							: '';
+				const baseOutputDir = await this.readConfiguredOutputDir();
+				const baseOutputReal = await import('node:fs/promises').then(({realpath}) =>
+					realpath(baseOutputDir).catch(() => path.resolve(baseOutputDir)),
+				);
 				const results = (await searchLibrary(dbFilters, this.options)).filter(
 					(w) => !isEmptyPartialShell(w),
 				);
 				const root = libraryRoot(this.options);
+				const localFolderScope =
+					typeof params.localFolderScope === 'string' ? params.localFolderScope : null;
 				const matched = results.filter((work) => {
+					if (
+						(localFolder || localFolderScope) &&
+						!matchesLocalFolderFilter(work, localFolder, baseOutputReal, {
+							scope: localFolderScope,
+						})
+					) {
+						return false;
+					}
 					const k = desktopKind(work);
 					if (!kind) return true;
 					if (kind === 'video') return k === 'video' || k === 'audio';
@@ -1243,6 +1328,7 @@ export class LibraryBridge {
 							filepath,
 							primaryFile: primaryFileFor(root, work),
 							savedDir: work.savedDir ?? null,
+							localFolder: workLocalFolder(work, baseOutputReal),
 							status,
 							sourceUrl,
 							kind: desktopKind({kind: workKind, platform, bodyFormat, attachments}),
@@ -1276,20 +1362,108 @@ export class LibraryBridge {
 					folders: {...dbSummary.folders},
 				};
 			}
+			case 'libraryFolders': {
+				const outputDir = await this.readConfiguredOutputDir();
+				return listDownloadFolders(outputDir, this.options);
+			}
+			case 'libraryFolderCreate': {
+				return this.withMutationLock(async () => {
+					const outputDir =
+						(await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+					const res = await createDownloadFolder(
+						outputDir,
+						{
+							parent: typeof params.parent === 'string' ? params.parent : '',
+							name: params.name,
+						},
+						this.options,
+					);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
+			}
+			case 'libraryFolderRename': {
+				return this.withMutationLock(async () => {
+					if (this.hasActiveDownloads()) {
+						throw new EngineError('busy', '当前有进行中的下载任务，请等待完成后再重命名子文件夹。');
+					}
+					const outputDir =
+						(await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+					const res = await renameDownloadFolder(
+						outputDir,
+						{folderPath: params.path, newName: params.newName},
+						this.options,
+					);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
+			}
+			case 'libraryFolderDelete': {
+				return this.withMutationLock(async () => {
+					if (this.hasActiveDownloads()) {
+						throw new EngineError('busy', '当前有进行中的下载任务，请等待完成后再删除子文件夹。');
+					}
+					const outputDir =
+						(await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+					const res = await deleteDownloadFolder(
+						outputDir,
+						{
+							folderPath: params.path,
+							mode: params.mode === 'trash' ? 'trash' : 'move_to_root',
+						},
+						this.options,
+					);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
+			}
+			case 'libraryMoveWorks': {
+				return this.withMutationLock(async () => {
+					const keys = Array.isArray(params.keys) ? params.keys : [];
+					const dbSummary = await this.readDbSummary();
+					const activeKeys = new Set([
+						...[...this.liveItems.values()].map((i) => i.key),
+						...[...this.urlDownloads.values()].map((i) => i.key),
+						...dbSummary.queued.map((i) => i.key),
+					]);
+					if (keys.some((k) => activeKeys.has(k))) {
+						throw new EngineError('busy', '选中的条目正在下载或排队中，请等待完成后再移动。');
+					}
+					const outputDir =
+						(await this.resolveOutputDir()) || (await this.readConfiguredOutputDir());
+					const res = await moveLibraryWorksToFolder(
+						outputDir,
+						keys,
+						typeof params.targetFolder === 'string' ? params.targetFolder : '',
+						this.options,
+					);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
+			}
 			case 'libraryRemove': {
-				const res = await removeLibraryWorks(params.keys, this.options);
-				this.markDirty();
-				this.scheduleStatePush({immediate: true});
-				return res;
+				return this.withMutationLock(async () => {
+					const res = await removeLibraryWorks(params.keys, this.options);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
 			}
 			case 'libraryRename': {
-				const res = await renameLibraryWork(params.key, params.title, this.options);
-				this.markDirty();
-				this.scheduleStatePush({immediate: true});
-				return res;
+				return this.withMutationLock(async () => {
+					const res = await renameLibraryWork(params.key, params.title, this.options);
+					this.markDirty();
+					this.scheduleStatePush({immediate: true});
+					return res;
+				});
 			}
 			case 'libraryRetry':
 			case 'libraryResume': {
+				this.assertNotMutating();
 				if (params.id === 'url' && method === 'libraryRetry') {
 					const key = Array.isArray(params.selected) ? params.selected[0] : null;
 					const failed = key ? this.urlFailures.get(key) : [...this.urlFailures.values()][0];
@@ -1298,30 +1472,38 @@ export class LibraryBridge {
 						url: failed.sourceUrl,
 						title: failed.title,
 						referer: failed.referer,
+						subfolder: failed.folder || '',
 					});
 				}
-				const task = await getLibraryTask(params.id, this.options);
-				if (
-					params.selected !== undefined &&
-					(!Array.isArray(params.selected) || !params.selected.every((k) => typeof k === 'string'))
-				)
-					fail();
-				if (this.active.has(task.id)) throw new EngineError('busy', '这个任务还在保存中。');
-				await markLibraryTaskQueued(
-					task.id,
-					this.options,
-					method === 'libraryRetry' ? {selected: params.selected} : undefined,
-				);
-				this.markDirty();
-				const queuedTask = this.queue(
-					{...task, status: 'queued'},
-					method === 'libraryRetry',
-					params.selected,
-				);
-				this.scheduleStatePush({immediate: true});
-				return queuedTask;
+				this.preparing++;
+				try {
+					const task = await getLibraryTask(params.id, this.options);
+					if (
+						params.selected !== undefined &&
+						(!Array.isArray(params.selected) ||
+							!params.selected.every((k) => typeof k === 'string'))
+					)
+						fail();
+					if (this.active.has(task.id)) throw new EngineError('busy', '这个任务还在保存中。');
+					await markLibraryTaskQueued(
+						task.id,
+						this.options,
+						method === 'libraryRetry' ? {selected: params.selected} : undefined,
+					);
+					this.markDirty();
+					const queuedTask = this.queue(
+						{...task, status: 'queued'},
+						method === 'libraryRetry',
+						params.selected,
+					);
+					this.scheduleStatePush({immediate: true});
+					return queuedTask;
+				} finally {
+					this.preparing--;
+				}
 			}
 			case 'libraryStart': {
+				this.assertNotMutating();
 				this.preparing++;
 				try {
 					const manifest = structuredClone(params.manifest);
@@ -1368,10 +1550,12 @@ export class LibraryBridge {
 							/* prepareLibraryTask reports invalid entries */
 						}
 					}
+					const targetSubfolder = normalizeRelativeFolder(params.subfolder ?? '');
 					const task = await prepareLibraryTask(manifest, {
 						...this.options,
 						selected,
 						nativeQueue: true,
+						subfolder: targetSubfolder || undefined,
 						deferAttachment: transfers.deferAttachment,
 					});
 					this.recentStarts.set(fp, {taskId: task.id, createdAt: Date.now()});
@@ -1579,6 +1763,7 @@ export class LibraryBridge {
 					url: item.sourceUrl,
 					title: item.title || undefined,
 					kind: item.kind === 'audio' ? 'audio' : 'video',
+					subfolder: typeof params.subfolder === 'string' ? params.subfolder : undefined,
 				});
 			}
 			default:

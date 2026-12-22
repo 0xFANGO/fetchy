@@ -1,5 +1,7 @@
 import AppKit
+import KubaiIcons
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 struct FetchyFailure: LocalizedError {
@@ -269,7 +271,8 @@ struct LocalCommands {
   }
 
   private static let readOnlyRPCMethods: Set<String> = [
-    "libraryDownloads", "libraryStats", "librarySearch", "dependencies", "getSettings",
+    "libraryDownloads", "libraryStats", "librarySearch", "libraryFolders", "dependencies",
+    "getSettings", "inspectOutputDir",
     "collectionsList", "collectionsQuery", "collectionsGet", "collectionsSyncStatus",
   ]
 
@@ -283,6 +286,28 @@ struct LocalCommands {
       return ("libraryDownloads", [:], 20)
     case "stats":
       return ("libraryStats", [:], 20)
+    case "folders":
+      return ("libraryFolders", [:], 20)
+    case "folder-create":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      return ("libraryFolderCreate", body, 20)
+    case "folder-rename":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      return ("libraryFolderRename", body, 30)
+    case "folder-delete":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      return ("libraryFolderDelete", body, 45)
+    case "move-works":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      return ("libraryMoveWorks", body, 60)
     case "deps":
       return ("dependencies", [:], 15)
     case "settings":
@@ -290,6 +315,16 @@ struct LocalCommands {
     case "set-output-dir":
       guard let dir = args.first else { return nil }
       return ("saveSettings", ["outputDir": dir, "source": "desktop"], 15)
+    case "inspect-output-dir":
+      guard let dir = args.first else { return nil }
+      return ("inspectOutputDir", ["outputDir": dir], 20)
+    case "change-output-dir":
+      guard let payload,
+        let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+      else { return nil }
+      var merged = body
+      merged["source"] = "desktop"
+      return ("changeOutputDir", merged, 300)
     case "download-url":
       guard let payload,
         let body = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
@@ -342,6 +377,7 @@ struct LocalCommands {
       let kind = args.indices.contains(5) ? args[5] : ""
       let limit = args.indices.contains(6) ? (Int(args[6]) ?? 60) : 60
       let sort = args.indices.contains(7) ? args[7] : ""
+      let localFolder = args.indices.contains(8) ? args[8] : ""
       var filters: [String: Any] = [
         "query": query,
         "platform": platform,
@@ -351,6 +387,7 @@ struct LocalCommands {
         "limit": limit,
       ]
       if !sort.isEmpty { filters["sort"] = sort }
+      if !localFolder.isEmpty { filters["localFolder"] = localFolder }
       return ("librarySearch", ["filters": filters, "offset": offset, "limit": limit, "paginated": true], 25)
     case "collections-list":
       return ("collectionsList", [:], 20)
@@ -544,13 +581,10 @@ struct SelectionSheet: View {
   }
 }
 
-// MARK: - Brand Accent, Platforms & URL Helpers
-
-/// Unified Fetchy vermilion brand accent (#C94227).
-let fetchyAccent = Color(red: 0.788, green: 0.259, blue: 0.153)
+// MARK: - Platforms & URL Helpers
 
 enum Pane: Hashable {
-  case downloads, collections, browser, accounts
+  case downloads, collections, browser
 }
 
 /// Supported platform quick-jump shortcuts to each platform's favorites/bookmarks page.
@@ -814,6 +848,7 @@ struct LibraryEntry: Identifiable, Equatable {
   let file: URL?
   let primaryFile: URL?
   let savedDir: URL?
+  let localFolder: String?
   let cover: URL?
   let coverKind: String?
   let sourceUrl: String?
@@ -835,6 +870,7 @@ struct LibraryEntry: Identifiable, Equatable {
     file = (row["filepath"] as? String).map { URL(fileURLWithPath: $0) }
     primaryFile = (row["primaryFile"] as? String).map { URL(fileURLWithPath: $0) }
     savedDir = (row["savedDir"] as? String).map { URL(fileURLWithPath: $0, isDirectory: true) }
+    localFolder = row["localFolder"] as? String
     cover = (row["cover"] as? String).map { URL(fileURLWithPath: $0) }
     coverKind = row["coverKind"] as? String
     sourceUrl = row["sourceUrl"] as? String
@@ -1041,6 +1077,10 @@ struct FailedDownloadItem: Identifiable, Equatable {
   @Published var downloadsDir: URL?
   @Published var active: [ActiveDownloadItem] = []
   @Published var failed: [FailedDownloadItem] = []
+  @Published var folders: [DownloadFolderNode] = []
+  @Published var folderAllCount = 0
+  @Published var folderRootCount = 0
+  @Published var activeScope: DownloadsScope = .all
   @Published var revision = 0
   @Published var notice = ""
   @Published var noticeCode: String?
@@ -1055,6 +1095,7 @@ struct FailedDownloadItem: Identifiable, Equatable {
   private var hasInitialSnapshot = false
   private var previousActiveByKey: [String: ActiveDownloadItem] = [:]
   private var previousFailedKeys: Set<String> = []
+  private let folderWatcher = SubfolderWatcher()
 
   var hasInterrupted: Bool { active.contains(where: \.isInterrupted) }
 
@@ -1160,7 +1201,17 @@ struct FailedDownloadItem: Identifiable, Equatable {
     onDownloadsUpdated?(nextActive, nextFailed)
 
     if let dir = (res["downloadsDir"] as? String) ?? (res["outputDir"] as? String), !dir.isEmpty {
-      downloadsDir = URL(fileURLWithPath: dir, isDirectory: true)
+      let nextURL = URL(fileURLWithPath: dir, isDirectory: true)
+      let dirChanged = downloadsDir?.standardizedFileURL.path != nextURL.standardizedFileURL.path
+      downloadsDir = nextURL
+      folderWatcher.watch(directory: nextURL) { [weak self] in
+        Task { await self?.refreshFolders() }
+      }
+      if dirChanged || worksChanged {
+        Task { await refreshFolders() }
+      }
+    } else if worksChanged {
+      Task { await refreshFolders() }
     }
 
     // Update Dock icon badge
@@ -1172,11 +1223,161 @@ struct FailedDownloadItem: Identifiable, Equatable {
     try? await NativeSocketClient.shared.ensureCompatibleDaemon()
     startPushListener()
     FetchyNotifications.requestAuthorizationIfNeeded()
+    await refresh()
+    await refreshFolders()
+    folderWatcher.watch(directory: effectiveDownloadsDir) { [weak self] in
+      Task { await self?.refreshFolders() }
+    }
     while !Task.isCancelled {
-      await refresh()
       let intervalNs: UInt64 = active.isEmpty ? 15_000_000_000 : 1_200_000_000
       try? await Task.sleep(nanoseconds: intervalNs)
+      guard !Task.isCancelled else { break }
+      await refresh()
     }
+  }
+
+  func refreshFolders() async {
+    guard let res = try? await commands.run(["folders"], bridge: true) as? [String: Any] else {
+      return
+    }
+    applyFoldersPayload(res)
+  }
+
+  private func applyFoldersPayload(_ res: [String: Any]) {
+    let parsed = (res["folders"] as? [[String: Any]] ?? []).compactMap(DownloadFolderNode.init)
+    folders = parsed
+    folderAllCount = (res["allCount"] as? NSNumber)?.intValue ?? stats.total
+    folderRootCount = (res["rootCount"] as? NSNumber)?.intValue ?? 0
+    if let dir = res["outputDir"] as? String, !dir.isEmpty {
+      downloadsDir = URL(fileURLWithPath: dir, isDirectory: true)
+    }
+    if case .folder(let currentPath) = activeScope,
+      !parsed.contains(where: { $0.path == currentPath })
+    {
+      activeScope = .all
+    }
+  }
+
+  func createFolder(parent: String = "", name: String) async throws -> String {
+    let body: [String: Any] = ["parent": parent, "name": name]
+    let data = try JSONSerialization.data(withJSONObject: body)
+    guard
+      let res = try await commands.run(["folder-create"], bridge: true, payload: data)
+        as? [String: Any]
+    else {
+      throw FetchyFailure(text: "创建子文件夹失败。")
+    }
+    applyFoldersPayload(res)
+    return (res["created"] as? String) ?? name
+  }
+
+  func renameFolder(path: String, newName: String) async throws -> String {
+    let body: [String: Any] = ["path": path, "newName": newName]
+    let data = try JSONSerialization.data(withJSONObject: body)
+    guard
+      let res = try await commands.run(["folder-rename"], bridge: true, payload: data)
+        as? [String: Any]
+    else {
+      throw FetchyFailure(text: "重命名子文件夹失败。")
+    }
+    let nextPath = (res["to"] as? String) ?? path
+    // Remap activeScope BEFORE applyFoldersPayload so renaming the currently viewed folder
+    // stays focused on the renamed folder instead of resetting to .all.
+    if case .folder(let current) = activeScope {
+      if current == path {
+        activeScope = .folder(nextPath)
+      } else if current.hasPrefix(path + "/") {
+        activeScope = .folder(nextPath + current.dropFirst(path.count))
+      }
+    }
+    applyFoldersPayload(res)
+    revision += 1
+    return nextPath
+  }
+
+  func deleteFolder(path: String, mode: String) async throws -> DeleteFolderReceipt {
+    let body: [String: Any] = ["path": path, "mode": mode]
+    let data = try JSONSerialization.data(withJSONObject: body)
+    guard
+      let res = try await commands.run(["folder-delete"], bridge: true, payload: data)
+        as? [String: Any]
+    else {
+      throw FetchyFailure(text: "删除子文件夹失败。")
+    }
+    if case .folder(let current) = activeScope,
+      current == path || current.hasPrefix(path + "/")
+    {
+      activeScope = .all
+    }
+    applyFoldersPayload(res)
+    revision += 1
+    let trashPaths = res["trashFiles"] as? [String] ?? []
+    let trashURLs = trashPaths.map { URL(fileURLWithPath: $0) }
+      .filter { FileManager.default.fileExists(atPath: $0.path) }
+    return DeleteFolderReceipt(
+      removedDirectory: (res["removedDirectory"] as? Bool) ?? (mode == "trash"),
+      movedToRoot: (res["movedToRoot"] as? NSNumber)?.intValue ?? 0,
+      trashFiles: trashURLs
+    )
+  }
+
+  func moveWorks(keys: [String], to targetFolder: String) async throws -> MoveWorksReceipt {
+    let body: [String: Any] = ["keys": keys, "targetFolder": targetFolder]
+    let data = try JSONSerialization.data(withJSONObject: body)
+    guard
+      let res = try await commands.run(["move-works"], bridge: true, payload: data)
+        as? [String: Any]
+    else {
+      throw FetchyFailure(text: "移动文件失败。")
+    }
+    applyFoldersPayload(res)
+    revision += 1
+    return MoveWorksReceipt(
+      moved: (res["moved"] as? [String])?.count ?? 0,
+      alreadyInTarget: (res["alreadyInTarget"] as? [String])?.count ?? 0,
+      missing: (res["missing"] as? [String])?.count ?? 0,
+      unavailable: (res["unavailable"] as? [String])?.count ?? 0
+    )
+  }
+
+  func inspectOutputDir(_ url: URL) async throws -> OutputDirInspection {
+    guard
+      let res = try await commands.run(["inspect-output-dir", url.path], bridge: true)
+        as? [String: Any],
+      let inspection = OutputDirInspection(res)
+    else {
+      throw FetchyFailure(text: "无法检查目标下载目录。")
+    }
+    return inspection
+  }
+
+  func changeOutputDir(_ url: URL, mode: String) async throws -> Int {
+    let body: [String: Any] = ["outputDir": url.path, "mode": mode]
+    let data = try JSONSerialization.data(withJSONObject: body)
+    let res =
+      try await commands.run(["change-output-dir"], bridge: true, payload: data) as? [String: Any]
+    let saved =
+      (res?["outputDir"] as? String)
+      ?? ((res?["settings"] as? [String: Any])?["outputDir"] as? String)
+      ?? url.path
+    let nextURL = URL(fileURLWithPath: saved, isDirectory: true)
+    downloadsDir = nextURL
+    activeScope = .all
+    folderWatcher.watch(directory: nextURL) { [weak self] in
+      Task { await self?.refreshFolders() }
+    }
+    await refreshFolders()
+    revision += 1
+    let migration = res?["migration"] as? [String: Any]
+    return (migration?["updatedWorks"] as? NSNumber)?.intValue ?? 0
+  }
+
+  func openSubfolderInFinder(_ relativePath: String) {
+    let target = relativePath.isEmpty
+      ? effectiveDownloadsDir
+      : effectiveDownloadsDir.appendingPathComponent(relativePath, isDirectory: true)
+    try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+    NSWorkspace.shared.open(target)
   }
 
   func checkDependencies(force: Bool = false) async {
@@ -1238,12 +1439,14 @@ struct FailedDownloadItem: Identifiable, Equatable {
   }
 
   func startUrlDownload(
-    _ url: String, title: String? = nil, referer: String? = nil, pageUrl: String? = nil
+    _ url: String, title: String? = nil, referer: String? = nil, pageUrl: String? = nil,
+    subfolder: String? = nil
   ) async -> Bool {
     var body: [String: Any] = ["url": url]
     if let title, !title.isEmpty { body["title"] = title }
     if let referer, !referer.isEmpty { body["referer"] = referer }
     if let pageUrl, !pageUrl.isEmpty { body["pageUrl"] = pageUrl }
+    if let subfolder, !subfolder.isEmpty { body["subfolder"] = subfolder }
     guard let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
     do {
       _ = try await commands.run(["download-url"], bridge: true, payload: data)
@@ -1391,17 +1594,36 @@ struct ToastBanner: View {
   }
 }
 
-// MARK: - AppState & MainView
+// MARK: - AppState & Unified NavigationSplitView Shell
 
 @MainActor final class AppState: ObservableObject {
   @Published var pane: Pane = .downloads {
     didSet {
       browser.isPaneActive = (pane == .browser)
+      if pane != .downloads {
+        hasFloatingSelectionBar = false
+      }
     }
   }
   @Published var focusedSite: String?
   @Published var signedInSites: Set<String> = []
   @Published var toast: ToastMessage?
+  @Published var hasFloatingSelectionBar = false
+
+  // Unified toolbar search (bound to native .searchable)
+  @Published var downloadsSearchText = ""
+
+  // View & inspector states surfaced in unified toolbar
+  @Published var downloadsInspectorVisible = false
+  @Published var showNewDownloadSheet = false
+  @Published var showShortcutsSheet = false
+
+  // Folder CRUD sheet states (accessible from sidebar & Downloads context menu)
+  @Published var createFolderParent: String? = nil
+  @Published var showCreateFolderSheet = false
+  @Published var createFolderMoveKeys: [String] = []
+  @Published var renamingFolder: DownloadFolderNode? = nil
+  @Published var deletingFolder: DownloadFolderNode? = nil
 
   // Menu & keyboard shortcut triggers
   @Published var openImportManifestToken = 0
@@ -1409,6 +1631,8 @@ struct ToastBanner: View {
   @Published var toggleInspectorToken = 0
   @Published var quickLookToken = 0
   @Published var findInPageToken = 0
+  @Published var keyCommandToken = 0
+  @Published var lastKeyCommand: KeyCommandEvent?
 
   let browser = BrowserModel()
   let downloads = DownloadsModel()
@@ -1460,6 +1684,42 @@ struct ToastBanner: View {
     }
   }
 
+  func emitKeyCommand(_ command: KeyCommandEvent) {
+    lastKeyCommand = command
+    keyCommandToken += 1
+  }
+
+  func focusToolbarSearchField() {
+    guard let win = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+    if let field = findSearchField(in: win.contentView?.superview ?? win.contentView) {
+      win.makeFirstResponder(field)
+      field.selectText(nil)
+      return
+    }
+    if let toolbar = win.toolbar {
+      for item in toolbar.items {
+        if let searchItem = item as? NSSearchToolbarItem {
+          searchItem.beginSearchInteraction()
+          return
+        }
+        if let field = item.view as? NSSearchField {
+          win.makeFirstResponder(field)
+          field.selectText(nil)
+          return
+        }
+      }
+    }
+  }
+
+  private func findSearchField(in view: NSView?) -> NSSearchField? {
+    guard let view else { return nil }
+    if let field = view as? NSSearchField { return field }
+    for sub in view.subviews {
+      if let found = findSearchField(in: sub) { return found }
+    }
+    return nil
+  }
+
   func showToast(
     _ text: String, style: ToastStyle = .info, actionTitle: String? = nil,
     action: (() -> Void)? = nil
@@ -1488,10 +1748,18 @@ struct ToastBanner: View {
   func open(_ url: String, signingIn: Bool = false) {
     pane = .browser
     browser.go(url)
+    bringMainWindowForward()
     if signingIn {
       Task {
         if let info = try? await browser.siteInfo(url) { focusedSite = info.site }
       }
+    }
+  }
+
+  func bringMainWindowForward() {
+    if let mainWindow = NSApp.windows.first(where: { $0 is FetchyMainWindow }) {
+      mainWindow.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
     }
   }
 
@@ -1506,7 +1774,7 @@ struct ToastBanner: View {
       open(fallback, signingIn: true)
     } else {
       if !site.isEmpty { focusedSite = site }
-      pane = .accounts
+      openSettings(tab: .accounts)
     }
   }
 
@@ -1535,10 +1803,17 @@ struct ToastBanner: View {
   func openFavorites(_ shortcut: PlatformShortcut) {
     pane = .browser
     browser.openFavorites(shortcut)
+    bringMainWindowForward()
   }
 
   func openSettings(tab: SettingsTab = .general) {
     SettingsWindowController.shared.open(app: self, tab: tab)
+  }
+
+  func promptCreateFolder(parent: String = "", thenMoveKeys keys: [String] = []) {
+    createFolderParent = parent
+    createFolderMoveKeys = keys
+    showCreateFolderSheet = true
   }
 
   func pasteAndDownloadFromClipboard() {
@@ -1551,21 +1826,24 @@ struct ToastBanner: View {
     queueURLs(urls)
   }
 
-  func queueURLs(_ urls: [String]) {
+  func queueURLs(_ urls: [String], subfolder: String? = nil) {
     guard !urls.isEmpty else { return }
     let batch = Array(urls.prefix(20))
+    let targetSubfolder = subfolder ?? downloads.activeScope.activeSubfolderTarget
+    let destHint = targetSubfolder.map { "至「\($0)」" } ?? ""
     showToast(
-      batch.count == 1 ? "正在加入下载队列…" : "正在将 \(batch.count) 个链接加入队列…", style: .info)
+      batch.count == 1 ? "正在加入下载队列\(destHint)…" : "正在将 \(batch.count) 个链接加入队列\(destHint)…",
+      style: .info)
     Task {
       var okCount = 0
       for url in batch {
-        if await downloads.startUrlDownload(url) {
+        if await downloads.startUrlDownload(url, subfolder: targetSubfolder) {
           okCount += 1
         }
       }
       if okCount > 0 {
         showToast(
-          okCount == 1 ? "已加入下载队列" : "已将 \(okCount) 个链接加入下载队列",
+          okCount == 1 ? "已加入下载队列\(destHint)" : "已将 \(okCount) 个链接加入下载队列\(destHint)",
           style: .success)
       } else {
         let msg = downloads.notice.isEmpty ? "加入下载失败，请检查链接后重试。" : downloads.notice
@@ -1580,138 +1858,1326 @@ struct ToastBanner: View {
 
 struct MainView: View {
   @EnvironmentObject var app: AppState
+  @ObservedObject private var downloads: DownloadsModel
+  @ObservedObject private var collections: CollectionsModel
+  @ObservedObject private var browser: BrowserModel
+  @AppStorage("library.view") private var downloadsViewMode = "grid"
+  @State private var columnVisibility: NavigationSplitViewVisibility = .all
+  @State private var expandedPlatforms: Set<String> = ["xiaohongshu", "bilibili", "x", "youtube"]
+
+  init(app: AppState) {
+    _downloads = ObservedObject(wrappedValue: app.downloads)
+    _collections = ObservedObject(wrappedValue: app.collections)
+    _browser = ObservedObject(wrappedValue: app.browser)
+  }
 
   private var activeCount: Int {
-    app.downloads.active.filter { !$0.isInterrupted }.count
+    downloads.active.filter { !$0.isInterrupted }.count
+  }
+
+  private var searchBinding: Binding<String> {
+    Binding(
+      get: {
+        switch app.pane {
+        case .downloads: return app.downloadsSearchText
+        case .collections: return collections.searchText
+        case .browser: return browser.findQuery
+        }
+      },
+      set: { newValue in
+        switch app.pane {
+        case .downloads:
+          app.downloadsSearchText = newValue
+        case .collections:
+          collections.searchText = newValue
+          collections.onSearchTextChanged()
+        case .browser:
+          browser.findQuery = newValue
+          if !browser.showingStartPage {
+            browser.findInPage(backwards: false)
+          }
+        }
+      }
+    )
+  }
+
+  private var searchPrompt: String {
+    switch app.pane {
+    case .downloads: return "搜索已下载内容，或粘贴链接"
+    case .collections: return "搜索收藏标题、作者或笔记"
+    case .browser: return "在当前网页中查找"
+    }
+  }
+
+  private var navigationTitleText: String {
+    switch app.pane {
+    case .downloads:
+      return downloads.activeScope.displayTitle
+    case .collections:
+      return collectionsScopeTitle
+    case .browser:
+      return browser.showingStartPage ? "浏览器" : (browser.pageTitle.isEmpty ? "浏览器" : browser.pageTitle)
+    }
+  }
+
+  private var navigationSubtitleText: String {
+    switch app.pane {
+    case .downloads:
+      if case .folder(let rel) = downloads.activeScope {
+        return rel
+      }
+      return abbreviateHomePath(downloads.effectiveDownloadsDir.path)
+    case .collections:
+      return collections.totalItems > 0 ? "共 \(collections.totalItems) 条收藏" : "多平台收藏索引"
+    case .browser:
+      return browser.showingStartPage ? "起始页" : (browser.currentUrl?.host ?? "")
+    }
+  }
+
+  private var collectionsScopeTitle: String {
+    switch collections.selection {
+    case .all: return "全部收藏"
+    case .recent: return "最近新增"
+    case .platform(let p): return platformName(p)
+    case .folder(let p, let key):
+      if let folder = collections.platforms.first(where: { $0.platform == p })?
+        .folders.first(where: { $0.key == key })
+      {
+        return folder.name
+      }
+      return platformName(p)
+    }
+  }
+
+  private var activeBackfillTarget: (platform: String, folder: CollectionFolder)? {
+    switch collections.selection {
+    case .folder(let platform, let folderKey):
+      if let group = collections.platforms.first(where: { $0.platform == platform }),
+        let folder = group.folders.first(where: { $0.key == folderKey }),
+        folder.canBackfill
+      {
+        return (platform, folder)
+      }
+      return nil
+    case .platform(let platform):
+      if let group = collections.platforms.first(where: { $0.platform == platform }),
+        let folder = group.folders.first(where: { $0.canBackfill })
+      {
+        return (platform, folder)
+      }
+      return nil
+    case .all, .recent:
+      return nil
+    }
   }
 
   var body: some View {
-    ZStack(alignment: .bottom) {
-      // Keep all 4 panes alive so switching tabs is instantaneous with zero state loss or spinner flash.
-      ZStack {
-        DownloadsHomePane(downloads: app.downloads)
-          .opacity(app.pane == .downloads ? 1 : 0)
-          .allowsHitTesting(app.pane == .downloads)
-          .accessibilityHidden(app.pane != .downloads)
+    NavigationSplitView(columnVisibility: $columnVisibility) {
+      unifiedSidebar
+        .navigationSplitViewColumnWidth(min: 204, ideal: 232, max: 296)
+    } detail: {
+      ZStack(alignment: .bottom) {
+        // Keep all 3 workspaces alive so switching is instantaneous with zero state loss.
+        ZStack {
+          DownloadsHomePane(downloads: downloads)
+            .opacity(app.pane == .downloads ? 1 : 0)
+            .allowsHitTesting(app.pane == .downloads)
+            .accessibilityHidden(app.pane != .downloads)
 
-        CollectionsView(model: app.collections)
-          .opacity(app.pane == .collections ? 1 : 0)
-          .allowsHitTesting(app.pane == .collections)
-          .accessibilityHidden(app.pane != .collections)
+          CollectionsView(model: collections)
+            .opacity(app.pane == .collections ? 1 : 0)
+            .allowsHitTesting(app.pane == .collections)
+            .accessibilityHidden(app.pane != .collections)
 
-        BrowserPane(browser: app.browser)
-          .opacity(app.pane == .browser ? 1 : 0)
-          .allowsHitTesting(app.pane == .browser)
-          .accessibilityHidden(app.pane != .browser)
-
-        AccountsPane()
-          .opacity(app.pane == .accounts ? 1 : 0)
-          .allowsHitTesting(app.pane == .accounts)
-          .accessibilityHidden(app.pane != .accounts)
-      }
-
-      if let toast = app.toast {
-        ToastBanner(toast: toast) {
-          app.dismissToast()
+          BrowserPane(browser: browser)
+            .opacity(app.pane == .browser ? 1 : 0)
+            .allowsHitTesting(app.pane == .browser)
+            .accessibilityHidden(app.pane != .browser)
         }
-        .padding(.bottom, 18)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
-        .zIndex(100)
+
+        if let toast = app.toast {
+          ToastBanner(toast: toast) {
+            app.dismissToast()
+          }
+          .padding(.bottom, app.hasFloatingSelectionBar ? 74 : 18)
+          .transition(.move(edge: .bottom).combined(with: .opacity))
+          .zIndex(100)
+        }
+      }
+      .navigationTitle(navigationTitleText)
+      .navigationSubtitle(navigationSubtitleText)
+      .toolbar {
+        unifiedToolbarContent
+      }
+    }
+    .navigationSplitViewStyle(.balanced)
+    .searchable(text: searchBinding, placement: .toolbar, prompt: searchPrompt)
+    .onSubmit(of: .search) {
+      if app.pane == .downloads {
+        let links = extractDownloadableURLs(from: app.downloadsSearchText)
+        if !links.isEmpty {
+          app.downloadsSearchText = ""
+          app.queueURLs(links)
+        }
+      } else if app.pane == .browser && !browser.showingStartPage {
+        browser.findInPage(backwards: false)
       }
     }
     .frame(minWidth: 960, minHeight: 620)
     .tint(fetchyAccent)
-    .toolbar {
-      ToolbarItem(placement: .principal) {
-        HStack(spacing: 2) {
-          panePill(
-            title: "下载",
-            symbol: "arrow.down.circle",
-            badge: activeCount,
-            active: app.pane == .downloads
-          ) { app.pane = .downloads }
-          panePill(
-            title: "收藏夹",
-            symbol: "bookmark.square",
-            badge: 0,
-            active: app.pane == .collections
-          ) { app.pane = .collections }
-          panePill(
-            title: "浏览器",
-            symbol: "safari",
-            badge: 0,
-            active: app.pane == .browser
-          ) { app.pane = .browser }
-          panePill(
-            title: "账号",
-            symbol: "person.crop.circle",
-            badge: 0,
-            active: app.pane == .accounts
-          ) { app.pane = .accounts }
+    .onChange(of: app.focusSearchToken) { _, _ in
+      if app.pane == .downloads || app.pane == .collections {
+        app.focusToolbarSearchField()
+      }
+    }
+    .sheet(isPresented: $app.showNewDownloadSheet) {
+      NewDownloadSheet(targetSubfolder: downloads.activeScope.activeSubfolderTarget) { urls in
+        app.queueURLs(urls)
+      }
+    }
+    .sheet(isPresented: $app.showCreateFolderSheet) {
+      FolderNameSheet(
+        title: app.createFolderParent.map { $0.isEmpty ? "新建子文件夹" : "在「\($0)」下新建子文件夹" }
+          ?? "新建子文件夹",
+        initialName: "",
+        confirmTitle: "创建"
+      ) { name in
+        let parent = app.createFolderParent ?? ""
+        let moveKeys = app.createFolderMoveKeys
+        app.createFolderMoveKeys = []
+        Task {
+          do {
+            let created = try await downloads.createFolder(parent: parent, name: name)
+            if !moveKeys.isEmpty {
+              let receipt = try await downloads.moveWorks(keys: moveKeys, to: created)
+              app.showToast("已创建「\(name)」并移入 \(receipt.moved) 项", style: .success)
+            } else {
+              app.showToast("已创建子文件夹「\(name)」", style: .success)
+            }
+            downloads.activeScope = .folder(created)
+          } catch {
+            app.showToast(error.localizedDescription, style: .error)
+          }
         }
-        .padding(3)
-        .background(
-          Capsule().fill(Color.primary.opacity(0.06))
-        )
+      }
+    }
+    .sheet(item: $app.renamingFolder) { folder in
+      FolderNameSheet(
+        title: "重命名子文件夹",
+        initialName: folder.name,
+        confirmTitle: "保存"
+      ) { newName in
+        Task {
+          do {
+            _ = try await downloads.renameFolder(path: folder.path, newName: newName)
+            app.showToast("已重命名为「\(newName)」", style: .success)
+          } catch {
+            app.showToast(error.localizedDescription, style: .error)
+          }
+        }
+      }
+    }
+    .confirmationDialog(
+      app.deletingFolder.map { "删除子文件夹「\($0.name)」？" } ?? "",
+      isPresented: Binding(
+        get: { app.deletingFolder != nil },
+        set: { if !$0 { app.deletingFolder = nil } }),
+      titleVisibility: .visible
+    ) {
+      if let folder = app.deletingFolder {
+        if folder.totalItemCount > 0 || folder.unindexedFileCount > 0 {
+          if folder.totalItemCount > 0 {
+            Button("仅删除文件夹，将 \(folder.totalItemCount) 项移回默认目录") {
+              let target = folder
+              app.deletingFolder = nil
+              performDeleteFolder(target, mode: "move_to_root")
+            }
+          }
+          Button(
+            folder.unindexedFileCount > 0
+              ? "将整个文件夹（含 \(folder.unindexedFileCount) 个其他文件）移到废纸篓"
+              : "将文件夹及其中 \(folder.totalItemCount) 项移到废纸篓",
+            role: .destructive
+          ) {
+            let target = folder
+            app.deletingFolder = nil
+            performDeleteFolder(target, mode: "trash")
+          }
+        } else {
+          Button("删除文件夹", role: .destructive) {
+            let target = folder
+            app.deletingFolder = nil
+            performDeleteFolder(target, mode: "move_to_root")
+          }
+        }
+        Button("取消", role: .cancel) { app.deletingFolder = nil }
+      }
+    } message: {
+      if let folder = app.deletingFolder {
+        if folder.unindexedFileCount > 0 {
+          Text(
+            "该文件夹内除已索引下载项外，还包含 \(folder.unindexedFileCount) 个非 Fetchy 文件。选择「移到废纸篓」会一并移入系统废纸篓。"
+          )
+        } else if folder.totalItemCount > 0 {
+          Text("可选择保留内容并移回默认下载目录，或连同文件夹一并移入系统废纸篓。")
+        } else {
+          Text("将移除此空子文件夹，不会影响其他已下载文件。")
+        }
+      }
+    }
+    .sheet(isPresented: $app.showShortcutsSheet) {
+      KeyboardShortcutsSheet()
+    }
+    .task {
+      collections.start()
+      await downloads.watch()
+    }
+  }
+
+  private func performDeleteFolder(_ folder: DownloadFolderNode, mode: String) {
+    Task {
+      do {
+        let receipt = try await downloads.deleteFolder(path: folder.path, mode: mode)
+        if !receipt.trashFiles.isEmpty {
+          let recycleError: Error? = await withCheckedContinuation { continuation in
+            NSWorkspace.shared.recycle(receipt.trashFiles) { _, error in
+              continuation.resume(returning: error)
+            }
+          }
+          if recycleError != nil {
+            app.showToast("已移除索引，但部分文件未能自动移入废纸篓。", style: .warning)
+            return
+          }
+        }
+        if mode == "trash" {
+          app.showToast("已将「\(folder.name)」移到废纸篓", style: .success)
+        } else if receipt.removedDirectory {
+          app.showToast("已删除子文件夹「\(folder.name)」", style: .success)
+        } else {
+          app.showToast(
+            "已将 \(receipt.movedToRoot) 项移回默认目录；文件夹内仍有其他文件，已保留原目录",
+            style: .info)
+        }
+      } catch {
+        app.showToast(error.localizedDescription, style: .error)
+      }
+    }
+  }
+
+  // MARK: - Unified Native Sidebar
+
+  private var unifiedSidebar: some View {
+    VStack(spacing: 0) {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          // 1. Primary 3-destination workspace switcher
+          VStack(spacing: 2) {
+            SidebarPrimaryRow(
+              title: "下载",
+              icon: .download,
+              badge: activeCount,
+              badgeIsActive: true,
+              selected: app.pane == .downloads
+            ) {
+              app.pane = .downloads
+            }
+
+            SidebarPrimaryRow(
+              title: "收藏夹",
+              icon: .bookmark,
+              badge: collections.totalItems,
+              badgeIsActive: false,
+              selected: app.pane == .collections
+            ) {
+              app.pane = .collections
+            }
+
+            SidebarPrimaryRow(
+              title: "浏览器",
+              icon: .compass,
+              badge: 0,
+              badgeIsActive: false,
+              selected: app.pane == .browser
+            ) {
+              app.pane = .browser
+            }
+          }
+
+          Divider()
+            .opacity(0.6)
+            .padding(.horizontal, 6)
+
+          // 2. Contextual section for the active workspace
+          switch app.pane {
+          case .downloads:
+            downloadsSidebarSection
+          case .collections:
+            collectionsSidebarSection
+          case .browser:
+            browserSidebarSection
+          }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
       }
 
-      ToolbarItemGroup(placement: .primaryAction) {
-        Button {
-          app.pane = .downloads
-          app.pasteAndDownloadFromClipboard()
-        } label: {
-          Label("粘贴下载", systemImage: "doc.on.clipboard")
-        }
-        .help("粘贴剪贴板里的链接并下载 (⌘V)")
+      Divider()
+        .opacity(0.6)
 
+      // 3. Lightweight Account & Settings Footer
+      HStack(spacing: 8) {
         Button {
-          app.downloads.openDownloadsFolder()
+          app.openSettings(tab: .accounts)
         } label: {
-          Label("下载文件夹", systemImage: "folder")
+          HStack(spacing: 7) {
+            Circle()
+              .fill(app.signedInSites.isEmpty ? Color.secondary.opacity(0.4) : Color.green)
+              .frame(width: 7, height: 7)
+            Text(
+              app.signedInSites.isEmpty
+                ? "站点账号" : "已登录 \(app.signedInSites.count) 个站点"
+            )
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            Spacer(minLength: 4)
+          }
+          .padding(.horizontal, 8)
+          .padding(.vertical, 6)
+          .contentShape(Rectangle())
         }
-        .help("在访达中打开下载文件夹")
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help("管理平台登录态（设置 → 账号）")
 
         Button {
           app.openSettings(tab: .general)
         } label: {
-          Label("设置", systemImage: "gearshape")
+          FetchyLineIcon(name: .settings, size: 14, strokeWidth: 1.75, color: .secondary)
+            .padding(5)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help("Fetchy 设置 (⌘,)")
       }
-    }
-    .task {
-      app.collections.start()
-      await app.downloads.watch()
+      .padding(.horizontal, 8)
+      .padding(.vertical, 6)
     }
   }
 
-  @ViewBuilder private func panePill(
-    title: String, symbol: String, badge: Int, active: Bool, action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      HStack(spacing: 5) {
-        Image(systemName: symbol)
-          .font(.caption.weight(active ? .semibold : .regular))
-        Text(title)
-          .font(.callout.weight(active ? .semibold : .regular))
-        if badge > 0 {
-          Text("\(badge)")
-            .font(.caption2.weight(.bold)).monospacedDigit()
-            .foregroundStyle(.white)
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(Capsule().fill(fetchyAccent))
+  // MARK: Downloads Sidebar Section (Real Disk Subfolder Tree + Drag Targets)
+
+  private var downloadsSidebarSection: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack {
+          Text("资料库")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          Spacer()
+          Button {
+            app.promptCreateFolder(parent: "")
+          } label: {
+            FetchyLineIcon(name: .folderPlus, size: 13, strokeWidth: 1.8, color: .secondary)
+              .padding(3)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .focusEffectDisabled()
+          .help("新建下载子文件夹")
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 3)
+
+        SidebarFolderRow(
+          title: "全部下载",
+          icon: .inboxArrowDown,
+          count: downloads.folderAllCount > 0 ? downloads.folderAllCount : downloads.stats.total,
+          depth: 0,
+          selected: downloads.activeScope == .all,
+          acceptsDrop: false,
+          onSelect: { downloads.activeScope = .all },
+          onDropKeys: nil
+        )
+
+        SidebarFolderRow(
+          title: "默认目录",
+          icon: .folder,
+          count: downloads.folderRootCount,
+          depth: 0,
+          selected: downloads.activeScope == .root,
+          acceptsDrop: true,
+          onSelect: { downloads.activeScope = .root },
+          onDropKeys: { keys in
+            moveDroppedWorks(keys, to: "", label: "默认目录")
+          }
+        )
+        .contextMenu {
+          Button("新建子文件夹…") { app.promptCreateFolder(parent: "") }
+          Button("在访达中打开") { downloads.openDownloadsFolder() }
+        }
+
+        if downloads.failed.count > 0 || downloads.activeScope == .failed {
+          SidebarFolderRow(
+            title: "需处理",
+            icon: .fileWarning,
+            count: downloads.failed.count,
+            depth: 0,
+            selected: downloads.activeScope == .failed,
+            accentOverride: .orange,
+            acceptsDrop: false,
+            onSelect: { downloads.activeScope = .failed },
+            onDropKeys: nil
+          )
         }
       }
-      .foregroundStyle(active ? fetchyAccent : .primary)
-      .padding(.horizontal, 12).padding(.vertical, 5)
-      .background {
-        if active {
-          Capsule()
-            .fill(Color(nsColor: .controlBackgroundColor))
-            .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+
+      VStack(alignment: .leading, spacing: 2) {
+        HStack {
+          Text("子文件夹")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          Spacer()
+          if !downloads.folders.isEmpty {
+            Text("\(downloads.folders.count)")
+              .font(.caption2.monospacedDigit())
+              .foregroundStyle(.tertiary)
+          }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 3)
+
+        if downloads.folders.isEmpty {
+          Button {
+            app.promptCreateFolder(parent: "")
+          } label: {
+            HStack(spacing: 7) {
+              FetchyLineIcon(name: .plus, size: 12, strokeWidth: 1.8, color: .secondary)
+              Text("新建子文件夹…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        } else {
+          ForEach(downloads.folders) { folder in
+            SidebarFolderRow(
+              title: folder.name,
+              icon: .folder,
+              count: folder.totalItemCount,
+              depth: folder.depth,
+              selected: downloads.activeScope == .folder(folder.path),
+              acceptsDrop: true,
+              onSelect: { downloads.activeScope = .folder(folder.path) },
+              onDropKeys: { keys in
+                moveDroppedWorks(keys, to: folder.path, label: folder.name)
+              }
+            )
+            .contextMenu {
+              Button("新建子文件夹…") { app.promptCreateFolder(parent: folder.path) }
+              Button("重命名…") { app.renamingFolder = folder }
+              Button("在访达中显示") { downloads.openSubfolderInFinder(folder.path) }
+              Divider()
+              Button("删除文件夹…", role: .destructive) { app.deletingFolder = folder }
+            }
+          }
         }
       }
     }
+  }
+
+  private func moveDroppedWorks(_ keys: [String], to targetFolder: String, label: String) {
+    guard !keys.isEmpty else { return }
+    Task {
+      do {
+        let receipt = try await downloads.moveWorks(keys: keys, to: targetFolder)
+        if receipt.moved > 0 {
+          app.showToast("已将 \(receipt.moved) 项移至「\(label)」", style: .success)
+        } else if receipt.missing > 0 || receipt.unavailable > 0 {
+          app.showToast("部分条目缺少本地下载文件，未能移动", style: .warning)
+        } else {
+          app.showToast("所选条目已在「\(label)」中", style: .info)
+        }
+      } catch {
+        app.showToast(error.localizedDescription, style: .error)
+      }
+    }
+  }
+
+  // MARK: Collections Sidebar Section (Unified into Main Split View)
+
+  private var collectionsSidebarSection: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      VStack(spacing: 2) {
+        SidebarFolderRow(
+          title: "全部收藏",
+          icon: .folders,
+          count: collections.totalItems,
+          depth: 0,
+          selected: collections.selection == .all,
+          acceptsDrop: false,
+          onSelect: { collections.selectScope(.all) },
+          onDropKeys: nil
+        )
+
+        SidebarFolderRow(
+          title: "最近新增",
+          icon: .clock,
+          count: collections.recentCount,
+          depth: 0,
+          selected: collections.selection == .recent,
+          acceptsDrop: false,
+          onSelect: { collections.selectScope(.recent) },
+          onDropKeys: nil
+        )
+      }
+
+      VStack(alignment: .leading, spacing: 4) {
+        Text("平台收藏")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 8)
+
+        VStack(spacing: 2) {
+          ForEach(collections.orderedPlatforms) { group in
+            let isExpanded = expandedPlatforms.contains(group.platform)
+            let isSelected = collections.selection == .platform(group.platform)
+            let isSyncingThis = collections.syncingPlatform == group.platform
+
+            UnifiedPlatformSidebarRow(
+              group: group,
+              isExpanded: isExpanded,
+              isSelected: isSelected,
+              isSyncingThis: isSyncingThis,
+              syncDisabled: collections.isSyncing,
+              onToggleExpand: {
+                if isExpanded {
+                  expandedPlatforms.remove(group.platform)
+                } else {
+                  expandedPlatforms.insert(group.platform)
+                }
+              },
+              onSelect: { collections.selectScope(.platform(group.platform)) },
+              onSync: { Task { await collections.syncPlatform(group.platform, force: true) } },
+              onOpenBrowser: { collections.openVerification(for: group.platform) },
+              onResetAndSync: { Task { await collections.resetAndSync(platform: group.platform) } }
+            )
+
+            if isExpanded && !group.folders.isEmpty {
+              VStack(spacing: 1) {
+                ForEach(group.folders) { folder in
+                  let folderSelected =
+                    collections.selection
+                    == .folder(platform: group.platform, folderKey: folder.key)
+                  UnifiedCollectionFolderRow(
+                    folder: folder,
+                    selected: folderSelected,
+                    syncDisabled: collections.isSyncing,
+                    onSelect: {
+                      collections.selectScope(
+                        .folder(platform: group.platform, folderKey: folder.key))
+                    },
+                    onBackfill: {
+                      Task {
+                        await collections.backfillFolder(platform: group.platform, folder: folder)
+                      }
+                    }
+                  )
+                }
+              }
+              .padding(.leading, 16)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: Browser Sidebar Section (Replaces Cluttered Bookmark Pill Strip)
+
+  private var browserSidebarSection: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      VStack(spacing: 2) {
+        SidebarFolderRow(
+          title: "起始页",
+          icon: .home,
+          count: 0,
+          depth: 0,
+          selected: browser.showingStartPage,
+          acceptsDrop: false,
+          onSelect: { browser.goHome() },
+          onDropKeys: nil
+        )
+      }
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text("平台快捷入口")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 8)
+          .padding(.bottom, 3)
+
+        ForEach(platformShortcuts) { shortcut in
+          let active = !browser.showingStartPage && browser.site?.site == shortcut.site
+          let signedIn = app.signedInSites.contains(shortcut.site)
+          Button {
+            browser.openFavorites(shortcut)
+          } label: {
+            HStack(spacing: 8) {
+              Image(systemName: shortcut.symbol)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(active ? fetchyAccent : .secondary)
+                .frame(width: 16)
+              Text(shortcut.label)
+                .font(.callout.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? Color.primary : Color.primary.opacity(0.9))
+                .lineLimit(1)
+              Spacer(minLength: 4)
+              if signedIn {
+                Circle()
+                  .fill(Color.green)
+                  .frame(width: 6, height: 6)
+                  .help("已登录")
+              }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+              RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(active ? FetchyTheme.secondarySelectionFill : Color.clear)
+            )
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .focusEffectDisabled()
+          .contextMenu {
+            Button("打开\(shortcut.favoritesLabel)") { browser.openFavorites(shortcut) }
+            Button("打开\(shortcut.label)主页") { browser.go(shortcut.homeUrl) }
+            Divider()
+            Button("在默认浏览器打开") {
+              if let url = URL(string: shortcut.url) { NSWorkspace.shared.open(url) }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: - Unified Context-Aware Native Toolbar
+
+  @ToolbarContentBuilder
+  private var unifiedToolbarContent: some ToolbarContent {
+    ToolbarItemGroup(placement: .primaryAction) {
+      switch app.pane {
+      case .downloads:
+        downloadsToolbarItems
+      case .collections:
+        collectionsToolbarItems
+      case .browser:
+        browserToolbarItems
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var downloadsToolbarItems: some View {
+    Menu {
+      Button("粘贴剪贴板链接下载 (⌘V)") {
+        app.pasteAndDownloadFromClipboard()
+      }
+      Button("输入链接下载… (⌘N)") {
+        app.showNewDownloadSheet = true
+      }
+      Divider()
+      Button("导入 JSON 收藏清单… (⌘O)") {
+        app.openImportManifestToken += 1
+      }
+      Divider()
+      Button("新建下载子文件夹…") {
+        let parent = downloads.activeScope.activeSubfolderTarget ?? ""
+        app.promptCreateFolder(parent: parent)
+      }
+    } label: {
+      Label("新建下载", systemImage: "plus")
+    } primaryAction: {
+      app.showNewDownloadSheet = true
+    }
+    .help("新建下载或导入清单")
+
+    Picker("视图", selection: $downloadsViewMode) {
+      Image(systemName: "square.grid.2x2").tag("grid")
+      Image(systemName: "list.bullet").tag("list")
+    }
+    .pickerStyle(.segmented)
+    .labelsHidden()
+    .help("切换网格或列表视图")
+
+    Button {
+      app.toggleInspectorToken += 1
+    } label: {
+      FetchyLineIcon(
+        name: .panelRight,
+        size: 16,
+        strokeWidth: 1.75,
+        color: app.downloadsInspectorVisible ? fetchyAccent : .secondary
+      )
+    }
+    .help(app.downloadsInspectorVisible ? "隐藏检查器 (⌘I)" : "显示检查器 (⌘I)")
+  }
+
+  @ViewBuilder
+  private var collectionsToolbarItems: some View {
+    if let backfillTarget = activeBackfillTarget {
+      Button {
+        Task {
+          await collections.backfillFolder(
+            platform: backfillTarget.platform, folder: backfillTarget.folder)
+        }
+      } label: {
+        Label("补录历史", systemImage: "clock.arrow.circlepath")
+      }
+      .disabled(collections.isSyncing)
+      .help("继续补录「\(backfillTarget.folder.name)」的历史收藏")
+    }
+
+    Button {
+      Task { await collections.syncAll(force: true) }
+    } label: {
+      if collections.isSyncing {
+        HStack(spacing: 5) {
+          ProgressView().controlSize(.small)
+          Text(collections.syncingPlatform.map { "同步 \(platformName($0))…" } ?? "同步中…")
+        }
+      } else {
+        HStack(spacing: 5) {
+          FetchyLineIcon(name: .rotateCw, size: 14, strokeWidth: 1.75, color: .primary)
+          Text("同步")
+        }
+      }
+    }
+    .disabled(collections.isSyncing)
+    .help("增量同步所有已登录平台的收藏夹")
+
+    Picker(
+      "视图",
+      selection: Binding(
+        get: { collections.viewMode },
+        set: { collections.viewMode = $0 }
+      )
+    ) {
+      Image(systemName: "square.grid.2x2").tag(CollectionViewMode.grid)
+      Image(systemName: "list.bullet").tag(CollectionViewMode.list)
+    }
+    .pickerStyle(.segmented)
+    .labelsHidden()
+    .help("切换网格或列表视图")
+
+    Button {
+      app.toggleInspectorToken += 1
+    } label: {
+      FetchyLineIcon(
+        name: .panelRight,
+        size: 16,
+        strokeWidth: 1.75,
+        color: collections.inspectorOpen ? fetchyAccent : .secondary
+      )
+    }
+    .help(collections.inspectorOpen ? "隐藏详情检查器 (⌘I)" : "显示详情检查器 (⌘I)")
+  }
+
+  @ViewBuilder
+  private var browserToolbarItems: some View {
+    Button {
+      downloads.openDownloadsFolder()
+    } label: {
+      FetchyLineIcon(name: .folder, size: 16, strokeWidth: 1.75, color: .secondary)
+    }
+    .help("在访达中打开下载文件夹")
+  }
+}
+
+// MARK: - Unified Sidebar Row Components (KubaiDuotoneIcon + Drag-to-Folder Open Motion)
+
+private struct SidebarPrimaryRow: View {
+  let title: String
+  let icon: KubaiDuotoneName
+  let badge: Int
+  let badgeIsActive: Bool
+  let selected: Bool
+  let action: () -> Void
+  @State private var hovering = false
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 9) {
+        FetchyDuotoneIcon(
+          name: icon,
+          size: 17,
+          color: selected ? fetchyAccent : .secondary,
+          isActive: hovering || selected
+        )
+        Text(title)
+          .font(.callout.weight(selected ? .semibold : .medium))
+          .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.88))
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        if badge > 0 {
+          Text("\(badge)")
+            .font(.caption2.weight(.semibold)).monospacedDigit()
+            .foregroundStyle(badgeIsActive ? .white : (selected ? fetchyAccent : .secondary))
+            .padding(.horizontal, badgeIsActive ? 6 : 0)
+            .padding(.vertical, badgeIsActive ? 1.5 : 0)
+            .background {
+              if badgeIsActive {
+                Capsule().fill(fetchyAccent)
+              }
+            }
+        }
+      }
+      .padding(.horizontal, 9)
+      .padding(.vertical, 6.5)
+      .background(
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .fill(selected ? FetchyTheme.selectionFill : (hovering ? FetchyTheme.hoverSurface : .clear))
+      )
+      .contentShape(Rectangle())
+    }
     .buttonStyle(.plain)
+    .focusEffectDisabled()
+    .onHover { hovering = $0 }
+  }
+}
+
+private struct SidebarFolderRow: View {
+  let title: String
+  let icon: KubaiDuotoneName
+  let count: Int
+  let depth: Int
+  let selected: Bool
+  var accentOverride: Color? = nil
+  let acceptsDrop: Bool
+  let onSelect: () -> Void
+  let onDropKeys: (([String]) -> Void)?
+
+  @State private var hovering = false
+  @State private var dropTargeted = false
+
+  private var iconColor: Color {
+    if dropTargeted { return fetchyAccent }
+    if let accentOverride { return accentOverride }
+    return selected ? fetchyAccent : .secondary
+  }
+
+  private var effectiveIcon: KubaiDuotoneName {
+    if icon == .folder && dropTargeted { return .folderOpen }
+    return icon
+  }
+
+  var body: some View {
+    let row = Button(action: onSelect) {
+      HStack(spacing: 8) {
+        FetchyDuotoneIcon(
+          name: effectiveIcon,
+          size: 17,
+          color: iconColor,
+          isActive: dropTargeted || hovering
+        )
+        Text(title)
+          .font(.callout.weight(selected || dropTargeted ? .semibold : .regular))
+          .foregroundStyle(selected || dropTargeted ? Color.primary : Color.primary.opacity(0.9))
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 4)
+        if count > 0 {
+          Text("\(count)")
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(
+              accentOverride ?? (selected || dropTargeted ? fetchyAccent : .secondary)
+            )
+        }
+      }
+      .padding(.leading, CGFloat(8 + min(depth, 4) * 14))
+      .padding(.trailing, 8)
+      .padding(.vertical, 5.5)
+      .background(
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .fill(
+            dropTargeted
+              ? fetchyAccent.opacity(0.18)
+              : (selected
+                ? FetchyTheme.secondarySelectionFill
+                : (hovering ? FetchyTheme.hoverSurface : Color.clear))
+          )
+      )
+      .overlay {
+        if dropTargeted {
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(fetchyAccent, lineWidth: 1.5)
+        }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .focusEffectDisabled()
+    .onHover { hovering = $0 }
+
+    if acceptsDrop, let onDropKeys {
+      row.onDrop(of: [FetchyDrag.workKeysType], isTargeted: $dropTargeted) { providers in
+        Task {
+          let keys = await FetchyDrag.extractWorkKeys(from: providers)
+          if !keys.isEmpty {
+            await MainActor.run { onDropKeys(keys) }
+          }
+        }
+        return true
+      }
+    } else {
+      row
+    }
+  }
+}
+
+private struct UnifiedPlatformSidebarRow: View {
+  let group: CollectionPlatformGroup
+  let isExpanded: Bool
+  let isSelected: Bool
+  let isSyncingThis: Bool
+  let syncDisabled: Bool
+  let onToggleExpand: () -> Void
+  let onSelect: () -> Void
+  let onSync: () -> Void
+  let onOpenBrowser: () -> Void
+  let onResetAndSync: () -> Void
+
+  @State private var hovering = false
+
+  private var statusDotColor: Color {
+    if group.needsAttention { return .orange }
+    if group.status == "ok" || group.totalItems > 0 { return .green }
+    return .secondary.opacity(0.35)
+  }
+
+  var body: some View {
+    HStack(spacing: 6) {
+      if !group.folders.isEmpty {
+        Button(action: onToggleExpand) {
+          Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 14, height: 14)
+        }
+        .buttonStyle(.plain)
+      } else {
+        Color.clear.frame(width: 14, height: 14)
+      }
+
+      if isSyncingThis {
+        ProgressView().controlSize(.mini).scaleEffect(0.65).frame(width: 9, height: 9)
+      } else {
+        Circle().fill(statusDotColor).frame(width: 7, height: 7).frame(width: 9, height: 9)
+      }
+
+      Text(group.label)
+        .font(.callout.weight(isSelected ? .semibold : .regular))
+        .lineLimit(1)
+
+      Spacer(minLength: 4)
+
+      if hovering && !isSyncingThis {
+        Button(action: onSync) {
+          FetchyLineIcon(name: .rotateCw, size: 12, strokeWidth: 1.75, color: .secondary)
+        }
+        .buttonStyle(.plain)
+        .disabled(syncDisabled)
+        .help("同步 \(group.label)")
+      } else if group.totalItems > 0 {
+        Text("\(group.totalItems)")
+          .font(.caption2.monospacedDigit())
+          .foregroundStyle(isSelected ? fetchyAccent : .secondary)
+      }
+    }
+    .padding(.horizontal, 6)
+    .padding(.vertical, 5.5)
+    .background(
+      RoundedRectangle(cornerRadius: 7, style: .continuous)
+        .fill(
+          isSelected
+            ? FetchyTheme.secondarySelectionFill
+            : (hovering ? FetchyTheme.hoverSurface : Color.clear))
+    )
+    .contentShape(Rectangle())
+    .onHover { hovering = $0 }
+    .onTapGesture(perform: onSelect)
+    .contextMenu {
+      Button("同步 \(group.label)", action: onSync).disabled(syncDisabled)
+      Button("在浏览器打开收藏页", action: onOpenBrowser)
+      if group.needsAttention {
+        Divider()
+        Button("重置状态并重新同步", action: onResetAndSync).disabled(syncDisabled)
+      }
+    }
+  }
+}
+
+private struct UnifiedCollectionFolderRow: View {
+  let folder: CollectionFolder
+  let selected: Bool
+  let syncDisabled: Bool
+  let onSelect: () -> Void
+  let onBackfill: () -> Void
+  @State private var hovering = false
+
+  var body: some View {
+    HStack(spacing: 6) {
+      FetchyDuotoneIcon(
+        name: .folder,
+        size: 14,
+        color: selected ? fetchyAccent : .secondary,
+        isActive: hovering
+      )
+      Text(folder.name)
+        .font(.caption.weight(selected ? .semibold : .regular))
+        .lineLimit(1)
+      Spacer(minLength: 4)
+      if hovering && folder.canBackfill {
+        Button("补录", action: onBackfill)
+          .font(.caption2)
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+          .disabled(syncDisabled)
+      } else {
+        Text("\(folder.itemCount)")
+          .font(.caption2.monospacedDigit())
+          .foregroundStyle(selected ? fetchyAccent : Color.secondary.opacity(0.75))
+      }
+    }
+    .padding(.horizontal, 8)
+    .padding(.vertical, 4.5)
+    .background(
+      RoundedRectangle(cornerRadius: 6, style: .continuous)
+        .fill(
+          selected
+            ? FetchyTheme.secondarySelectionFill
+            : (hovering ? FetchyTheme.hoverSurface : Color.clear))
+    )
+    .contentShape(Rectangle())
+    .onHover { hovering = $0 }
+    .onTapGesture(perform: onSelect)
+    .contextMenu {
+      if folder.canBackfill {
+        Button("补录历史", action: onBackfill).disabled(syncDisabled)
+      }
+    }
+  }
+}
+
+// MARK: - Native Sheets: New Download, Folder Name, Keyboard Shortcuts
+
+private struct NewDownloadSheet: View {
+  let targetSubfolder: String?
+  let onSubmit: ([String]) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var rawInput = ""
+
+  private var detectedURLs: [String] { extractDownloadableURLs(from: rawInput) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 10) {
+        FetchyDuotoneIcon(name: .download, size: 22, color: fetchyAccent)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("新建下载").font(.headline)
+          Text(
+            targetSubfolder.map { "将直接保存至子文件夹「\($0)」" }
+              ?? "支持小红书、B站、抖音、YouTube、X 等 32 个平台链接，可一次粘贴多行"
+          )
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        }
+      }
+
+      TextEditor(text: $rawInput)
+        .font(.callout)
+        .frame(height: 110)
+        .padding(6)
+        .background(
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(Color(nsColor: .textBackgroundColor))
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(FetchyTheme.hairline, lineWidth: 1)
+            )
+        )
+
+      HStack {
+        Button("从剪贴板粘贴") {
+          rawInput = NSPasteboard.general.string(forType: .string) ?? ""
+        }
+        .controlSize(.small)
+        if !detectedURLs.isEmpty {
+          Text("已识别 \(detectedURLs.count) 条链接")
+            .font(.caption)
+            .foregroundStyle(fetchyAccent)
+        }
+        Spacer()
+        Button("取消") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+        Button(detectedURLs.count > 1 ? "下载 \(detectedURLs.count) 条" : "开始下载") {
+          onSubmit(detectedURLs)
+          dismiss()
+        }
+        .buttonStyle(.borderedProminent)
+        .keyboardShortcut(.defaultAction)
+        .disabled(detectedURLs.isEmpty)
+      }
+    }
+    .padding(20)
+    .frame(width: 480)
+    .onAppear {
+      if let clip = NSPasteboard.general.string(forType: .string),
+        !extractDownloadableURLs(from: clip).isEmpty
+      {
+        rawInput = clip
+      }
+    }
+  }
+}
+
+private struct FolderNameSheet: View {
+  let title: String
+  let initialName: String
+  let confirmTitle: String
+  let onConfirm: (String) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var name: String
+
+  init(title: String, initialName: String, confirmTitle: String, onConfirm: @escaping (String) -> Void) {
+    self.title = title
+    self.initialName = initialName
+    self.confirmTitle = confirmTitle
+    self.onConfirm = onConfirm
+    _name = State(initialValue: initialName)
+  }
+
+  private var cleaned: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text(title).font(.headline)
+      TextField("文件夹名称", text: $name)
+        .textFieldStyle(.roundedBorder)
+        .onSubmit {
+          guard !cleaned.isEmpty else { return }
+          onConfirm(cleaned)
+          dismiss()
+        }
+      Text("将在真实下载目录下同步创建或重命名对应文件夹。")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      HStack {
+        Spacer()
+        Button("取消") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+        Button(confirmTitle) {
+          onConfirm(cleaned)
+          dismiss()
+        }
+        .buttonStyle(.borderedProminent)
+        .keyboardShortcut(.defaultAction)
+        .disabled(cleaned.isEmpty)
+      }
+    }
+    .padding(20)
+    .frame(width: 380)
+  }
+}
+
+struct KeyboardShortcutsSheet: View {
+  @Environment(\.dismiss) private var dismiss
+
+  private let sections: [(title: String, items: [(key: String, desc: String)])] = [
+    (
+      "全局导航",
+      [
+        ("⌘1 / ⌘2 / ⌘3", "切换 下载 / 收藏夹 / 浏览器"),
+        ("⌘F", "搜索下载或收藏 / 浏览器页内查找"),
+        ("⌘,", "打开 Fetchy 设置"),
+        ("⌘/", "打开快捷键参考"),
+      ]
+    ),
+    (
+      "下载与列表操作",
+      [
+        ("⌘V", "粘贴剪贴板链接并下载到当前目录"),
+        ("⌘N", "打开新建下载窗口"),
+        ("⌘O", "导入 JSON 收藏清单"),
+        ("↑ ↓ ← →", "在网格或列表中移动选中项（加 Shift 扩展选择）"),
+        ("Space", "快速查看选中条目"),
+        ("Return", "重命名选中条目"),
+        ("⌘↓", "使用默认应用打开选中文件"),
+        ("⌘⌫", "将选中条目移到废纸篓"),
+        ("⌘I", "显示 / 隐藏右侧详情检查器"),
+        ("Esc", "关闭检查器或取消选择"),
+        ("⌘A", "全选当前视图条目"),
+      ]
+    ),
+    (
+      "内置浏览器",
+      [
+        ("⌘L", "聚焦地址栏"),
+        ("⌘R", "重新加载页面"),
+        ("⌘[ / ⌘]", "后退 / 前进"),
+        ("⌘\\", "展开 / 收起右侧媒体嗅探栏"),
+        ("⌘+ / ⌘- / ⌘0", "放大 / 缩小 / 重置页面缩放"),
+        ("⇧⌘H", "返回浏览器起始页"),
+      ]
+    ),
+  ]
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Label("快捷键参考", systemImage: "keyboard")
+          .font(.headline)
+        Spacer()
+        Button("完成") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+          .controlSize(.small)
+      }
+      .padding(.horizontal, 20)
+      .padding(.vertical, 14)
+
+      Divider()
+
+      Form {
+        ForEach(sections, id: \.title) { section in
+          Section(section.title) {
+            ForEach(section.items, id: \.key) { item in
+              HStack {
+                Text(item.desc)
+                  .font(.callout)
+                Spacer()
+                Text(item.key)
+                  .font(.system(.caption, design: .monospaced).weight(.medium))
+                  .foregroundStyle(.secondary)
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 2.5)
+                  .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                      .fill(FetchyTheme.subtleSurface)
+                  )
+              }
+            }
+          }
+        }
+      }
+      .formStyle(.grouped)
+    }
+    .frame(width: 500, height: 520)
   }
 }

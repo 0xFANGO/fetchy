@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import KubaiIcons
 import SwiftUI
 import WebKit
 
@@ -36,6 +37,58 @@ func otherWindowInstance() -> NSRunningApplication? {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     let args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
+    if args.first == "--check-resources" {
+      // Relocated release smoke check: verify KubaiIcons bundle, deflate payloads, and non-empty rasterized icon geometry.
+      guard let resURL = Bundle.main.resourceURL else {
+        fputs("ERROR: missing Bundle.main.resourceURL\n", stderr)
+        Foundation.exit(1)
+      }
+      let kubaiBundleURL = resURL.appendingPathComponent("KubaiIcons_KubaiIcons.bundle")
+      guard let kubaiBundle = Bundle(url: kubaiBundleURL) else {
+        fputs("ERROR: failed to open KubaiIcons_KubaiIcons.bundle\n", stderr)
+        Foundation.exit(1)
+      }
+      let requiredFiles = [
+        ("line.json", "deflate"), ("duotone.json", "deflate"),
+        ("layered.json", "deflate"), ("layered-motion.js", "deflate"),
+      ]
+      for (name, ext) in requiredFiles {
+        guard kubaiBundle.url(forResource: name, withExtension: ext) != nil else {
+          fputs("ERROR: missing resource \(name).\(ext)\n", stderr)
+          Foundation.exit(1)
+        }
+      }
+      let checks: [(String, AnyView)] = [
+        ("line", AnyView(KubaiLineIcon(.download, progress: 0, size: 32, color: .white))),
+        ("duotone", AnyView(KubaiDuotoneIcon(.folder, progress: 0, size: 32, color: .white))),
+        ("layered", AnyView(KubaiIcon(.inbox, progress: 0, size: 32, color: .white, variant: .soft))),
+      ]
+      for (label, iconView) in checks {
+        let host = NSHostingView(rootView: iconView.frame(width: 32, height: 32))
+        host.frame = NSRect(x: 0, y: 0, width: 32, height: 32)
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+          fputs("ERROR: failed to create bitmap rep for \(label)\n", stderr)
+          Foundation.exit(1)
+        }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        var nonZeroAlpha = 0
+        for y in 0..<rep.pixelsHigh {
+          for x in 0..<rep.pixelsWide {
+            if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.05 {
+              nonZeroAlpha += 1
+            }
+          }
+        }
+        guard nonZeroAlpha >= 10 else {
+          fputs("ERROR: \(label) icon rendered empty (\(nonZeroAlpha) visible pixels)\n", stderr)
+          Foundation.exit(1)
+        }
+      }
+      fputs("RESOURCES_OK\n", stdout)
+      fflush(stdout)
+      Foundation.exit(0)
+    }
     if let mode = args.first, hiddenModes.contains(mode) {
       runHidden(mode, args)
       return
@@ -74,7 +127,7 @@ func otherWindowInstance() -> NSRunningApplication? {
         return UserDefaults(suiteName: "app.fetchy.desktop." + key)
       } ?? .standard
     let host = NSHostingController(
-      rootView: MainView().environmentObject(state).defaultAppStorage(defaults))
+      rootView: MainView(app: state).environmentObject(state).defaultAppStorage(defaults))
     // The panes' titles, search field and toolbar buttons go into the window's own toolbar.
     host.sceneBridgingOptions = [.toolbars, .title]
     host.sizingOptions = [.minSize]
@@ -85,6 +138,7 @@ func otherWindowInstance() -> NSRunningApplication? {
     )
     panel.contentViewController = host
     panel.toolbarStyle = .unified
+    panel.titleVisibility = .visible
     panel.title = "Fetchy"
     panel.isReleasedWhenClosed = false
     panel.delegate = self
@@ -144,21 +198,76 @@ func otherWindowInstance() -> NSRunningApplication? {
         self.state.pane == .downloads || self.state.pane == .collections
       else { return event }
 
-      let isEditingText = (win.firstResponder is NSTextView) || (win.firstResponder is NSTextField)
-      guard !isEditingText else { return event }
-
+      let textView = win.firstResponder as? NSTextView
+      let isEditingText = (textView != nil) || (win.firstResponder is NSTextField)
       let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+      let navFlags = flags.subtracting([.numericPad, .function])
+
+      // Never intercept active text editors or IME marked-text composition.
+      if isEditingText {
+        if let textView, textView.hasMarkedText() {
+          return event
+        }
+        return event
+      }
+
+      // Esc -> Close Quick Look first, otherwise clear selection / close inspector
+      if event.keyCode == 53 && navFlags.isEmpty {
+        if QuickLookCoordinator.shared.dismissIfVisible() {
+          return nil
+        }
+        self.state.emitKeyCommand(.escape)
+        return nil
+      }
+
       // Space -> Native Quick Look preview
-      if event.keyCode == 49 && flags.isEmpty {
+      if event.keyCode == 49 && navFlags.isEmpty {
         self.state.quickLookToken += 1
         return nil
       }
       // ⌘V -> Global Paste-to-Download (Downloads pane only)
-      if self.state.pane == .downloads && flags == .command
+      if self.state.pane == .downloads && navFlags == .command
         && event.charactersIgnoringModifiers?.lowercased() == "v"
       {
         self.state.pasteAndDownloadFromClipboard()
         return nil
+      }
+      // ⌘↓ -> Open selected item(s)
+      if event.keyCode == 125 && navFlags == .command {
+        self.state.emitKeyCommand(.openSelection)
+        return nil
+      }
+      // ⌘⌫ -> Move selected item(s) to Trash
+      if event.keyCode == 51 && navFlags == .command {
+        self.state.emitKeyCommand(.deleteSelection)
+        return nil
+      }
+      // Return / Enter -> Rename selected item (Downloads pane)
+      if (event.keyCode == 36 || event.keyCode == 76) && navFlags.isEmpty {
+        if self.state.pane == .downloads {
+          self.state.emitKeyCommand(.renameSelection)
+          return nil
+        }
+      }
+      // Arrow keys (with optional Shift for range extension)
+      if navFlags.isEmpty || navFlags == .shift {
+        let extend = navFlags.contains(.shift)
+        switch event.keyCode {
+        case 126:
+          self.state.emitKeyCommand(.navigate(.up, extend: extend))
+          return nil
+        case 125:
+          self.state.emitKeyCommand(.navigate(.down, extend: extend))
+          return nil
+        case 123:
+          self.state.emitKeyCommand(.navigate(.left, extend: extend))
+          return nil
+        case 124:
+          self.state.emitKeyCommand(.navigate(.right, extend: extend))
+          return nil
+        default:
+          break
+        }
       }
       return event
     }
@@ -260,6 +369,28 @@ func otherWindowInstance() -> NSRunningApplication? {
     state.openSettings(tab: .general)
   }
 
+  @objc func openAccountsSettings(_ sender: Any?) {
+    state.openSettings(tab: .accounts)
+  }
+
+  @objc func openNewDownload(_ sender: Any?) {
+    state.pane = .downloads
+    bringMainWindowToFront()
+    state.showNewDownloadSheet = true
+  }
+
+  @objc func createNewSubfolder(_ sender: Any?) {
+    state.pane = .downloads
+    bringMainWindowToFront()
+    let parent = state.downloads.activeScope.activeSubfolderTarget ?? ""
+    state.promptCreateFolder(parent: parent)
+  }
+
+  @objc func showShortcutsReference(_ sender: Any?) {
+    bringMainWindowToFront()
+    state.showShortcutsSheet = true
+  }
+
   @objc func openDownloadsFolder(_ sender: Any?) {
     state.downloads.openDownloadsFolder()
   }
@@ -277,8 +408,6 @@ func otherWindowInstance() -> NSRunningApplication? {
       state.focusSearchToken += 1
     case .browser:
       state.findInPageToken += 1
-    case .accounts:
-      break
     }
   }
 
@@ -294,11 +423,6 @@ func otherWindowInstance() -> NSRunningApplication? {
 
   @objc func showBrowserPane(_ sender: Any?) {
     state.pane = .browser
-    bringMainWindowToFront()
-  }
-
-  @objc func showAccountsPane(_ sender: Any?) {
-    state.pane = .accounts
     bringMainWindowToFront()
   }
 
@@ -572,6 +696,9 @@ func otherWindowInstance() -> NSRunningApplication? {
   let settingsItem = appMenu.addItem(
     withTitle: "设置…", action: #selector(Application.openSettings(_:)), keyEquivalent: ",")
   settingsItem.target = delegate
+  let accountsSettingsItem = appMenu.addItem(
+    withTitle: "站点账号…", action: #selector(Application.openAccountsSettings(_:)), keyEquivalent: "")
+  accountsSettingsItem.target = delegate
   appMenu.addItem(.separator())
   appMenu.addItem(
     withTitle: "隐藏 Fetchy", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -591,6 +718,15 @@ func otherWindowInstance() -> NSRunningApplication? {
   // File Menu
   let fileItem = NSMenuItem()
   let fileMenu = NSMenu(title: "文件")
+  let newDownloadItem = fileMenu.addItem(
+    withTitle: "新建下载…", action: #selector(Application.openNewDownload(_:)), keyEquivalent: "n")
+  newDownloadItem.target = delegate
+  let newFolderItem = fileMenu.addItem(
+    withTitle: "新建下载子文件夹…", action: #selector(Application.createNewSubfolder(_:)),
+    keyEquivalent: "n")
+  newFolderItem.keyEquivalentModifierMask = [.command, .shift]
+  newFolderItem.target = delegate
+  fileMenu.addItem(.separator())
   let importItem = fileMenu.addItem(
     withTitle: "导入清单…", action: #selector(Application.importManifest(_:)), keyEquivalent: "o")
   importItem.target = delegate
@@ -636,9 +772,6 @@ func otherWindowInstance() -> NSRunningApplication? {
   let browserTab = viewMenu.addItem(
     withTitle: "浏览器", action: #selector(Application.showBrowserPane(_:)), keyEquivalent: "3")
   browserTab.target = delegate
-  let accountsTab = viewMenu.addItem(
-    withTitle: "账号", action: #selector(Application.showAccountsPane(_:)), keyEquivalent: "4")
-  accountsTab.target = delegate
   viewMenu.addItem(.separator())
   let quickLookItem = viewMenu.addItem(
     withTitle: "快速查看 (Space)", action: #selector(Application.triggerQuickLook(_:)),
@@ -702,6 +835,16 @@ func otherWindowInstance() -> NSRunningApplication? {
     withTitle: "全部置于顶层", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
   windowItem.submenu = windowMenu
   bar.addItem(windowItem)
+
+  // Help Menu
+  let helpItem = NSMenuItem()
+  let helpMenu = NSMenu(title: "帮助")
+  let shortcutsItem = helpMenu.addItem(
+    withTitle: "快捷键参考…", action: #selector(Application.showShortcutsReference(_:)),
+    keyEquivalent: "/")
+  shortcutsItem.target = delegate
+  helpItem.submenu = helpMenu
+  bar.addItem(helpItem)
 
   return bar
 }

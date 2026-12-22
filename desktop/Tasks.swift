@@ -44,11 +44,7 @@ struct ActiveDownloadsSection: View {
     .padding(14)
     .background {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .fill(Color.primary.opacity(0.035))
-        .overlay {
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-        }
+        .fill(FetchyTheme.subtleSurface)
     }
   }
 }
@@ -113,11 +109,7 @@ struct ActiveDownloadRow: View {
     .padding(.horizontal, 12).padding(.vertical, 9)
     .background {
       RoundedRectangle(cornerRadius: 9, style: .continuous)
-        .fill(Color(nsColor: .controlBackgroundColor))
-        .overlay {
-          RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-        }
+        .fill(FetchyTheme.elevatedSurface)
     }
     .onHover { hovering = $0 }
   }
@@ -311,11 +303,7 @@ struct FailedDownloadRow: View {
     .padding(.horizontal, 14).padding(.vertical, 10)
     .background {
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .fill(Color(nsColor: .controlBackgroundColor))
-        .overlay {
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-        }
+        .fill(FetchyTheme.elevatedSurface)
     }
   }
 }

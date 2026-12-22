@@ -30,6 +30,22 @@ import {
 export {libraryRoot, openLibraryReadOnly};
 export {discoverBilibiliFolders, bilibiliFolderId, readBilibiliPage} from './bilibili.mjs';
 export {
+	arePathsNested,
+	createDownloadFolder,
+	deleteDownloadFolder,
+	inspectOutputDirectoryChange,
+	listDownloadFolders,
+	matchesLocalFolderFilter,
+	migrateOutputDirectory,
+	moveLibraryWorksToFolder,
+	normalizeRelativeFolder,
+	recoverPendingMigration,
+	renameDownloadFolder,
+	resolveDownloadTargetDir,
+	validateFolderName,
+	workLocalFolder,
+} from './folders.mjs';
+export {
 	COLLECTION_PLATFORMS,
 	DEFAULT_MAX_BACKFILL_PAGES,
 	DEFAULT_MAX_INCREMENTAL_PAGES,
@@ -363,6 +379,9 @@ export async function prepareLibraryTask(manifest, options = {}) {
 			folders: [],
 			selected: selectedList,
 			nativeQueue: options.nativeQueue === true,
+			...(typeof options.subfolder === 'string' && options.subfolder
+				? {subfolder: options.subfolder}
+				: {}),
 		};
 	try {
 		const opts = {...options, selected: cfg.selected === null ? null : new Set(cfg.selected)};
@@ -773,9 +792,22 @@ export async function runLibraryTask(id, options = {}) {
 			owned = true;
 			cfg.runnerPid = process.pid;
 			cfg.runId = runId;
+			let effectiveOutputDir = options.outputDir;
+			if (effectiveOutputDir && typeof cfg.subfolder === 'string' && cfg.subfolder) {
+				const {resolveDownloadTargetDir} = await import('./folders.mjs');
+				effectiveOutputDir = await resolveDownloadTargetDir(
+					effectiveOutputDir,
+					cfg.subfolder,
+					options,
+				);
+			}
+			const runOptions =
+				effectiveOutputDir !== options.outputDir
+					? {...options, outputDir: effectiveOutputDir}
+					: options;
 			db.prepare('UPDATE tasks SET config=? WHERE id=?').run(JSON.stringify(cfg), id);
 			db.prepare("UPDATE tasks SET status='running' WHERE id=?").run(id);
-			if (!options.retryFailed) await fetchPages(ctx, id, cfg, options);
+			if (!runOptions.retryFailed) await fetchPages(ctx, id, cfg, runOptions);
 			// A retry reads partial entries again too: their missing files keep the slot.
 			const list = db
 				.prepare(
@@ -820,7 +852,7 @@ export async function runLibraryTask(id, options = {}) {
 						...patch,
 					});
 				const itemOptions = {
-					...options,
+					...runOptions,
 					signal: itemSignal,
 					onItemEvent: emitItem,
 				};

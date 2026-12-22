@@ -13,6 +13,7 @@ try {
 	const pkg = createRequire(import.meta.url)('../package.json');
 	if (typeof pkg?.version === 'string' && pkg.version) packageVersion = pkg.version;
 } catch {}
+import {inspectOutputDirectoryChange, migrateOutputDirectory} from '../src/library/folders.mjs';
 import {bridgeError, publicError} from './errors.mjs';
 import {
 	dataDirectory,
@@ -276,17 +277,13 @@ export class NativeController extends EventEmitter {
 			...tools,
 		};
 	}
-	async request(method, params = {}) {
-		if (!params || typeof params !== 'object' || Array.isArray(params))
-			throw bridgeError('invalid_request');
-		if (
-			typeof method === 'string' &&
-			(method.startsWith('library') || method.startsWith('collections'))
-		) {
+	async ensureLibrary() {
+		if (!this.library) {
 			const {LibraryBridge} = await import('./library-bridge.mjs');
 			this.library ??= new LibraryBridge(this.directory, {
 				engineOptions: this.engineOptions,
 				readOutputDir: () => this.settings.outputDir || this.defaultDirectory,
+				hasActiveDownloads: () => this.activeTasksCount() > 0,
 				getOutputDir: () =>
 					validateDirectory(this.settings.outputDir, {
 						createDefault: true,
@@ -295,7 +292,18 @@ export class NativeController extends EventEmitter {
 				onState: (libraryState) => this.broadcastLibrary(libraryState),
 				onCollectionsState: (collectionsState) => this.broadcastCollections(collectionsState),
 			});
-			return this.library.request(method, params);
+		}
+		return this.library;
+	}
+	async request(method, params = {}) {
+		if (!params || typeof params !== 'object' || Array.isArray(params))
+			throw bridgeError('invalid_request');
+		if (
+			typeof method === 'string' &&
+			(method.startsWith('library') || method.startsWith('collections'))
+		) {
+			const lib = await this.ensureLibrary();
+			return lib.request(method, params);
 		}
 		switch (method) {
 			case 'hello':
@@ -326,14 +334,15 @@ export class NativeController extends EventEmitter {
 			case 'dependencies':
 				return this.dependencies();
 			case 'webSave': {
-				const {getOne} = await import('../bin/get.mjs');
-				const url = checkedInput(params.url);
-				const outputDir = await validateDirectory(this.settings.outputDir, {
-					createDefault: true,
-					defaultDirectory: this.defaultDirectory,
-				});
+				this.library?.assertNotMutating?.();
 				this.webSaves++;
 				try {
+					const {getOne} = await import('../bin/get.mjs');
+					const url = checkedInput(params.url);
+					const outputDir = await validateDirectory(this.settings.outputDir, {
+						createDefault: true,
+						defaultDirectory: this.defaultDirectory,
+					});
 					const result = await getOne('get', url, {
 						...this.engineOptions,
 						outputDir,
@@ -366,6 +375,10 @@ export class NativeController extends EventEmitter {
 				return this.chooseDirectory();
 			case 'saveSettings':
 				return this.saveSettings(params);
+			case 'inspectOutputDir':
+				return this.inspectOutputDir(params);
+			case 'changeOutputDir':
+				return this.changeOutputDir(params);
 			case 'reveal':
 				return this.reveal(params);
 			case 'acknowledge': {
@@ -408,6 +421,7 @@ export class NativeController extends EventEmitter {
 		}
 	}
 	async start({input, taskId, metadata, pageMedia, refreshOnValidationFailure}) {
+		this.library?.assertNotMutating?.();
 		taskId = checkedId(taskId);
 		input = checkedInput(input);
 		pageMedia = checkedPageMedia(pageMedia);
@@ -655,6 +669,7 @@ export class NativeController extends EventEmitter {
 		return {...this.snapshot(), selectionConfirmed};
 	}
 	async saveSettings({outputDir, source}) {
+		this.library?.assertNotMutating?.();
 		// Extension callers may only save a picker-selected, existing, or default directory.
 		// Trusted local desktop callers (NSOpenPanel via bridge/socket) pass source: 'desktop'.
 		if (
@@ -668,8 +683,61 @@ export class NativeController extends EventEmitter {
 		});
 		this.settings.outputDir = directory;
 		this.pendingDirectory = null;
+		this.library?.markDirty();
 		await this.changed();
+		this.library?.scheduleStatePush({immediate: true});
 		return this.snapshot();
+	}
+	async inspectOutputDir({outputDir}) {
+		const target = await validateDirectory(outputDir, {
+			createDefault: true,
+			defaultDirectory: this.defaultDirectory,
+		});
+		const current = this.settings.outputDir || this.defaultDirectory;
+		return inspectOutputDirectoryChange(current, target, {
+			activeTasksCount: this.activeTasksCount(),
+			root: process.env.FETCHY_LIBRARY_DIR || path.join(this.directory, 'library'),
+		});
+	}
+	async changeOutputDir({outputDir, mode = 'keep', source}) {
+		if (source !== 'desktop') throw bridgeError('invalid_request');
+		if (!['keep', 'migrate'].includes(mode)) throw bridgeError('invalid_request');
+		const target = await validateDirectory(outputDir, {
+			createDefault: true,
+			defaultDirectory: this.defaultDirectory,
+		});
+		const runChange = async () => {
+			const current = this.settings.outputDir || this.defaultDirectory;
+			let migration = {oldDir: current, newDir: target, movedEntries: 0, updatedWorks: 0};
+			let saved = false;
+			if (mode === 'migrate') {
+				migration = await migrateOutputDirectory(current, target, {
+					activeTasksCount: this.activeTasksCount(),
+					root: process.env.FETCHY_LIBRARY_DIR || path.join(this.directory, 'library'),
+					onBeforeCleanup: async () => {
+						this.settings.outputDir = target;
+						this.pendingDirectory = null;
+						this.library?.markDirty();
+						await this.changed();
+						saved = true;
+					},
+				});
+			}
+			if (!saved) {
+				this.settings.outputDir = target;
+				this.pendingDirectory = null;
+				this.library?.markDirty();
+				await this.changed();
+			}
+			this.library?.scheduleStatePush({immediate: true});
+			return {
+				...this.snapshot(),
+				mode,
+				migration,
+			};
+		};
+		const lib = await this.ensureLibrary();
+		return lib.withMutationLock(runChange);
 	}
 	async reveal({taskId}) {
 		if (this.task?.id !== taskId || this.task.status !== 'completed' || !this.task.result?.filepath)
