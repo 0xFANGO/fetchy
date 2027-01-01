@@ -9,7 +9,7 @@ documentation improvements are all welcome.
 - FFmpeg (with `ffprobe`)
 - Python 3.10+ for the pinned yt-dlp in `requirements.txt`
 
-See the [README](README.md#requirements) for installation instructions.
+See the README for [instructions to build Fetchy from source](README.md#build-from-source--development).
 
 ## Getting started
 
